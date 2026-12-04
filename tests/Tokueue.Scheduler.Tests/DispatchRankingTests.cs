@@ -84,6 +84,59 @@ public sealed class DispatchRankingTests
     }
 
     [Fact]
+    public void Estimated_context_steers_ranking_while_only_a_hard_completion_limit_excludes_a_pair()
+    {
+        var request = new DispatchRequest(Submission(), [Alpha, Beta], new InferenceDemand(500, 300, 10));
+        var observations = new Dictionary<DispatchPair, DispatchObservation>
+        {
+            [Alpha.Pair] = new(ContextTokens: 100),
+            [Beta.Pair] = new(ContextTokens: 1000)
+        };
+
+        var ranked = Rank([request], observations);
+        ranked.Select(candidate => candidate.Target).Should().Equal(Beta, Alpha);
+        ranked.Select(candidate => candidate.Score.EstimatedContextFit).Should().Equal(true, false);
+        Rank([request with { Targets = [Alpha] }], observations).Should().ContainSingle();
+        Rank([request with { Demand = new InferenceDemand(500, 300, 100) }], observations)
+            .Select(candidate => candidate.Target).Should().Equal(Beta);
+    }
+
+    [Fact]
+    public void Stale_observations_cannot_dispatch_or_prove_incompatibility_and_offline_nodes_do_not_prove_incompatibility()
+    {
+        var demand = new InferenceDemand(100, 40, 20);
+        var observations = new Dictionary<DispatchPair, DispatchObservation>
+        {
+            [Alpha.Pair] = new(CanDispatch: true, ValidUntil: Now),
+            [Beta.Pair] = new(CanDispatch: false)
+        };
+        Rank([new(Submission(), [Alpha, Beta], demand)], observations).Should().BeEmpty();
+
+        observations[Alpha.Pair] = new(FixedModelMismatch: true, ValidUntil: Now.AddSeconds(1));
+        DispatchObservations.AllIncompatible([Alpha, Beta], demand, observations, Now).Should().BeFalse();
+        observations[Beta.Pair] = new(ContextTokens: 20, ValidUntil: Now.AddSeconds(1));
+        DispatchObservations.AllIncompatible([Alpha, Beta], demand, observations, Now).Should().BeTrue();
+        DispatchObservations.AllIncompatible([Alpha, Beta], demand, observations, Now.AddSeconds(1)).Should().BeFalse();
+    }
+
+    [Fact]
+    public void Residency_generation_clears_an_otherwise_matching_affinity()
+    {
+        var affinity = new CacheAffinity();
+        var request = Submission(cacheKey: "cache");
+        affinity.Record(request, Beta.Pair, residencyGeneration: 1);
+
+        var observations = new Dictionary<DispatchPair, DispatchObservation>
+        {
+            [Beta.Pair] = new(ResidencyGeneration: 1)
+        };
+        Rank([new(request, [Alpha, Beta])], observations, affinity)[0].Target.Should().Be(Beta);
+
+        observations[Beta.Pair] = new(ResidencyGeneration: 2);
+        Rank([new(request, [Alpha, Beta])], observations, affinity)[0].Target.Should().Be(Alpha);
+    }
+
+    [Fact]
     public void Scoped_affinity_beats_a_tie_only_for_the_same_caller_model_and_hint()
     {
         var affinity = new CacheAffinity();

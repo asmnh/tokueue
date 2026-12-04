@@ -27,4 +27,15 @@ public sealed class DispatchStoreTests
 
         result.Should().BeNull();
     }
+
+    [Fact]
+    public async Task Queued_refusal_does_not_open_storage_for_an_already_cancelled_caller()
+    {
+        await using var database = new TokueueDbContext(new DbContextOptions<TokueueDbContext>());
+
+        var refused = await DispatchStore.RefuseQueuedAsync(database, Guid.NewGuid(), Guid.NewGuid(), "{}", DateTimeOffset.UtcNow,
+            () => true, new CancellationToken(canceled: true), TestContext.Current.CancellationToken);
+
+        refused.Should().BeFalse();
+    }
 }

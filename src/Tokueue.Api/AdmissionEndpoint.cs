@@ -18,13 +18,15 @@ internal sealed class AdmissionEndpoint
         RoutingConfiguration routing,
         SynchronousAbandonment abandonment,
         SynchronousScheduler scheduler,
+        DispatchObservations observations,
+        TimeProvider clock,
         CancellationToken stoppingToken)
     {
         using var waiting = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stoppingToken);
         try
         {
             var (submissionId, waiter) = await AdmitAsync(context, factory, logger, instanceId, routing,
-                scheduler, abandonment, waiting.Token);
+                scheduler, abandonment, observations, clock, waiting.Token);
             if (waiter is null)
             {
                 return Results.Json(new { submission_id = submissionId }, statusCode: StatusCodes.Status201Created);
@@ -56,6 +58,8 @@ internal sealed class AdmissionEndpoint
         RoutingConfiguration routing,
         SynchronousScheduler scheduler,
         SynchronousAbandonment abandonment,
+        DispatchObservations observations,
+        TimeProvider clock,
         CancellationToken waiterCancellation)
     {
         var started = Stopwatch.GetTimestamp();
@@ -74,14 +78,14 @@ internal sealed class AdmissionEndpoint
                 statusCode: StatusCodes.Status415UnsupportedMediaType);
         }
 
-        var (input, requestBody) = await ReadInputAsync(context.Request, requestAborted);
+        var (input, requestBody, demand) = await ReadInputAsync(context.Request, requestAborted);
         if (!routing.Groups.ContainsKey(input.ModelGroup))
         {
             throw new AdmissionException("model_not_found", "The requested model group is unknown.", "model");
         }
 
         requestAborted.ThrowIfCancellationRequested();
-        var now = DateTimeOffset.UtcNow;
+        var now = clock.GetUtcNow();
         var submissionId = Guid.CreateVersion7(now);
         var callback = input.CallbackUrl is null
             ? null
@@ -116,13 +120,13 @@ internal sealed class AdmissionEndpoint
         SynchronousWaiter? waiter = null;
         if (callback is null)
         {
-            var targets = routing.EnumerateTargets(input.ModelGroup, input.RequiredCapabilities);
-            if (targets.Count == 0)
+            var targets = routing.EnumerateTargets(input.ModelGroup, input.RequiredCapabilities, demand);
+            if (targets.Count == 0 || DispatchObservations.AllIncompatible(targets, demand, observations.Snapshot, clock.GetUtcNow()))
             {
                 throw new AdmissionException(
-                    "model_not_eligible", "The model group has no model with all required capabilities.", "model");
+                    "model_not_eligible", "The model group has no compatible node and model for this request.", "model");
             }
-            waiter = scheduler.Register(submissionId, targets, waiterCancellation);
+            waiter = scheduler.Register(submissionId, targets, waiterCancellation, demand);
         }
 
         try
@@ -151,7 +155,7 @@ internal sealed class AdmissionEndpoint
         return (submissionId, waiter);
     }
 
-    private static async Task<(AdmissionInput Input, string RequestBody)> ReadInputAsync(
+    private static async Task<(AdmissionInput Input, string RequestBody, InferenceDemand Demand)> ReadInputAsync(
         HttpRequest request, CancellationToken cancellationToken)
     {
         try
@@ -163,8 +167,9 @@ internal sealed class AdmissionEndpoint
             if (input.CallbackUrl is null)
             {
                 AdmissionInput.ValidateForExecution(body.RootElement);
+                return (input, requestBody, RequestDemand.Measure(body.RootElement, requestBody));
             }
-            return (input, requestBody);
+            return (input, requestBody, default);
         }
         catch (BadHttpRequestException error)
         {

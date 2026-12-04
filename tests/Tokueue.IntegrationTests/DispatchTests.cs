@@ -211,6 +211,150 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     }
 
     [Fact]
+    public async Task An_offline_machine_leaves_the_submission_queued_until_a_ready_probe_wakes_dispatch()
+    {
+        var machine = new FakeMachine(Online: false);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref machine));
+        await using var api = Start(backend);
+        var pair = new DispatchPair("local", "local");
+        using var client = api.CreateClient();
+        var observations = api.Services.GetRequiredService<DispatchObservations>();
+        var pending = Complete(client, "offline-wait", cancellationToken: TestCancellation);
+
+        await Observe(() => Task.FromResult(backend.ProbeCount > 0));
+        await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'offline-wait' AND "Status" = 'Queued' """, 1);
+        pending.IsCompleted.Should().BeFalse();
+        backend.CallCount.Should().Be(0);
+
+        Volatile.Write(ref machine, new FakeMachine(Busy: 1));
+        await Observe(() => Task.FromResult(observations.Snapshot.GetValueOrDefault(pair) is { CanDispatch: true, AvailableSlots: 0 }));
+        pending.IsCompleted.Should().BeFalse();
+        backend.CallCount.Should().Be(0);
+
+        Volatile.Write(ref machine, new FakeMachine());
+        using var response = await pending;
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        backend.CallCount.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Fresh_fixed_model_or_context_incompatibility_refuses_without_an_inference_attempt(bool wrongModel)
+    {
+        var machine = new FakeMachine(Online: false);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref machine));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+        var pending = Complete(client, "before-incompatibility", cancellationToken: TestCancellation);
+        await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, 1);
+
+        Volatile.Write(ref machine, wrongModel ? new FakeMachine(ModelAlias: "other-model") : new FakeMachine(Context: 8));
+        using var rejected = await pending;
+        rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        var outcome = await rejected.Content.ReadAsStringAsync(TestCancellation);
+        using var json = JsonDocument.Parse(outcome);
+        var error = json.RootElement.GetProperty("error");
+        error.GetProperty("code").GetString().Should().Be("model_not_eligible");
+        error.GetProperty("type").GetString().Should().Be("invalid_request_error");
+        error.GetProperty("param").GetString().Should().Be("model");
+
+        using var rejectedAtAdmission = await Complete(client, "after-incompatibility", cancellationToken: TestCancellation);
+        rejectedAtAdmission.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        using var admission = JsonDocument.Parse(await rejectedAtAdmission.Content.ReadAsStringAsync(TestCancellation));
+        JsonElement.DeepEquals(json.RootElement, admission.RootElement).Should().BeTrue();
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Failed' AND "Outcome" = @outcome::jsonb """,
+            outcome: outcome)).Should().Be(1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" """)).Should().Be(1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(0);
+        backend.CallCount.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("Routing:Models:local:MaxInputBytes", "2")]
+    [InlineData("Routing:Models:local:ContextTokens", "12")]
+    [InlineData("Routing:Models:local:EstimatedMemoryMiB", "513")]
+    public async Task Hard_static_limits_reject_without_creating_work(string option, string value)
+    {
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend).WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, configuration) =>
+            configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Routing:Nodes:local:MemoryBudgetMiB"] = "512",
+                [option] = value
+            })));
+        using var client = api.CreateClient();
+        using var rejected = await Complete(client, cancellationToken: TestCancellation);
+        rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ReadErrorCode(rejected)).Should().Be("model_not_eligible");
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" """)).Should().Be(0);
+        backend.CallCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Router_models_wait_for_residency_and_dispatch_with_autoload_disabled()
+    {
+        var machine = new FakeMachine(Router: true, Residency: "unloaded");
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref machine));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+        var pending = Complete(client, "router-wait", cancellationToken: TestCancellation);
+
+        await Observe(() => Task.FromResult(backend.ProbeCount > 0));
+        await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'router-wait' AND "Status" = 'Queued' """, 1);
+        pending.IsCompleted.Should().BeFalse();
+        backend.CallCount.Should().Be(0);
+
+        Volatile.Write(ref machine, new FakeMachine(Router: true));
+        using var response = await pending;
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await backend.NextAsync()).Query.Should().Be("?autoload=0");
+    }
+
+    [Fact]
+    public async Task A_claimed_target_that_loses_availability_before_inference_is_deferred_to_an_alternate()
+    {
+        var primaryState = new FakeMachine();
+        var alternateState = new FakeMachine(Online: false);
+        var paused = new PausePayloadRead();
+        await using var primary = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref primaryState));
+        await using var secondary = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref alternateState));
+        await using var api = Start(primary, paused).WithWebHostBuilder(builder =>
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Routing:Nodes:secondary:BaseUrl"] = secondary.Address,
+                ["Routing:Models:local:Nodes"] = "local,secondary",
+                ["Routing:Observation:PollIntervalMs"] = "100"
+            })));
+        using var client = api.CreateClient();
+        var observations = api.Services.GetRequiredService<DispatchObservations>();
+        var pending = Complete(client, "rerouted", cancellationToken: TestCancellation);
+        try
+        {
+            await paused.Started.Task.WaitAsync(Deadline, TestCancellation);
+            Volatile.Write(ref primaryState, new FakeMachine(Online: false));
+            Volatile.Write(ref alternateState, new FakeMachine());
+            await Observe(() => Task.FromResult(
+                observations.Snapshot[new DispatchPair("local", "local")].CanDispatch == false &&
+                observations.Snapshot[new DispatchPair("secondary", "local")].CanDispatch == true));
+        }
+        finally
+        {
+            paused.Resume.TrySetResult();
+        }
+
+        using var result = await pending;
+        result.StatusCode.Should().Be(HttpStatusCode.OK);
+        primary.CallCount.Should().Be(0);
+        secondary.CallCount.Should().Be(1);
+        (await Scalar<long>("""
+            SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Deferred' AND "NodeId" = 'local' AND "InferenceDuration" IS NULL
+            """)).Should().Be(1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Succeeded' AND "NodeId" = 'secondary' """))
+            .Should().Be(1);
+    }
+
+    [Fact]
     public async Task A_newer_immediate_waiter_runs_before_a_recent_batch_waiter_when_the_slot_frees()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -281,7 +425,9 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         await using var secondary = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
         using var logs = new DispatchLogs();
         await using var api = Start(primary).WithWebHostBuilder(builder =>
-            builder.ConfigureLogging(logging => logging.AddProvider(logs))
+            builder.ConfigureServices(services => services.Remove(
+                    services.Single(service => service.ImplementationType == typeof(Tokueue.Api.FleetObserver))))
+                .ConfigureLogging(logging => logging.AddProvider(logs))
                 .ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
                 new Dictionary<string, string?>
                 {
@@ -290,6 +436,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
                 })));
         using var client = api.CreateClient();
         var observations = api.Services.GetRequiredService<DispatchObservations>();
+        observations.Publish(new Dictionary<DispatchPair, DispatchObservation>());
         var active = Complete(client, "active", cancellationToken: TestCancellation);
         await primary.NextAsync();
 
@@ -924,22 +1071,56 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         }
     }
 
-    private sealed record BackendCall(string Body, string Authorization, CancellationToken Aborted);
+    private sealed record BackendCall(string Body, string Authorization, CancellationToken Aborted, string Query);
+    private sealed record FakeMachine(
+        bool Online = true, int Slots = 1, int Busy = 0, int Context = 2048, bool Router = false,
+        string Residency = "loaded", string ModelAlias = "backend-model");
 
     private sealed class FakeBackend : IAsyncDisposable
     {
         private readonly WebApplication app;
         private readonly Channel<BackendCall> calls = Channel.CreateUnbounded<BackendCall>();
         private int callCount;
+        private int probeCount;
 
-        private FakeBackend(WebApplication app, Func<BackendCall, Task<(int Status, string Body)>> reply)
+        private FakeBackend(
+            WebApplication app, Func<BackendCall, Task<(int Status, string Body)>> reply, Func<FakeMachine> observe)
         {
             this.app = app;
+            app.MapGet("/props", (HttpContext context) =>
+            {
+                Interlocked.Increment(ref probeCount);
+                var node = observe();
+                if (!node.Online)
+                {
+                    return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+                }
+                if (node.Router && !context.Request.Query.ContainsKey("model"))
+                {
+                    return Results.Json(new { role = "router", max_instances = 2 });
+                }
+                return Results.Json(new
+                {
+                    role = "instance", model_alias = node.ModelAlias, is_sleeping = false,
+                    total_slots = node.Slots, default_generation_settings = new { n_ctx = node.Context }
+                });
+            });
+            app.MapGet("/models", () =>
+            {
+                var node = observe();
+                return Results.Json(new { data = new[] { new { id = node.ModelAlias, status = new { value = node.Residency } } } });
+            });
+            app.MapGet("/slots", () =>
+            {
+                var node = observe();
+                return Results.Json(Enumerable.Range(0, node.Slots)
+                    .Select(id => new { id, is_processing = id < node.Busy, n_ctx = node.Context }));
+            });
             app.MapPost("/v1/chat/completions", async (HttpContext context) =>
             {
                 using var reader = new StreamReader(context.Request.Body);
                 var call = new BackendCall(await reader.ReadToEndAsync(context.RequestAborted),
-                    context.Request.Headers.Authorization.ToString(), context.RequestAborted);
+                    context.Request.Headers.Authorization.ToString(), context.RequestAborted, context.Request.QueryString.ToString());
                 Interlocked.Increment(ref callCount);
                 calls.Writer.TryWrite(call);
                 var (status, body) = await reply(call);
@@ -951,16 +1132,18 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
 
         public string Address => app.Urls.Single();
         public int CallCount => Volatile.Read(ref callCount);
+        public int ProbeCount => Volatile.Read(ref probeCount);
 
         public async Task<BackendCall> NextAsync() =>
             await calls.Reader.ReadAsync(TestCancellation).AsTask().WaitAsync(Deadline, TestCancellation);
 
-        public static async Task<FakeBackend> StartAsync(Func<BackendCall, Task<(int Status, string Body)>> reply)
+        public static async Task<FakeBackend> StartAsync(
+            Func<BackendCall, Task<(int Status, string Body)>> reply, Func<FakeMachine>? observe = null)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
             var app = builder.Build();
-            var server = new FakeBackend(app, reply);
+            var server = new FakeBackend(app, reply, observe ?? (() => new FakeMachine()));
             await app.StartAsync(TestCancellation);
             return server;
         }

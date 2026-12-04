@@ -679,7 +679,10 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             // Admission and recovery tests need durable queued work and no downstream execution.
             // DispatchTests exercise the production host with its execution service enabled.
             builder.ConfigureServices(services =>
-                services.Remove(services.Single(service => service.ImplementationType == typeof(SynchronousDispatch))));
+            {
+                services.Remove(services.Single(service => service.ImplementationType == typeof(SynchronousDispatch)));
+                services.Remove(services.Single(service => service.ImplementationType == typeof(Tokueue.Api.FleetObserver)));
+            });
             builder.UseUrls("http://127.0.0.1:0");
             builder.UseSetting("ConnectionStrings:Postgres", connectionString);
             if (key is not null)

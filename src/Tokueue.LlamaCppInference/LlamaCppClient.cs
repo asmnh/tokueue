@@ -31,8 +31,13 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
         var endpoint = new UriBuilder(request.BaseUrl)
         {
             Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions"
-        }.Uri;
-        using var outgoing = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        };
+        if (request.DisableAutoLoad)
+        {
+            endpoint.Query = "autoload=0";
+        }
+
+        using var outgoing = new HttpRequestMessage(HttpMethod.Post, endpoint.Uri)
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };

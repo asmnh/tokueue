@@ -10,6 +10,8 @@ var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("Postgres");
 var bootstrapVerifier = BootstrapCredential.ReadVerifier(builder.Configuration);
 var instanceId = Guid.NewGuid();
+RoutingConfiguration? activeRouting = null;
+builder.Services.AddSingleton(_ => activeRouting ?? throw new InvalidOperationException("Routing startup has not completed."));
 // Admission logs storage failures without exception details, which may contain the stored payload.
 builder.Services.AddDbContextFactory<TokueueDbContext>(options => options
     .UseNpgsql(connectionString)
@@ -28,12 +30,15 @@ builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => clien
 builder.Services.AddHttpClient<IInferenceMachineClient, LlamaCppMachineClient>(
     client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddHostedService<SynchronousDispatch>();
 
 var app = builder.Build();
 var routing = await DatabaseStartup.InitializeAsync(
     app.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>(),
     builder.Configuration.GetSection("Routing"), bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
+activeRouting = routing;
+app.Services.GetRequiredService<DispatchObservations>().Publish(FleetObserver.InitialSnapshot(routing));
 
 app.Use((context, next) =>
 {
@@ -49,8 +54,9 @@ app.Use((context, next) =>
 
 app.MapPost("/v1/chat/completions",
     (HttpContext context, IDbContextFactory<TokueueDbContext> database, ILogger<AdmissionEndpoint> logger,
-        SynchronousAbandonment abandonment, SynchronousScheduler scheduler) =>
-        AdmissionEndpoint.HandleAsync(context, database, logger, instanceId, routing, abandonment, scheduler, app.Lifetime.ApplicationStopping));
+        SynchronousAbandonment abandonment, SynchronousScheduler scheduler, DispatchObservations observations, TimeProvider clock) =>
+        AdmissionEndpoint.HandleAsync(context, database, logger, instanceId, routing, abandonment, scheduler, observations, clock,
+            app.Lifetime.ApplicationStopping));
 
 await app.RunAsync();
 
