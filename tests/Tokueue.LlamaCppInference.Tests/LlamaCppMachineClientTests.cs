@@ -237,13 +237,87 @@ public sealed class LlamaCppMachineClientTests
     }
 
     [Theory]
+    [InlineData(null, "[\"llama-server\",\"--offline\"]")]
+    [InlineData("[alpha]\noffline = 1\n", null)]
+    [InlineData("[alpha]\noffline = 0\n", "[\"llama-server\",\"--offline\"]")]
+    [InlineData("[alpha]\noffline = 1\n", "[\"llama-server\"]")]
+    [InlineData("[beta]\noffline = 1\n", "[\"llama-server\",\"--offline\"]")]
+    [InlineData("[alpha]\nprompt = text\roffline = 1\rlog-colors = off\n", "[\"llama-server\",\"--prompt\",\"--offline\"]")]
+    [InlineData("[alpha]\noffline = 1\ndocker-repo =  \n", "[\"llama-server\",\"--offline\",\"--docker-repo\",\" \"]")]
+    [InlineData("[alpha]\nprompt = text\\\noffline = 1\n", "[\"llama-server\",\"--prompt\",\"--offline\"]")]
+    [InlineData("[alpha]\noffline = 1\n", "[\"llama-server\",42,\"--offline\"]")]
+    [InlineData("[alpha]\noffline = 1\ndocker-repo = image\n", "[\"llama-server\",\"--offline\",\"--docker-repo\",\"image\"]")]
+    [InlineData("[alpha]\noffline = 1\ndocker-repo = image\n", "[\"llama-server\",\"--offline\"]")]
+    [InlineData("[alpha]\noffline = 1\nmodel = /models/path\\\ndocker-repo = image\n", "[\"llama-server\",\"--offline\",\"--model\",\"/models/path\\\\\",\"--docker-repo\",\"image\"]")]
+    [InlineData("[alpha]\noffline = 1\noffline = 0\n", "[\"llama-server\",\"--offline\"]")]
+    public async Task Default_policy_denies_cold_start_without_verified_offline_settings(string? preset, string? args)
+    {
+        var catalog = DownloadPolicyCatalog("unloaded", preset, args);
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", catalog),
+            Get("/props", RouterProps), Get("/models", catalog));
+
+        var observed = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+        var result = await wire.Client.LoadModelAsync(BaseUrl, "a", Cancellation);
+
+        observed.Models[0].ColdStartAllowed.Should().BeFalse();
+        result.Should().Be(MachineOperationResult.DownloadPolicyDenied);
+        wire.Verify();
+    }
+
+    [Theory]
+    [InlineData(false, "unloaded", MachineResidency.Registered)]
+    [InlineData(true, "unloaded", MachineResidency.Registered)]
+    [InlineData(false, "downloading", MachineResidency.Downloading)]
+    [InlineData(true, "downloading", MachineResidency.Downloading)]
+    public async Task Opt_in_permits_started_loads_and_leaves_existing_downloads_read_only(
+        bool enabled, string status, MachineResidency residency)
+    {
+        var catalog = DownloadPolicyCatalog(status, null, null);
+        var steps = new List<Step>
+        {
+            Get("/props", RouterProps), Get("/models", catalog),
+            Get("/props", RouterProps), Get("/models", catalog)
+        };
+        var allowed = enabled && residency == MachineResidency.Registered;
+        if (allowed)
+        {
+            steps.Add(Post("/models/load", """{"success":true}""", "alpha"));
+        }
+        using var wire = new Wire(new TestClock(), new ModelDownloadOptions(enabled), steps.ToArray());
+
+        var observed = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+        var result = await wire.Client.LoadModelAsync(BaseUrl, "a", Cancellation);
+
+        observed.Models[0].Residency.Should().Be(residency);
+        observed.Models[0].ColdStartAllowed.Should().Be(allowed);
+        var expected = residency == MachineResidency.Downloading ? MachineOperationResult.Rejected :
+            enabled ? MachineOperationResult.Accepted : MachineOperationResult.DownloadPolicyDenied;
+        result.Should().Be(expected);
+        wire.Verify();
+    }
+
+    [Fact]
+    public async Task Machine_replies_that_exceed_the_HTTP_buffer_are_reported_unavailable()
+    {
+        using var http = new HttpClient(new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(RouterProps, Encoding.UTF8, "application/json")
+        }))) { MaxResponseContentBufferSize = 10 };
+        var client = new LlamaCppMachineClient(http);
+
+        var observed = await client.ObserveAsync(BaseUrl, Cancellation);
+
+        observed.Availability.Should().Be(MachineAvailability.Unavailable);
+    }
+
+    [Theory]
     [InlineData("loaded")]
     [InlineData("loading")]
     [InlineData("sleeping")]
     [InlineData("unknown")]
     public async Task Load_does_not_allow_llama_to_evict_models_when_its_instance_budget_is_full(string resident)
     {
-        var catalog = $$$"""{"data":[{"id":"alpha","status":{"value":"unloaded"}},{"id":"beta","status":{"value":"{{{resident}}}"}}]}""";
+        var catalog = $$$"""{"data":[{"id":"alpha","status":{"value":"unloaded","args":["llama-server","--offline"],"preset":"[alpha]\noffline = 1\n\n"}},{"id":"beta","status":{"value":"{{{resident}}}"}}]}""";
         using var wire = new Wire(Get("/props", """{"role":"router","max_instances":1}"""), Get("/models", catalog));
 
         var result = await wire.Client.LoadModelAsync(BaseUrl, "alpha", Cancellation);
@@ -258,7 +332,7 @@ public sealed class LlamaCppMachineClientTests
     public async Task An_inactive_download_does_not_occupy_a_router_instance(string status, MachineResidency residency)
     {
         var catalog = $$$"""
-            {"data":[{"id":"download","status":{"value":"{{{status}}}"}},{"id":"alpha","status":{"value":"unloaded"}}]}
+            {"data":[{"id":"download","status":{"value":"{{{status}}}"}},{"id":"alpha","status":{"value":"unloaded","args":["llama-server","--offline"],"preset":"[alpha]\noffline = 1\n\n"}}]}
             """;
         const string props = """{"role":"router","max_instances":1}""";
         using var wire = new Wire(Get("/props", props), Get("/models", catalog),
@@ -273,8 +347,8 @@ public sealed class LlamaCppMachineClientTests
     }
 
     [Theory]
-    [InlineData("""{"role":"router"}""", """{"data":[{"id":"alpha","status":{"value":"unloaded"}}]}""")]
-    [InlineData(RouterProps, """{"data":[{"id":"alpha","status":{"value":"unloaded"},"memory":{"status":"unmeasured"}}]}""")]
+    [InlineData("""{"role":"router"}""", """{"data":[{"id":"alpha","status":{"value":"unloaded","args":["llama-server","--offline"],"preset":"[alpha]\noffline = 1\n\n"}}]}""")]
+    [InlineData(RouterProps, """{"data":[{"id":"alpha","status":{"value":"unloaded","args":["llama-server","--offline"],"preset":"[alpha]\noffline = 1\n\n"},"memory":{"status":"unmeasured"}}]}""")]
     public async Task Load_rejects_an_unknown_limit_or_a_router_with_automatic_memory_eviction(string props, string models)
     {
         using var wire = new Wire(Get("/props", props), Get("/models", models));
@@ -502,7 +576,10 @@ public sealed class LlamaCppMachineClientTests
     }
 
     private static string Catalog(string residency) =>
-        $$$"""{"data":[{"id":"alpha","aliases":["a"],"status":{"value":"{{{residency}}}"}}]}""";
+        DownloadPolicyCatalog(residency, "[alpha]\noffline = 1\n\n", """["llama-server","--offline"]""");
+
+    private static string DownloadPolicyCatalog(string residency, string? preset, string? args) =>
+        $$$"""{"data":[{"id":"alpha","aliases":["a"],"status":{"value":"{{{residency}}}","preset":{{{JsonSerializer.Serialize(preset)}}},"args":{{{args ?? "null"}}}}}]}""";
 
     private static Step Get(string path, string body, int status = 200) =>
         new(HttpMethod.Get, path, body, status, null);
@@ -521,11 +598,15 @@ public sealed class LlamaCppMachineClientTests
         {
         }
 
-        public Wire(TestClock clock, params Step[] steps)
+        public Wire(TestClock clock, params Step[] steps) : this(clock, null, steps)
+        {
+        }
+
+        public Wire(TestClock clock, ModelDownloadOptions? downloads, params Step[] steps)
         {
             requests = new Queue<Step>(steps);
             http = new HttpClient(new Handler(SendAsync));
-            Client = new LlamaCppMachineClient(http, clock);
+            Client = new LlamaCppMachineClient(http, clock, downloads);
         }
 
         public IInferenceMachineClient Client { get; }

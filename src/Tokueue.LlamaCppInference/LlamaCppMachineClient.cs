@@ -4,7 +4,10 @@ using Tokueue.InferenceClient;
 
 namespace Tokueue.LlamaCppInference;
 
-public sealed class LlamaCppMachineClient(HttpClient client, TimeProvider? timeProvider = null) : IInferenceMachineClient
+public sealed record ModelDownloadOptions(bool Enabled);
+
+public sealed class LlamaCppMachineClient(
+    HttpClient client, TimeProvider? timeProvider = null, ModelDownloadOptions? downloads = null) : IInferenceMachineClient
 {
     private static readonly JsonDocumentOptions JsonOptions = new() { AllowDuplicateProperties = false };
     private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
@@ -46,9 +49,17 @@ public sealed class LlamaCppMachineClient(HttpClient client, TimeProvider? timeP
             return MachineOperationResult.Accepted;
         }
 
+        if (target.Residency is not (MachineResidency.Registered or MachineResidency.Failed))
+        {
+            return MachineOperationResult.Rejected;
+        }
+        if (!target.ColdStartAllowed)
+        {
+            return MachineOperationResult.DownloadPolicyDenied;
+        }
+
         var limit = catalog.Observation.MaxResidentModels;
-        if (target.Residency is not (MachineResidency.Registered or MachineResidency.Failed) ||
-            catalog.AutomaticMemoryEviction || limit is null ||
+        if (catalog.AutomaticMemoryEviction || limit is null ||
             (limit > 0 && catalog.Observation.Models.Count(CouldOccupyAnInstance) >= limit))
         {
             return MachineOperationResult.Rejected;
@@ -122,7 +133,7 @@ public sealed class LlamaCppMachineClient(HttpClient client, TimeProvider? timeP
         }
 
         var inventory = await GetAsync(baseUrl, "/models", null, cancellationToken);
-        var models = ReadModels(inventory.Body, mode, fixedModel, props.Body);
+        var models = ReadModels(inventory.Body, mode, fixedModel, props.Body, downloads?.Enabled == true);
         if (!inventory.IsSuccess || models is null)
         {
             return new(new(observedAt, mode, ProbeAvailability(inventory), limit, []), props.Body, false);
@@ -134,7 +145,7 @@ public sealed class LlamaCppMachineClient(HttpClient client, TimeProvider? timeP
     }
 
     private static IReadOnlyList<MachineModel>? ReadModels(
-        JsonElement body, MachineMode mode, string? fixedModel, JsonElement props)
+        JsonElement body, MachineMode mode, string? fixedModel, JsonElement props, bool allowDownloads)
     {
         var data = Property(body, "data");
         if (data.ValueKind != JsonValueKind.Array ||
@@ -189,11 +200,73 @@ public sealed class LlamaCppMachineClient(HttpClient client, TimeProvider? timeP
             }
             else
             {
-                models.Add(new MachineModel(id, aliases.AsReadOnly(), RouterResidency(Property(item, "status"))));
+                var status = Property(item, "status");
+                var residency = RouterResidency(status);
+                var coldStartAllowed = residency is MachineResidency.Registered or MachineResidency.Failed &&
+                    (allowDownloads || UsesOfflineWorker(status, id));
+                models.Add(new MachineModel(id, aliases.AsReadOnly(), residency, ColdStartAllowed: coldStartAllowed));
             }
         }
 
         return models.AsReadOnly();
+    }
+
+    private static bool UsesOfflineWorker(JsonElement status, string id)
+    {
+        // The effective preset distinguishes --offline from another argument whose value happens to be "--offline".
+        var args = Property(status, "args");
+        var preset = ReadString(Property(status, "preset"));
+        if (preset is null || args.ValueKind != JsonValueKind.Array)
+        {
+            return false;
+        }
+
+        var offlineArg = false;
+        foreach (var argument in args.EnumerateArray())
+        {
+            var value = ReadString(argument);
+            // The Docker Hub resolver can contact the network before the offline download check.
+            if (argument.ValueKind != JsonValueKind.String || value is "--docker-repo" or "-dr")
+            {
+                return false;
+            }
+            offlineArg |= value == "--offline";
+        }
+        // llama.cpp's preset renderer uses LF and escapes newlines inside option values.
+        var lines = preset.Split('\n');
+        if (!offlineArg || lines[0] != $"[{id}]")
+        {
+            return false;
+        }
+
+        string? offline = null;
+        var continuation = false;
+        foreach (var line in lines.AsSpan(1))
+        {
+            var continuedValue = continuation;
+            continuation = line.EndsWith('\\');
+            if (continuedValue)
+            {
+                continue;
+            }
+
+            var parts = line.Split(" = ", 2, StringSplitOptions.None);
+            if (parts.Length != 2)
+            {
+                continue;
+            }
+            switch (parts[0])
+            {
+                case "offline" when offline is null:
+                    offline = parts[1];
+                    break;
+                case "offline":
+                case "docker-repo":
+                    return false;
+            }
+        }
+
+        return offline is "1" or "true" or "on" or "enabled";
     }
 
     private async Task<MachineModel> ObserveSlotsAsync(
@@ -304,7 +377,7 @@ public sealed class LlamaCppMachineClient(HttpClient client, TimeProvider? timeP
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            using var response = await client.SendAsync(request, cancellationToken);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
             var status = (int)response.StatusCode;
             if (!response.IsSuccessStatusCode)
             {
