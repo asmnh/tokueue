@@ -26,6 +26,7 @@ builder.Services.AddSingleton(services => new SynchronousAbandonment(
 builder.Services.AddHostedService(services => services.GetRequiredService<SynchronousAbandonment>());
 builder.Services.AddSingleton(new SynchronousScheduler(instanceId));
 builder.Services.AddSingleton<DispatchObservations>();
+builder.Services.AddSingleton<DispatchContext>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
@@ -33,6 +34,7 @@ builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => clien
 builder.Services.AddHttpClient<IInferenceMachineClient, LlamaCppMachineClient>(
     client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddHostedService<SynchronousDispatch>();
 
 var app = builder.Build();
@@ -40,6 +42,7 @@ var routing = await DatabaseStartup.InitializeAsync(
     app.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>(),
     builder.Configuration.GetSection("Routing"), bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
 activeRouting = routing;
+app.Services.GetRequiredService<DispatchObservations>().Publish(FleetObserver.InitialSnapshot(routing));
 
 app.Use((context, next) =>
 {
@@ -53,10 +56,7 @@ app.Use((context, next) =>
     return next(context);
 });
 
-app.MapPost("/v1/chat/completions",
-    (HttpContext context, IDbContextFactory<TokueueDbContext> database, ILogger<AdmissionEndpoint> logger,
-        SynchronousAbandonment abandonment, SynchronousScheduler scheduler) =>
-        AdmissionEndpoint.HandleAsync(context, database, logger, instanceId, routing, abandonment, scheduler, app.Lifetime.ApplicationStopping));
+app.MapPost("/v1/chat/completions", AdmissionEndpoint.HandleAsync);
 
 await app.RunAsync();
 

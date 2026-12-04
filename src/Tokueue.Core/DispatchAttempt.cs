@@ -5,7 +5,8 @@ public enum DispatchStatus
     Started,
     Succeeded,
     Failed,
-    Interrupted
+    Interrupted,
+    Deferred
 }
 
 public sealed class DispatchAttempt

@@ -2,7 +2,7 @@ using Tokueue.Core;
 
 namespace Tokueue.Scheduler;
 
-public sealed record DispatchRequest(QueuedSubmission Submission, IReadOnlyList<DispatchTarget> Targets);
+public sealed record DispatchRequest(QueuedSubmission Submission, IReadOnlyList<DispatchTarget> Targets, InferenceDemand Demand = default);
 public sealed record RankedDispatch(QueuedSubmission Submission, DispatchTarget Target, DispatchScore Score);
 
 public sealed record DispatchScore(
@@ -13,10 +13,11 @@ public sealed record DispatchScore(
     bool? IsResident,
     double LoadCost,
     int? AvailableSlots,
-    double? MemoryPressure)
+    double? MemoryPressure,
+    bool? EstimatedContextFit)
 {
     public double Total => QueueAgeSeconds + UrgencyBoost + (PreferredModel ? 8 : 0) + (CacheHit ? 6 : 0) +
-        (IsResident == true ? 6 : 0) - LoadCost + Math.Clamp(AvailableSlots ?? 0, 0, 8) - (MemoryPressure ?? 0) * 4;
+        (IsResident == true ? 6 : 0) - LoadCost + Math.Clamp(AvailableSlots ?? 0, 0, 8) - (MemoryPressure ?? 0) * 4 - (EstimatedContextFit == false ? 15 : 0);
 }
 
 public static class DispatchRanking
@@ -33,13 +34,13 @@ public static class DispatchRanking
             foreach (var target in request.Targets)
             {
                 var observation = observations.GetValueOrDefault(target.Pair);
-                if (observation?.AvailableSlots is <= 0)
+                if (observation?.CanRun(request.Demand, now) == false)
                 {
                     continue;
                 }
 
                 ranked.Add(new RankedDispatch(request.Submission, target,
-                    Score(request.Submission, target, observation, affinity, now)));
+                    Score(request, target, observation, affinity, now)));
             }
         }
 
@@ -52,8 +53,9 @@ public static class DispatchRanking
     }
 
     private static DispatchScore Score(
-        QueuedSubmission submission, DispatchTarget target, DispatchObservation? observation, CacheAffinity affinity, DateTimeOffset now)
+        DispatchRequest request, DispatchTarget target, DispatchObservation? observation, CacheAffinity affinity, DateTimeOffset now)
     {
+        var submission = request.Submission;
         // Queue age has no cap so that bounded preferences cannot starve comparable older work.
         var age = Math.Max(0, (now - submission.AcceptedAt).TotalSeconds);
         var urgency = submission.ExpectedLatency switch
@@ -66,11 +68,11 @@ public static class DispatchRanking
         };
 
         var preferredModel = target.ModelId.Equals(submission.SpecificModel, StringComparison.OrdinalIgnoreCase);
-        var cacheHit = affinity.Matches(submission, target.Pair);
+        var cacheHit = affinity.Matches(submission, target.Pair, observation?.ResidencyGeneration ?? 0);
         var loadCost = Math.Clamp(observation?.EstimatedLoadTime?.TotalSeconds ?? 0, 0, 120) / 10;
         var pressure = observation?.MemoryPressure is >= 0 and <= 1 ? observation.MemoryPressure : null;
 
         return new DispatchScore(age, urgency, preferredModel, cacheHit, observation?.IsResident,
-            loadCost, observation?.AvailableSlots, pressure);
+            loadCost, observation?.AvailableSlots, pressure, request.Demand.EstimateFitsContext(observation?.ContextTokens));
     }
 }

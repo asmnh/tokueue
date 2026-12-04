@@ -13,10 +13,10 @@ public sealed record InferenceResponse(int StatusCode, string Body)
 {
     public bool IsSuccess => StatusCode is >= 200 and < 300;
 
-    public static InferenceResponse Error(int statusCode, string code, string message) =>
+    public static InferenceResponse Error(int statusCode, string code, string message, string? parameter = null) =>
         new(statusCode, JsonSerializer.Serialize(new
         {
-            error = new { message, type = "server_error", param = (string?)null, code }
+            error = new { message, type = statusCode >= 500 ? "server_error" : "invalid_request_error", param = parameter, code }
         }));
 }
 

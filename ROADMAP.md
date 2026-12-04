@@ -44,7 +44,7 @@ On disconnect, Tokueue releases the waiter, propagates cancellation to any activ
 
 ### 3. Schedule across machines and manage model residency
 
-The first milestone 3 slice enumerates every statically eligible node and model and ranks live synchronous submissions when the single global slot opens. It uses bounded scheduling hints and unbounded queue aging. Automatic observation, machine lifecycle operations, and multi-slot allocation follow separately.
+The implemented milestone 3 slices enumerate and rank eligible node and model pairs and poll llama.cpp for live readiness and capacity. The router distinguishes configured impossibilities from temporary unavailability, keeps one global slot, and defers claims when a newer observation rules out the selected pair. Managed cold loads, model lifecycle operations, and multi-slot allocation follow separately.
 
 1. **Wake and observe.** Wake on committed submission, inference completion, and changes to node availability. Add a periodic tick for recovery and aging. Coalesce triggers into one scheduling loop. A trigger arriving during a scan must cause another pass. Take a consistent snapshot of open submissions, configured candidates, current node observations and in-flight reservations. Scan every outstanding submission, with only queued work eligible for a new attempt.
 2. **Filter.** Enumerate eligible `(submission, node, model)` triples. Apply group membership, required capabilities, supported input/context size, model availability, node health and resource feasibility. Separate an impossible request from a temporarily busy or offline fleet. The latter stays queued under a documented wait/expiry policy.

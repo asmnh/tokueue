@@ -9,13 +9,14 @@ public sealed record DispatchTarget(string NodeId, string ModelId, Uri BaseUrl, 
     public DispatchPair Pair => new(NodeId, ModelId);
 }
 
-public sealed class SynchronousWaiter(CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets)
+public sealed class SynchronousWaiter(CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets, InferenceDemand demand)
 {
     private readonly TaskCompletionSource<InferenceResponse> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int committed;
 
     public CancellationToken Cancellation { get; } = cancellation;
     public IReadOnlyList<DispatchTarget> Targets { get; } = targets;
+    public InferenceDemand Demand { get; } = demand;
     public Task<InferenceResponse> Response => completion.Task;
     public bool IsLive => Volatile.Read(ref committed) != 0 && !Cancellation.IsCancellationRequested;
 
@@ -35,9 +36,9 @@ public sealed class SynchronousScheduler(Guid instanceId)
 
     public Guid InstanceId { get; } = instanceId;
 
-    public SynchronousWaiter Register(Guid id, IReadOnlyList<DispatchTarget> targets, CancellationToken cancellation)
+    public SynchronousWaiter Register(Guid id, IReadOnlyList<DispatchTarget> targets, CancellationToken cancellation, InferenceDemand demand = default)
     {
-        var waiter = new SynchronousWaiter(cancellation, targets);
+        var waiter = new SynchronousWaiter(cancellation, targets, demand);
         if (!waiters.TryAdd(id, waiter))
         {
             throw new InvalidOperationException("The submission already has a synchronous waiter.");

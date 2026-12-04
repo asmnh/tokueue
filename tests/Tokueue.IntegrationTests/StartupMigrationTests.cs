@@ -5,6 +5,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Testcontainers.PostgreSql;
+using Tokueue.Api;
 using Tokueue.InferenceClient;
 using Tokueue.LlamaCppInference;
 using Xunit;
@@ -30,11 +31,17 @@ public class StartupMigrationTests
                     builder.UseSetting("ConnectionStrings:Postgres", connectionString);
                     builder.UseSetting("Bootstrap:ApiKey", "migration-integration-key");
                     builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
-                        new Dictionary<string, string?> { ["Routing:Downloads:Enabled"] = "false" }));
+                        new Dictionary<string, string?>
+                        {
+                            ["Routing:Downloads:Enabled"] = "false",
+                            ["Routing:Observation:PollIntervalMs"] = "4000"
+                        }));
                 });
             using var client = api.CreateClient();
             api.Services.GetRequiredService<IInferenceMachineClient>().Should().BeOfType<LlamaCppMachineClient>();
             api.Services.GetRequiredService<ModelDownloadOptions>().Enabled.Should().Be(start == 1);
+            api.Services.GetRequiredService<RoutingConfiguration>().Observation.PollInterval.Should()
+                .Be(TimeSpan.FromMilliseconds(start == 0 ? 4000 : 1900));
 
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync(cancellationToken);
@@ -54,12 +61,12 @@ public class StartupMigrationTests
             if (start == 0)
             {
                 await reader.DisposeAsync();
-                await using var enableDownloads = new NpgsqlCommand(
+                await using var persistRouting = new NpgsqlCommand(
                     """
                     INSERT INTO "RoutingOverrides" ("Key", "Value")
-                    VALUES ('Routing:Downloads:Enabled', 'true')
+                    VALUES ('Routing:Downloads:Enabled', 'true'), ('Routing:Observation:PollIntervalMs', '1900')
                     """, connection);
-                await enableDownloads.ExecuteNonQueryAsync(cancellationToken);
+                await persistRouting.ExecuteNonQueryAsync(cancellationToken);
             }
         }
     }

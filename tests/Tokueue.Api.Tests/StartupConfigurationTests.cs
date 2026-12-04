@@ -4,6 +4,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Primitives;
 using Tokueue.Api;
 using Tokueue.Core;
+using Tokueue.Scheduler;
 using Xunit;
 
 namespace Tokueue.Api.Tests;
@@ -118,17 +119,28 @@ public sealed class StartupConfigurationTests
     public void File_environment_and_database_use_the_same_case_insensitive_fields_and_precedence()
     {
         WithRoutingFile("""
-            {"routing":{"nodes":{"local":{"BaseUrl":"http://file.example"}},"groups":{"staged":{"Enabled":false}}}}
+            {"routing":{"nodes":{"local":{"BaseUrl":"http://file.example"}},"groups":{"staged":{"Enabled":false}},
+                "downloads":{"Enabled":false},"observation":{"PollIntervalMs":2500}}}
             """, configuration =>
         {
             var runtime = RoutingConfiguration.Load(configuration.GetSection("Routing"), []);
             runtime.Nodes["local"].BaseUrl.Should().Be(new Uri("http://runtime.example"));
             runtime.Groups.Should().NotContainKey("staged");
+            runtime.AllowModelDownloads.Should().BeTrue();
+            runtime.Observation.PollInterval.Should().Be(TimeSpan.FromMilliseconds(3000));
 
             var persisted = RoutingConfiguration.Load(configuration.GetSection("Routing"),
-                new Dictionary<string, string> { ["ROUTING:NODES:LOCAL:BASEURL"] = "http://persisted.example" });
+                new Dictionary<string, string>
+                {
+                    ["ROUTING:NODES:LOCAL:BASEURL"] = "http://persisted.example",
+                    ["ROUTING:DOWNLOADS:ENABLED"] = "false",
+                    ["ROUTING:OBSERVATION:POLLINTERVALMS"] = "500"
+                });
             persisted.Nodes["local"].BaseUrl.Should().Be(new Uri("http://persisted.example"));
-        }, ("Routing__Nodes__LOCAL__BASEURL", "http://runtime.example"));
+            persisted.AllowModelDownloads.Should().BeFalse();
+            persisted.Observation.PollInterval.Should().Be(TimeSpan.FromMilliseconds(500));
+        }, ("Routing__Nodes__LOCAL__BASEURL", "http://runtime.example"),
+            ("ROUTING__DOWNLOADS__ENABLED", "true"), ("ROUTING__OBSERVATION__POLLINTERVALMS", "3000"));
     }
 
     [Fact]
@@ -156,6 +168,87 @@ public sealed class StartupConfigurationTests
         routing.Groups["default"].Models.Should().Equal("m");
         routing.Groups["default"].CapabilityTags.Should().BeEmpty();
         routing.Models["m"].Capabilities.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void Legacy_configuration_without_observation_fields_uses_compatibility_defaults()
+    {
+        var config = Configuration(
+            ("Routing:Nodes:a:BaseUrl", "http://a.example"), ("Routing:Models:m:BackendModel", "file-model"),
+            ("Routing:Models:m:Nodes", "a"), ("Routing:Groups:default:Models", "m"));
+
+        var routing = RoutingConfiguration.Load(config.GetSection("Routing"), []);
+
+        routing.Observation.Should().Be(new ProbeSettings(TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(1500), 4));
+        routing.Nodes["a"].MaxSlots.Should().Be(1);
+        routing.Nodes["a"].MemoryBudgetMiB.Should().BeNull();
+    }
+
+    [Fact]
+    public void Fleet_settings_use_file_then_environment_then_persisted_precedence()
+    {
+        WithRoutingFile("""
+            {"Routing":{"Observation":{"PollIntervalMs":500},
+                "Nodes":{"local":{"MaxSlots":2,"MemoryBudgetMiB":1024}},
+                "Models":{"m":{"EstimatedMemoryMiB":1024,"ContextTokens":2048,"MaxInputBytes":8192,"EstimatedLoadTimeMs":0}}}}
+            """, configuration =>
+        {
+            var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), new Dictionary<string, string>
+            {
+                ["ROUTING:OBSERVATION:POLLINTERVALMS"] = "300",
+                ["Routing:Models:m:EstimatedMemoryMiB"] = "512"
+            });
+
+            routing.Observation.PollInterval.Should().Be(TimeSpan.FromMilliseconds(300));
+            routing.Observation.ProbeTimeout.Should().Be(TimeSpan.FromMilliseconds(1500));
+            routing.Nodes["local"].MaxSlots.Should().Be(3);
+            routing.Nodes["local"].MemoryBudgetMiB.Should().Be(1024);
+            var model = routing.Models["m"];
+            model.EstimatedMemoryMiB.Should().Be(512);
+            model.ContextTokens.Should().Be(2048);
+            model.MaxInputBytes.Should().Be(8192);
+            model.EstimatedLoadTime.Should().Be(TimeSpan.Zero);
+        }, ("Routing__Observation__PollIntervalMs", "400"), ("Routing__Nodes__local__MaxSlots", "3"));
+    }
+
+    [Theory]
+    [InlineData("Routing:Nodes:local:MaxSlots", "0")]
+    [InlineData("Routing:Nodes:local:MemoryBudgetMiB", "-1")]
+    [InlineData("Routing:Models:m:EstimatedMemoryMiB", "1.5")]
+    [InlineData("Routing:Models:m:ContextTokens", "0")]
+    [InlineData("Routing:Models:m:MaxInputBytes", "invalid")]
+    [InlineData("Routing:Models:m:EstimatedLoadTimeMs", "-1")]
+    [InlineData("Routing:Observation:PollIntervalMs", "0")]
+    [InlineData("Routing:Observation:ProbeTimeoutMs", "0")]
+    [InlineData("Routing:Observation:MaxConcurrentProbes", "invalid")]
+    [InlineData("Routing:Observation:Typo", "40")]
+    [InlineData("Routing:Observation:ProbeTimeoutMs:extra", "40")]
+    [InlineData("Routing:Observation", "scalar")]
+    public void Rejects_invalid_fleet_settings_and_structures(string setting, string value)
+    {
+        var configuration = Defaults();
+        configuration[setting] = value;
+        var error = Assert.Throws<InvalidOperationException>(() => RoutingConfiguration.Load(configuration.GetSection("Routing"), []));
+        error.Message.Should().Contain(setting.Replace(":extra", ""));
+    }
+
+    [Fact]
+    public void Hard_capacity_excludes_incompatible_pairs_and_an_input_estimate_remains_admissible()
+    {
+        var configuration = Defaults();
+        configuration["Routing:Nodes:local:MemoryBudgetMiB"] = "100";
+        configuration["Routing:Nodes:extra:BaseUrl"] = "http://extra.example";
+        configuration["Routing:Nodes:extra:MemoryBudgetMiB"] = "200";
+        configuration["Routing:Models:m:Nodes"] = "local,extra";
+        configuration["Routing:Models:m:EstimatedMemoryMiB"] = "150";
+        configuration["Routing:Models:m:ContextTokens"] = "200";
+        configuration["Routing:Models:m:MaxInputBytes"] = "1000";
+        var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), []);
+
+        routing.EnumerateTargets("default", [], new InferenceDemand(1000, 1000, 50)).Select(target => target.NodeId)
+            .Should().Equal("extra");
+        routing.EnumerateTargets("default", [], new InferenceDemand(1001, 200, null)).Should().BeEmpty();
+        routing.EnumerateTargets("default", [], new InferenceDemand(100, 30, 200)).Should().BeEmpty();
     }
 
     [Fact]
@@ -366,6 +459,9 @@ public sealed class StartupConfigurationTests
     }
 
     private static IConfigurationRoot Defaults() => Configuration(
+        ("Routing:Observation:PollIntervalMs", "2000"),
+        ("Routing:Observation:ProbeTimeoutMs", "1500"),
+        ("Routing:Observation:MaxConcurrentProbes", "4"),
         ("Routing:Nodes:local:BaseUrl", "http://localhost:8080"),
         ("Routing:Models:m:BackendModel", "file-model"),
         ("Routing:Models:m:Nodes", "local"),

@@ -39,18 +39,29 @@ public sealed class SynchronousDispatch(
             }
 
             var submissions = await WithDatabaseRetryAsync(
-                (database, cancellation) => DispatchStore.ReadQueuedAsync(database, scheduler.InstanceId, live, cancellation),
+                (database, cancellation) => DispatchStore.ReadQueuedAsync(database, scheduler.InstanceId, live, clock.GetUtcNow(), cancellation),
                 stoppingToken);
             var requests = new List<DispatchRequest>(submissions.Length);
             foreach (var submission in submissions)
             {
                 if (scheduler.GetLive(submission.Id) is { } queuedWaiter)
                 {
-                    requests.Add(new DispatchRequest(submission, queuedWaiter.Targets));
+                    requests.Add(new DispatchRequest(submission, queuedWaiter.Targets, queuedWaiter.Demand));
                 }
             }
 
-            var best = DispatchRanking.Rank(requests, observations.Snapshot, affinity, clock.GetUtcNow()).FirstOrDefault();
+            var snapshot = observations.Snapshot;
+            var now = clock.GetUtcNow();
+            foreach (var request in requests)
+            {
+                if (DispatchObservations.AllIncompatible(request.Targets, request.Demand, snapshot, now) &&
+                    scheduler.GetLive(request.Submission.Id) is { } incompatibleWaiter)
+                {
+                    await RefuseIncompatibleAsync(request, incompatibleWaiter, stoppingToken);
+                }
+            }
+
+            var best = DispatchRanking.Rank(requests, snapshot, affinity, now).FirstOrDefault();
             if (best is null)
             {
                 return;
@@ -60,6 +71,19 @@ public sealed class SynchronousDispatch(
             {
                 await DispatchAsync(best, selectedWaiter, stoppingToken);
             }
+        }
+    }
+
+    private async Task RefuseIncompatibleAsync(DispatchRequest request, SynchronousWaiter waiter, CancellationToken stoppingToken)
+    {
+        var response = InferenceResponse.Error(400, "model_not_eligible",
+            "The model group has no compatible node and model for this request.", "model");
+        if (await WithDatabaseRetryAsync((database, cancellation) =>
+            DispatchStore.RefuseQueuedAsync(database, scheduler.InstanceId, request.Submission.Id, response.Body, clock.GetUtcNow(),
+                () => DispatchObservations.AllIncompatible(request.Targets, request.Demand, observations.Snapshot, clock.GetUtcNow()),
+                waiter.Cancellation, cancellation), stoppingToken))
+        {
+            waiter.Complete(response);
         }
     }
 
@@ -77,8 +101,10 @@ public sealed class SynchronousDispatch(
                 NodeId = target.NodeId,
                 ModelId = target.ModelId,
                 Status = DispatchStatus.Started,
-                StartedAt = DateTimeOffset.UtcNow
-            }, waiter.Cancellation, cancellation), stoppingToken);
+                StartedAt = clock.GetUtcNow()
+            }, waiter.Cancellation, cancellation, () =>
+                observations.Snapshot.GetValueOrDefault(target.Pair)?.CanRun(waiter.Demand, clock.GetUtcNow()) != false),
+            stoppingToken);
 
         if (attempt is null || waiter.Cancellation.IsCancellationRequested)
         {
@@ -94,13 +120,24 @@ public sealed class SynchronousDispatch(
             return;
         }
 
+        var observation = observations.Snapshot.GetValueOrDefault(target.Pair);
+        if (observation?.CanRun(waiter.Demand, clock.GetUtcNow()) == false)
+        {
+            var deferredAt = clock.GetUtcNow();
+            await WithDatabaseRetryAsync((database, cancellation) =>
+                DispatchStore.DeferAsync(database, attempt, deferredAt, deferredAt, waiter.Cancellation, cancellation),
+                stoppingToken);
+            logger.LogInformation("Deferred attempt {DispatchAttemptId} before inference because its target became unavailable", attempt.Id);
+            return;
+        }
+
         var score = selected.Score;
         logger.LogInformation(
             "Ranked submission {SubmissionId} on router instance {RouterInstanceId} for node {NodeId} and model {ModelId}: " +
             "score {RoutingScore}, age {QueueAgeSeconds}s, urgency {UrgencyBoost}, preferred model {PreferredModel}, cache hit {CacheHit}, " +
-            "resident {IsResident}, load cost {LoadCost}, available slots {AvailableSlots}, memory pressure {MemoryPressure}",
+            "resident {IsResident}, load cost {LoadCost}, available slots {AvailableSlots}, memory pressure {MemoryPressure}, estimated context fit {EstimatedContextFit}",
             submission.Id, scheduler.InstanceId, target.NodeId, target.ModelId, score.Total, score.QueueAgeSeconds, score.UrgencyBoost,
-            score.PreferredModel, score.CacheHit, score.IsResident, score.LoadCost, score.AvailableSlots, score.MemoryPressure);
+            score.PreferredModel, score.CacheHit, score.IsResident, score.LoadCost, score.AvailableSlots, score.MemoryPressure, score.EstimatedContextFit);
 
         affinity.Forget(target.Pair);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(waiter.Cancellation, stoppingToken);
@@ -122,7 +159,7 @@ public sealed class SynchronousDispatch(
         }
 
         attempt.InferenceDuration = Stopwatch.GetElapsedTime(started);
-        attempt.CompletedAt = DateTimeOffset.UtcNow;
+        attempt.CompletedAt = clock.GetUtcNow();
         SetOutcome(attempt, response);
 
         var completion = await CommitAsync(attempt, waiter, stoppingToken);
@@ -137,7 +174,7 @@ public sealed class SynchronousDispatch(
         {
             if (response.IsSuccess)
             {
-                affinity.Record(submission, target.Pair);
+                affinity.Record(submission, target.Pair, observation?.ResidencyGeneration ?? 0);
             }
             logger.LogInformation(
                 "Dispatch attempt {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
