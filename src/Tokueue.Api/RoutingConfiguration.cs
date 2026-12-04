@@ -19,6 +19,7 @@ public sealed record RoutingConfiguration(
     ProbeSettings Observation)
 {
     public bool AllowModelDownloads { get; init; }
+    public int MaxInterruptedRetries { get; init; }
 
     private static readonly FrozenDictionary<string, FrozenSet<string>> Fields =
         new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
@@ -37,7 +38,8 @@ public sealed record RoutingConfiguration(
                 .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
             ["Residency"] = new[] { "PreparationTimeoutMs", "PollIntervalMs", "LoadSampleMaxAgeMs" }
                 .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
-            ["Downloads"] = new[] { "Enabled" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
+            ["Downloads"] = new[] { "Enabled" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            ["AsyncExecution"] = new[] { "MaxInterruptedRetries" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     private static readonly ResidencyOptions ResidencyDefaults =
         new(TimeSpan.FromSeconds(60), TimeSpan.FromMilliseconds(250), TimeSpan.FromMinutes(30));
@@ -74,7 +76,8 @@ public sealed record RoutingConfiguration(
         return new RoutingConfiguration(nodes, models, groups, ReadObservation(routing.GetSection("Observation")))
         {
             Residency = ReadResidency(routing.GetSection("Residency")),
-            AllowModelDownloads = ReadBoolean(routing.GetSection("Downloads:Enabled"), defaultValue: false)
+            AllowModelDownloads = ReadBoolean(routing.GetSection("Downloads:Enabled"), defaultValue: false),
+            MaxInterruptedRetries = ReadInt(routing.GetSection("AsyncExecution"), "MaxInterruptedRetries", minimum: 0) ?? 0
         };
     }
 

@@ -39,8 +39,9 @@ public static class SubmissionStore
                 .SetProperty(delivery => delivery.Status, DeliveryStatus.Pending)
                 .SetProperty(delivery => delivery.NextAttemptAt, dueAt), cancellationToken);
 
-    public static async Task<int> InterruptAsyncSubmissionsAsync(
-        TokueueDbContext database, string outcome, int statusCode, DateTimeOffset interruptedAt, CancellationToken cancellationToken)
+    public static async Task<(int Failed, int Requeued)> RecoverAsynchronousSubmissionsAsync(
+        TokueueDbContext database, string outcome, int statusCode, DateTimeOffset interruptedAt, int maxInterruptedRetries,
+        CancellationToken cancellationToken)
     {
         var outstanding = database.Submissions.Where(submission =>
             submission.Mode == SubmissionMode.Asynchronous && submission.Status == ExecutionStatus.Dispatching);
@@ -52,13 +53,26 @@ public static class SubmissionStore
                 .SetProperty(attempt => attempt.Outcome, outcome)
                 .SetProperty(attempt => attempt.ResponseStatusCode, statusCode), cancellationToken);
 
+        var requeued = 0;
+        if (maxInterruptedRetries > 0)
+        {
+            var interrupted = database.DispatchAttempts.Where(attempt => attempt.Status == DispatchStatus.Interrupted);
+            requeued = await outstanding.Where(submission =>
+                interrupted.Any(attempt => attempt.SubmissionId == submission.Id && attempt.CompletedAt == interruptedAt) &&
+                interrupted.Count(attempt => attempt.SubmissionId == submission.Id) <= maxInterruptedRetries)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(submission => submission.Status, ExecutionStatus.Queued)
+                    .SetProperty(submission => submission.NextAttemptAt, interruptedAt), cancellationToken);
+        }
+
         await QueueCallbacksAsync(database.CallbackDeliveries.Where(delivery =>
             outstanding.Any(submission => submission.Id == delivery.SubmissionId)), interruptedAt, cancellationToken);
-        return await outstanding.ExecuteUpdateAsync(setters => setters
+        var failed = await outstanding.ExecuteUpdateAsync(setters => setters
             .SetProperty(submission => submission.Status, ExecutionStatus.Failed)
             .SetProperty(submission => submission.Outcome, outcome)
             .SetProperty(submission => submission.NextAttemptAt, (DateTimeOffset?)null)
             .SetProperty(submission => submission.CompletedAt, interruptedAt), cancellationToken);
+        return (failed, requeued);
     }
 
     public static async Task AbandonDisconnectedAsync(

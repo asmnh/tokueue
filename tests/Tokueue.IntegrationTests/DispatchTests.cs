@@ -194,6 +194,60 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         backend.CallCount.Should().Be(2);
     }
 
+    [Fact]
+    public async Task Opted_in_uncertain_retries_are_capped_by_persisted_interrupted_attempts()
+    {
+        await using var backend = await FakeBackend.StartAsync(async call =>
+        {
+            await WaitForCancellation(call.Aborted);
+            return (200, Completion);
+        });
+        Guid submissionId;
+        Guid deliveryId;
+        await using (var original = Start(backend))
+        {
+            using var client = original.CreateClient();
+            using var accepted = await Complete(client, asynchronous: true, cancellationToken: TestCancellation);
+            submissionId = await ReadSubmissionId(accepted);
+            deliveryId = await Scalar<Guid>("""SELECT "Id" FROM "CallbackDeliveries" WHERE "SubmissionId" = @id """, submissionId);
+            var call = await backend.NextAsync();
+            await original.DisposeAsync().AsTask().WaitAsync(Deadline, TestCancellation);
+            await WaitForCancellation(call.Aborted);
+        }
+
+        await Scalar<string>("""
+            INSERT INTO "RoutingOverrides" ("Key", "Value")
+            VALUES ('Routing:AsyncExecution:MaxInterruptedRetries', '1') RETURNING "Key"
+            """);
+        await using (var retry = Start(backend))
+        {
+            using var client = retry.CreateClient();
+            var call = await backend.NextAsync();
+            (await Scalar<long>("""
+                SELECT COUNT(*) FROM "DispatchAttempts"
+                WHERE "SubmissionId" = @id AND "Status" = 'Interrupted' AND "Outcome"->'error'->>'code' = 'execution_interrupted'
+                """, submissionId)).Should().Be(1);
+            (await Scalar<long>("""
+                SELECT COUNT(*) FROM "CallbackDeliveries"
+                WHERE "Id" = @id AND "Status" = 'WaitingForOutcome' AND "NextAttemptAt" IS NULL
+                """, deliveryId)).Should().Be(1);
+            await retry.DisposeAsync().AsTask().WaitAsync(Deadline, TestCancellation);
+            await WaitForCancellation(call.Aborted);
+        }
+
+        await using var exhausted = Start(backend);
+        using var connected = exhausted.CreateClient();
+        (await Scalar<long>("""
+            SELECT COUNT(*) FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
+            WHERE c."Id" = @id AND c."Status" = 'Pending' AND c."NextAttemptAt" = s."CompletedAt"
+                AND s."Status" = 'Failed' AND s."Outcome"->'error'->>'code' = 'execution_interrupted'
+            """, deliveryId)).Should().Be(1);
+        (await Scalar<long>("""
+            SELECT COUNT(*) FROM "DispatchAttempts" WHERE "SubmissionId" = @id AND "Status" = 'Interrupted'
+            """, submissionId)).Should().Be(2);
+        backend.CallCount.Should().Be(2);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
