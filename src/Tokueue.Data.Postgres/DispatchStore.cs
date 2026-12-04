@@ -20,6 +20,8 @@ public sealed record OutstandingSubmission(
         (NextAttemptAt is null || NextAttemptAt <= now);
 }
 
+public sealed record RecentDispatchDeferral(Guid SubmissionId, string NodeId, string ModelId, DateTimeOffset CompletedAt);
+
 public static class DispatchStore
 {
     public static bool IsStorageFailure(Exception error) =>
@@ -38,6 +40,15 @@ public static class DispatchStore
                     ? new InferenceDemand(submission.InputBytes.Value, submission.EstimatedPromptTokens.Value,
                         submission.RequestedCompletionTokens)
                     : null))
+            .ToArrayAsync(cancellationToken);
+
+    public static Task<RecentDispatchDeferral[]> ReadRecentDeferralsAsync(
+        TokueueDbContext database, Guid[] submissionIds, DateTimeOffset newerThan, CancellationToken cancellationToken) =>
+        database.DispatchAttempts.AsNoTracking()
+            .Where(attempt => submissionIds.Contains(attempt.SubmissionId) &&
+                attempt.Status == DispatchStatus.Deferred && attempt.CompletedAt > newerThan)
+            .Select(attempt => new RecentDispatchDeferral(
+                attempt.SubmissionId, attempt.NodeId, attempt.ModelId, attempt.CompletedAt!.Value))
             .ToArrayAsync(cancellationToken);
 
     public static Task<string?> ReadLegacyPayloadAsync(TokueueDbContext database, Guid submissionId, CancellationToken cancellationToken) =>

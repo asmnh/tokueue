@@ -52,7 +52,8 @@ builder.Services.AddSingleton(services =>
         services.GetRequiredService<DispatchCapacity>());
 });
 builder.Services.AddHostedService<FleetObserver>();
-builder.Services.AddHostedService<SynchronousDispatch>();
+builder.Services.AddSingleton<IAsynchronousRouting, AsynchronousRouting>();
+builder.Services.AddHostedService<FleetDispatch>();
 
 var app = builder.Build();
 (activeRouting, activeCallbacks) = await DatabaseStartup.InitializeAsync(

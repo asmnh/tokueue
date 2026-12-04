@@ -8,19 +8,22 @@ using Tokueue.InferenceClient;
 
 namespace Tokueue.Scheduler;
 
-public sealed class SynchronousDispatch(
+public sealed class FleetDispatch(
     SynchronousScheduler scheduler,
     IDbContextFactory<TokueueDbContext> factory,
     IInferenceClient inference,
     DispatchObservations observations,
     ModelResidency residency,
     DispatchCapacity capacity,
+    IAsynchronousRouting asynchronousRouting,
     TimeProvider clock,
-    ILogger<SynchronousDispatch> logger) : BackgroundService
+    ILogger<FleetDispatch> logger) : BackgroundService
 {
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(1);
     private readonly CacheAffinity affinity = new();
     private readonly Dictionary<Guid, Task> running = new();
+    private Task? legacyMeasurement;
+    private Task? asynchronousRefusal;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -78,43 +81,77 @@ public sealed class SynchronousDispatch(
         var submissions = await DispatchStore.ReadOutstandingAsync(database, stoppingToken);
         var snapshot = observations.Snapshot;
         var now = clock.GetUtcNow();
+        var due = submissions.Where(row => row.CanDispatch(scheduler.InstanceId, now) && !running.ContainsKey(row.Submission.Id)).ToArray();
+        if (legacyMeasurement?.IsCompleted != false &&
+            due.Where(row => row is { Mode: SubmissionMode.Asynchronous, Demand: null })
+                .MinBy(row => (row.Submission.AcceptedAt, row.Submission.Id)) is { } legacy)
+        {
+            var id = legacy.Submission.Id;
+            legacyMeasurement = Launch(id, () => MeasureLegacyAsync(id, stoppingToken), stoppingToken);
+        }
+
+        var asynchronousIds = due.Where(row => row is { Mode: SubmissionMode.Asynchronous, Demand: not null })
+            .Select(row => row.Submission.Id).ToArray();
+        var deferrals = asynchronousIds.Length == 0 ? [] :
+            await DispatchStore.ReadRecentDeferralsAsync(database, asynchronousIds, now - RetryDelay, stoppingToken);
+        var deferredBySubmission = deferrals.ToLookup(attempt => attempt.SubmissionId);
+
         var requests = new List<DispatchRequest>();
-        var waiters = new Dictionary<Guid, SynchronousWaiter>();
-        foreach (var row in submissions)
+        var workBySubmission = new Dictionary<Guid, DispatchWork>();
+        var canRefuseAsynchronously = asynchronousRefusal?.IsCompleted != false;
+        DispatchWork? oldestRefusal = null;
+        foreach (var row in due)
         {
             var submission = row.Submission;
-            if (!row.CanDispatch(scheduler.InstanceId, now) || running.ContainsKey(submission.Id) ||
-                scheduler.GetLive(submission.Id) is not { } waiter)
+            var waiter = row.Mode == SubmissionMode.Synchronous ? scheduler.GetLive(submission.Id) : null;
+            if (row.Mode == SubmissionMode.Synchronous ? waiter is null : row.Demand is null)
             {
                 continue;
             }
 
-            var request = new DispatchRequest(submission, waiter.Targets, waiter.Demand);
-            if (DispatchObservations.AllIncompatible(request.Targets, request.Demand, snapshot, now))
+            var demand = waiter?.Demand ?? row.Demand!.Value;
+            var targets = waiter?.Targets ?? asynchronousRouting.Resolve(row.ModelGroup, row.RequiredCapabilities, demand);
+            var request = new DispatchRequest(submission, targets, demand);
+            var work = new DispatchWork(request, row.Mode, waiter, deferredBySubmission[submission.Id]);
+            if (IsIncompatible(request, snapshot, now))
             {
-                Launch(submission.Id, () => RefuseIncompatibleAsync(request, waiter, stoppingToken), stoppingToken);
+                if (waiter is not null)
+                {
+                    _ = Launch(submission.Id, () => RefuseIncompatibleAsync(work, stoppingToken), stoppingToken);
+                }
+                else if (canRefuseAsynchronously && (oldestRefusal is null || work.QueueOrder.CompareTo(oldestRefusal.QueueOrder) < 0))
+                {
+                    oldestRefusal = work;
+                }
             }
             else
             {
-                requests.Add(request with { Targets = waiter.TargetsForRanking(now) });
-                waiters.Add(submission.Id, waiter);
+                requests.Add(request with { Targets = work.TargetsForRanking(now) });
+                workBySubmission.Add(submission.Id, work);
             }
+        }
+
+        if (oldestRefusal is { } refusal)
+        {
+            asynchronousRefusal = Launch(refusal.Request.Submission.Id,
+                () => RefuseIncompatibleAsync(refusal, stoppingToken), stoppingToken);
         }
 
         var ranked = DispatchRanking.Rank(requests, snapshot, affinity, now, residency.RecentLoadTime, residency.Generation);
         foreach (var allocation in capacity.Allocate(ranked, snapshot))
         {
             var id = allocation.Dispatch.Submission.Id;
-            var waiter = waiters[id];
-            Launch(id, () => DispatchAsync(allocation, waiter, stoppingToken), stoppingToken, allocation.Lease);
+            var work = workBySubmission[id];
+            _ = Launch(id, () => DispatchAsync(allocation, work, stoppingToken), stoppingToken, allocation.Lease);
         }
     }
 
-    private void Launch(Guid id, Func<Task> execute, CancellationToken stoppingToken, DispatchCapacity.Lease? lease = null)
+    private Task Launch(Guid id, Func<Task> execute, CancellationToken stoppingToken, DispatchCapacity.Lease? lease = null)
     {
         var work = RunAsync(execute, stoppingToken, lease);
         running.Add(id, work);
         work.GetAwaiter().OnCompleted(scheduler.Wake);
+        return work;
     }
 
     private async Task RunAsync(Func<Task> execute, CancellationToken stoppingToken, DispatchCapacity.Lease? lease)
@@ -149,25 +186,57 @@ public sealed class SynchronousDispatch(
         }
     }
 
-    private async Task RefuseIncompatibleAsync(DispatchRequest request, SynchronousWaiter waiter, CancellationToken stoppingToken)
+    private async Task MeasureLegacyAsync(Guid submissionId, CancellationToken stoppingToken)
     {
-        var response = InferenceResponse.Error(400, "model_not_eligible",
-            "The model group has no compatible node and model for this request.", "model");
-        if (await WithDatabaseRetryAsync((database, cancellation) =>
-            DispatchStore.RefuseQueuedAsync(database, scheduler.InstanceId, request.Submission.Id, response.Body, clock.GetUtcNow(),
-                () => DispatchObservations.AllIncompatible(request.Targets, request.Demand, observations.Snapshot, clock.GetUtcNow()),
-                waiter.Cancellation, cancellation), stoppingToken))
+        var measurement = await WithDatabaseRetryAsync(async (database, cancellation) =>
         {
-            waiter.Complete(response);
+            var body = await DispatchStore.ReadLegacyPayloadAsync(database, submissionId, cancellation);
+            return body is null ? ((InferenceDemand Demand, InferenceResponse? Rejection)?)null : asynchronousRouting.MeasureLegacy(body);
+        }, stoppingToken);
+        if (measurement is not { } result)
+        {
+            return;
+        }
+
+        if (result.Rejection is { } rejection)
+        {
+            await RefuseAsync(submissionId, SubmissionMode.Asynchronous, CancellationToken.None, rejection, () => true, stoppingToken);
+        }
+        else
+        {
+            await WithDatabaseRetryAsync((database, cancellation) =>
+                DispatchStore.SetDemandAsync(database, submissionId, result.Demand, cancellation), stoppingToken);
         }
     }
 
-    private async Task DispatchAsync(DispatchAllocation allocation, SynchronousWaiter waiter, CancellationToken stoppingToken)
+    private static bool IsIncompatible(
+        DispatchRequest request, IReadOnlyDictionary<DispatchPair, DispatchObservation> snapshot, DateTimeOffset now) =>
+        request.Targets.Count == 0 || DispatchObservations.AllIncompatible(request.Targets, request.Demand, snapshot, now);
+
+    private async Task RefuseIncompatibleAsync(DispatchWork work, CancellationToken stoppingToken)
+    {
+        var response = InferenceResponse.Error(400, "model_not_eligible",
+            "The model group has no compatible node and model for this request.", "model");
+        if (await RefuseAsync(work.Request.Submission.Id, work.Mode, work.Cancellation, response,
+            () => IsIncompatible(work.Request, observations.Snapshot, clock.GetUtcNow()), stoppingToken))
+        {
+            work.Waiter?.Complete(response);
+        }
+    }
+
+    private Task<bool> RefuseAsync(Guid submissionId, SubmissionMode mode, CancellationToken caller, InferenceResponse response,
+        Func<bool> stillIncompatible, CancellationToken stoppingToken) =>
+        WithDatabaseRetryAsync((database, cancellation) =>
+            DispatchStore.RefuseQueuedAsync(database, scheduler.InstanceId, submissionId, response.Body, clock.GetUtcNow(),
+                stillIncompatible, caller, cancellation, mode), stoppingToken);
+
+    private async Task DispatchAsync(DispatchAllocation allocation, DispatchWork work, CancellationToken stoppingToken)
     {
         var (selected, lease) = allocation;
         var attemptId = Guid.NewGuid();
         var submission = selected.Submission;
         var target = selected.Target;
+        var demand = work.Request.Demand;
         var attempt = await WithDatabaseRetryAsync((database, cancellation) =>
             DispatchStore.ClaimAsync(database, new DispatchAttempt
             {
@@ -178,33 +247,33 @@ public sealed class SynchronousDispatch(
                 ModelId = target.ModelId,
                 Status = DispatchStatus.Started,
                 StartedAt = clock.GetUtcNow()
-            }, waiter.Cancellation, cancellation, () =>
+            }, work.Cancellation, cancellation, () =>
             {
                 var latest = observations.Snapshot.GetValueOrDefault(target.Pair);
                 var now = clock.GetUtcNow();
-                return waiter.CanTry(target.Pair, now) && latest?.CanRun(waiter.Demand, now) != false && lease.CanPrepare(latest);
-            }),
+                return work.CanTry(target.Pair, now) && latest?.CanRun(demand, now) != false && lease.CanPrepare(latest);
+            }, work.Mode),
             stoppingToken);
 
-        if (attempt is null || waiter.Cancellation.IsCancellationRequested)
+        if (attempt is null || work.Cancellation.IsCancellationRequested)
         {
             return;
         }
 
         var body = await WithDatabaseRetryAsync((database, cancellation) =>
-            waiter.Cancellation.IsCancellationRequested
+            work.Cancellation.IsCancellationRequested
                 ? Task.FromResult<string?>(null)
-                : DispatchStore.ReadPayloadAsync(database, attempt, cancellation), stoppingToken);
-        if (body is null || waiter.Cancellation.IsCancellationRequested)
+                : DispatchStore.ReadPayloadAsync(database, attempt, cancellation, work.Mode), stoppingToken);
+        if (body is null || work.Cancellation.IsCancellationRequested)
         {
             return;
         }
 
         var observation = observations.Snapshot.GetValueOrDefault(target.Pair);
-        if (observation?.CanRun(waiter.Demand, clock.GetUtcNow()) == false || !lease.CanPrepare(observation))
+        if (observation?.CanRun(demand, clock.GetUtcNow()) == false || !lease.CanPrepare(observation))
         {
             ReleaseCapacity(lease);
-            await DeferAsync(attempt, waiter, stoppingToken);
+            await DeferAsync(attempt, work, stoppingToken);
             return;
         }
 
@@ -216,7 +285,7 @@ public sealed class SynchronousDispatch(
             submission.Id, scheduler.InstanceId, target.NodeId, target.ModelId, score.Total, score.QueueAgeSeconds, score.UrgencyBoost,
             score.PreferredModel, score.CacheHit, score.IsResident, score.LoadCost, score.AvailableSlots, score.MemoryPressure, score.EstimatedContextFit);
 
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(waiter.Cancellation, stoppingToken);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(work.Cancellation, stoppingToken);
         ResidencyResult prepared;
         try
         {
@@ -228,14 +297,14 @@ public sealed class SynchronousDispatch(
         }
 
         observation = observations.Snapshot.GetValueOrDefault(target.Pair);
-        if (prepared.Status == ResidencyStatus.Deferred || !waiter.Demand.FitsContext(prepared.ContextTokens) ||
+        if (prepared.Status == ResidencyStatus.Deferred || !demand.FitsContext(prepared.ContextTokens) ||
             (prepared.Status == ResidencyStatus.Ready &&
-                (observation?.CanRun(waiter.Demand, clock.GetUtcNow()) == false ||
+                (observation?.CanRun(demand, clock.GetUtcNow()) == false ||
                  !lease.TryStart(observation, prepared.TotalSlots, prepared.BusySlots))))
         {
             prepared.Lease?.Dispose();
             ReleaseCapacity(lease);
-            await DeferAsync(attempt, waiter, stoppingToken);
+            await DeferAsync(attempt, work, stoppingToken);
             return;
         }
 
@@ -279,12 +348,12 @@ public sealed class SynchronousDispatch(
         attempt.CompletedAt = clock.GetUtcNow();
         SetOutcome(attempt, response);
 
-        var completion = await CommitAsync(attempt, waiter, stoppingToken);
+        var completion = await CommitAsync(attempt, work, stoppingToken);
         if (completion == DispatchCompletion.InvalidOutcome)
         {
             response = InferenceResponse.Error(502, "invalid_backend_response", "The inference backend returned an invalid response.");
             SetOutcome(attempt, response);
-            completion = await CommitAsync(attempt, waiter, stoppingToken);
+            completion = await CommitAsync(attempt, work, stoppingToken);
         }
 
         if (completion == DispatchCompletion.Committed)
@@ -298,7 +367,7 @@ public sealed class SynchronousDispatch(
                 "used node {NodeId} and model {ModelId} with status {ResponseStatusCode}, queue wait {QueueMilliseconds} ms and inference {InferenceMilliseconds} ms",
                 attempt.Id, submission.RequestId, submission.Id, scheduler.InstanceId, attempt.NodeId, attempt.ModelId,
                 response.StatusCode, (attempt.StartedAt - submission.AcceptedAt).TotalMilliseconds, attempt.InferenceDuration?.TotalMilliseconds);
-            waiter.Complete(response);
+            work.Waiter?.Complete(response);
         }
     }
 
@@ -308,18 +377,18 @@ public sealed class SynchronousDispatch(
         scheduler.Wake();
     }
 
-    private async Task DeferAsync(DispatchAttempt attempt, SynchronousWaiter waiter, CancellationToken stoppingToken)
+    private async Task DeferAsync(DispatchAttempt attempt, DispatchWork work, CancellationToken stoppingToken)
     {
         var deferredAt = clock.GetUtcNow();
         var retryAt = deferredAt + RetryDelay;
         var pair = new DispatchPair(attempt.NodeId, attempt.ModelId);
-        waiter.DeferPair(pair, retryAt);
+        work.Waiter?.DeferPair(pair, retryAt);
         var snapshot = observations.Snapshot;
-        var alternate = waiter.TargetsForRanking(deferredAt).Any(target =>
-            snapshot.GetValueOrDefault(target.Pair)?.CanRun(waiter.Demand, deferredAt) != false);
+        var alternate = work.TargetsForRanking(deferredAt).Any(target => target.Pair != pair &&
+            snapshot.GetValueOrDefault(target.Pair)?.CanRun(work.Request.Demand, deferredAt) != false);
         var next = alternate ? deferredAt : retryAt;
         if (await WithDatabaseRetryAsync((database, cancellation) =>
-            DispatchStore.DeferAsync(database, attempt, deferredAt, next, waiter.Cancellation, cancellation),
+            DispatchStore.DeferAsync(database, attempt, deferredAt, next, work.Cancellation, cancellation, work.Mode),
             stoppingToken))
         {
             logger.LogInformation("Deferred attempt {DispatchAttemptId} before inference because its target became unavailable", attempt.Id);
@@ -334,9 +403,22 @@ public sealed class SynchronousDispatch(
         attempt.ResponseStatusCode = response.StatusCode;
     }
 
-    private Task<DispatchCompletion> CommitAsync(DispatchAttempt attempt, SynchronousWaiter waiter, CancellationToken stoppingToken) =>
+    private Task<DispatchCompletion> CommitAsync(DispatchAttempt attempt, DispatchWork work, CancellationToken stoppingToken) =>
         WithDatabaseRetryAsync((database, cancellation) =>
-            DispatchStore.CompleteAsync(database, attempt, waiter.Cancellation, cancellation), stoppingToken);
+            DispatchStore.CompleteAsync(database, attempt, work.Cancellation, cancellation, work.Mode), stoppingToken);
+
+    private sealed record DispatchWork(
+        DispatchRequest Request, SubmissionMode Mode, SynchronousWaiter? Waiter, IEnumerable<RecentDispatchDeferral> Deferrals)
+    {
+        public CancellationToken Cancellation => Waiter?.Cancellation ?? CancellationToken.None;
+        public (DateTimeOffset AcceptedAt, Guid Id) QueueOrder => (Request.Submission.AcceptedAt, Request.Submission.Id);
+
+        public bool CanTry(DispatchPair pair, DateTimeOffset now) => Waiter?.CanTry(pair, now) ??
+            !Deferrals.Any(attempt => new DispatchPair(attempt.NodeId, attempt.ModelId) == pair && attempt.CompletedAt > now - RetryDelay);
+
+        public IReadOnlyList<DispatchTarget> TargetsForRanking(DateTimeOffset now) =>
+            Waiter?.TargetsForRanking(now) ?? Request.Targets.Where(target => CanTry(target.Pair, now)).ToArray();
+    }
 
     private async Task<T> WithDatabaseRetryAsync<T>(
         Func<TokueueDbContext, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)

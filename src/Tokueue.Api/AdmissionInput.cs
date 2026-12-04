@@ -111,7 +111,7 @@ public sealed record AdmissionInput(
                         split <= prefix.Length || split + separator.Length == url.Length)
                     {
                         throw new AdmissionException(
-                            "unsupported_option", "Synchronous image inputs must use inline base64 image data.", "messages");
+                            "unsupported_option", "Image inputs must use inline base64 image data.", "messages");
                     }
                 }
             }

@@ -204,8 +204,10 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             """, token)).Should().Be(1L);
     }
 
-    [Fact]
-    public async Task A_perpetually_deferred_preference_yields_to_an_available_alternative_for_the_same_waiter()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_perpetually_deferred_preference_yields_to_an_available_alternative(bool asynchronous)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         limit.CancelAfter(TimeSpan.FromSeconds(10));
@@ -215,10 +217,24 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         await using var api = Start(connectionString, backend, allowAlternative: true);
         using var client = CreateClient(api);
         client.DefaultRequestHeaders.Add("X-SpecificModel", "local");
+        if (asynchronous)
+        {
+            client.DefaultRequestHeaders.Add("X-Async", "true");
+            client.DefaultRequestHeaders.Add("X-CallbackUrl", "https://callbacks.example");
+        }
 
         using var completed = await Complete(client, "default", token);
 
-        completed.StatusCode.Should().Be(HttpStatusCode.OK);
+        completed.StatusCode.Should().Be(asynchronous ? HttpStatusCode.Created : HttpStatusCode.OK);
+        if (asynchronous)
+        {
+            while (await CountAsync(connectionString, """
+                SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "Status" = 'Pending'
+                """, token) == 0)
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+            }
+        }
         backend.Controls.Should().Equal("load:alpha", "infer:beta");
         (await CountAsync(connectionString, """
             SELECT COUNT(*) FROM "DispatchAttempts" a
@@ -347,6 +363,8 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             {
                 var routing = new Dictionary<string, string?>
                 {
+                    ["Callbacks:Destinations:integration:Url"] = "https://callbacks.example",
+                    ["Callbacks:Destinations:integration:Addresses"] = "127.0.0.1",
                     ["Routing:Observation:PollIntervalMs"] = "100",
                     ["Routing:Nodes:local:BaseUrl"] = "http://router.example",
                     ["Routing:Nodes:local:MaxSlots"] = maxSlots.ToString(System.Globalization.CultureInfo.InvariantCulture),
