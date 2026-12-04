@@ -13,9 +13,11 @@ var instanceId = Guid.NewGuid();
 RoutingConfiguration? activeRouting = null;
 CallbackDestinationPolicy? activeCallbacks = null;
 CallbackDeliveryOptions? activeDelivery = null;
+RetentionOptions? activeRetention = null;
 builder.Services.AddSingleton(_ => activeRouting ?? throw new InvalidOperationException("Routing startup has not completed."));
 builder.Services.AddSingleton(_ => activeCallbacks ?? throw new InvalidOperationException("Callback startup has not completed."));
 builder.Services.AddSingleton(_ => activeDelivery ?? throw new InvalidOperationException("Callback startup has not completed."));
+builder.Services.AddSingleton(_ => activeRetention ?? throw new InvalidOperationException("Retention startup has not completed."));
 builder.Services.AddSingleton<CallbackTransport>();
 builder.Services.AddSingleton<ICallbackDeliveryStore, CallbackStore>();
 builder.Services.AddSingleton(services =>
@@ -64,12 +66,15 @@ builder.Services.AddSingleton<Func<DueCallback, CancellationToken, Task<Callback
         callback.Destination, callback.SubmissionId, callback.Id, callback.Body, cancellationToken);
 });
 builder.Services.AddHostedService<CallbackDeliveryWorker>();
+builder.Services.AddSingleton<RetentionStore>();
+builder.Services.AddSingleton<PurgeRetentionBatch>(services => services.GetRequiredService<RetentionStore>().PurgeBatchAsync);
+builder.Services.AddHostedService<RetentionWorker>();
 
 var app = builder.Build();
-(activeRouting, activeCallbacks, activeDelivery) = await DatabaseStartup.InitializeAsync(
+(activeRouting, activeCallbacks, activeDelivery, activeRetention) = await DatabaseStartup.InitializeAsync(
     app.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>(),
     builder.Configuration.GetSection("Routing"), builder.Configuration.GetSection("Callbacks"),
-    bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
+    builder.Configuration.GetSection("Retention"), bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
 app.Services.GetRequiredService<DispatchObservations>().Publish(FleetObserver.InitialSnapshot(activeRouting));
 
 app.Use((context, next) =>
