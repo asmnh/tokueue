@@ -24,6 +24,7 @@ builder.Services.AddSingleton(services => new SynchronousAbandonment(
 builder.Services.AddHostedService(services => services.GetRequiredService<SynchronousAbandonment>());
 builder.Services.AddSingleton(new SynchronousScheduler(instanceId));
 builder.Services.AddSingleton<DispatchObservations>();
+builder.Services.AddSingleton<DispatchContext>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
@@ -52,11 +53,7 @@ app.Use((context, next) =>
     return next(context);
 });
 
-app.MapPost("/v1/chat/completions",
-    (HttpContext context, IDbContextFactory<TokueueDbContext> database, ILogger<AdmissionEndpoint> logger,
-        SynchronousAbandonment abandonment, SynchronousScheduler scheduler, DispatchObservations observations, TimeProvider clock) =>
-        AdmissionEndpoint.HandleAsync(context, database, logger, instanceId, routing, abandonment, scheduler, observations, clock,
-            app.Lifetime.ApplicationStopping));
+app.MapPost("/v1/chat/completions", AdmissionEndpoint.HandleAsync);
 
 await app.RunAsync();
 
