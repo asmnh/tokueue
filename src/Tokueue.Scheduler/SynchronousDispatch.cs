@@ -253,8 +253,7 @@ public sealed class SynchronousDispatch(
                 using var modelPin = prepared.Lease;
                 lifetime.Token.ThrowIfCancellationRequested();
                 response = await inference.CompleteChatAsync(
-                    new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot,
-                        prepared.DisableAutoLoad), lifetime.Token);
+                    new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot), lifetime.Token);
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
             {

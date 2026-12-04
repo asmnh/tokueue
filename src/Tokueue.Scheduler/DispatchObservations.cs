@@ -23,7 +23,6 @@ public sealed record DispatchObservation(
     DateTimeOffset? ObservedAt = null,
     DateTimeOffset? ValidUntil = null,
     long ResidencyGeneration = 0,
-    bool DisableAutoLoad = false,
     bool FixedModelMismatch = false,
     NodeCapacity? Resources = null,
     string? CanonicalModel = null)

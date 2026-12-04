@@ -16,7 +16,7 @@ public enum ResidencyStatus
 }
 
 public sealed record ResidencyResult(
-    ResidencyStatus Status, IDisposable? Lease = null, int? ContextTokens = null, bool DisableAutoLoad = false,
+    ResidencyStatus Status, IDisposable? Lease = null, int? ContextTokens = null,
     int? TotalSlots = null, int? BusySlots = null, string? CanonicalModel = null);
 
 public sealed class ModelResidency(
@@ -62,7 +62,7 @@ public sealed class ModelResidency(
                     pin.Dispose();
                     return new(ResidencyStatus.Deferred);
                 }
-                return new(result.Status, pin, result.ContextTokens, result.DisableAutoLoad,
+                return new(result.Status, pin, result.ContextTokens,
                     result.TotalSlots, result.BusySlots, result.CanonicalModel);
             }
 
@@ -161,7 +161,7 @@ public sealed class ModelResidency(
             {
                 return await WaitForLoadAsync(node, target, model.Id, null, token);
             }
-            if (node.PendingChange is not null || model.Residency is not (MachineResidency.Registered or MachineResidency.Failed))
+            if (node.PendingChange is not null || !CanStartCold(model))
             {
                 return Preparation.Deferred;
             }
@@ -199,14 +199,14 @@ public sealed class ModelResidency(
         var result = await machine.LoadModelAsync(target.BaseUrl, model.Id, token);
         logger.LogInformation("Model load request for node {NodeId} model {ModelId} returned {ManagementStatus}",
             target.NodeId, target.ModelId, result);
-        if (result is MachineOperationResult.Unsupported or MachineOperationResult.Rejected)
+        if (result is MachineOperationResult.Unsupported or MachineOperationResult.Rejected or MachineOperationResult.DownloadPolicyDenied)
         {
             node.PendingChange = null;
         }
         return result switch
         {
             MachineOperationResult.Accepted => await WaitForLoadAsync(node, target, model.Id, started, token),
-            MachineOperationResult.Unavailable => Preparation.Deferred,
+            MachineOperationResult.Unavailable or MachineOperationResult.DownloadPolicyDenied => Preparation.Deferred,
             MachineOperationResult.Rejected => await ClassifyRejectionAsync(node, target, model.Id, token),
             _ => Preparation.Failed
         };
@@ -228,7 +228,7 @@ public sealed class ModelResidency(
         {
             return await WaitForLoadAsync(node, target, model.Id, null, token);
         }
-        if (model.Residency is not (MachineResidency.Registered or MachineResidency.Failed) || observed.Mode != MachineMode.Router)
+        if (!CanStartCold(model) || observed.Mode != MachineMode.Router)
         {
             return Preparation.Deferred;
         }
@@ -375,11 +375,13 @@ public sealed class ModelResidency(
     private static bool IsReady(MachineModel model) =>
         model.Residency is MachineResidency.Loaded or MachineResidency.Sleeping;
 
+    private static bool CanStartCold(MachineModel model) =>
+        model.ColdStartAllowed && model.Residency is MachineResidency.Registered or MachineResidency.Failed;
+
     private static Preparation ReadyToLease(MachineModel model, MachineObservation observation) =>
         model.Residency == MachineResidency.Loaded && model.TotalSlots is int total && model.BusySlots is int busy && busy >= total
             ? Preparation.Deferred
-            : new(ResidencyStatus.Ready, model.ContextTokens, observation.Mode == MachineMode.Router,
-                model.TotalSlots, model.BusySlots, model.Id, observation);
+            : new(ResidencyStatus.Ready, model.ContextTokens, model.TotalSlots, model.BusySlots, model.Id, observation);
 
     private static bool IsIdle(MachineModel model) =>
         model.Residency == MachineResidency.Sleeping ||
@@ -396,7 +398,7 @@ public sealed class ModelResidency(
         string ModelId, ChangeKind Kind, MachineResidency InitialResidency, long? QuarantinedAt = null);
 
     private readonly record struct Preparation(
-        ResidencyStatus Status, int? ContextTokens = null, bool DisableAutoLoad = false,
+        ResidencyStatus Status, int? ContextTokens = null,
         int? TotalSlots = null, int? BusySlots = null, string? CanonicalModel = null, MachineObservation? Observation = null)
     {
         public static Preparation Deferred => new(ResidencyStatus.Deferred);

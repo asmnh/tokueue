@@ -93,6 +93,39 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
     }
 
     [Fact]
+    public async Task Denied_cold_preparation_does_not_evict_the_warm_fallback_or_keep_its_reservation()
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = limit.Token;
+        var connectionString = await postgres.CreateDatabaseAsync(token);
+        var backend = new RouterBackend(connectionString, residentLimit: 2, betaLoaded: true)
+        {
+            AlphaColdStartAllowed = false
+        };
+        await using var api = Start(connectionString, backend, allowAlternative: true, manualObservations: true, memoryBudgetMiB: 10);
+        using var client = CreateClient(api);
+        client.DefaultRequestHeaders.Add("X-SpecificModel", "local");
+        var resources = new NodeCapacity(1, 10, 2,
+            [new("alpha", null, null, 6, false, false), new("beta", 1, 0, 7, true, true)]);
+        api.Services.GetRequiredService<DispatchObservations>().Publish(new Dictionary<DispatchPair, DispatchObservation>
+        {
+            [new("local", "local")] = new(IsResident: false, AvailableSlots: 1, Resources: resources, CanonicalModel: "alpha"),
+            [new("local", "beta")] = new(IsResident: true, AvailableSlots: 1, Resources: resources, CanonicalModel: "beta")
+        });
+
+        using var response = await Complete(client, "default", token);
+
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        backend.Controls.Should().Equal("infer:beta");
+        (await CountAsync(connectionString, """
+            SELECT COUNT(*) FROM "DispatchAttempts"
+            WHERE ("ModelId" = 'local' AND "Status" = 'Deferred' AND "InferenceDuration" IS NULL)
+               OR ("ModelId" = 'beta' AND "Status" = 'Succeeded')
+            """, token)).Should().Be(2L);
+    }
+
+    [Fact]
     public async Task Distinct_cold_models_share_slots_but_cannot_reserve_the_same_last_memory()
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -199,6 +232,42 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
     }
 
     [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 1)]
+    public async Task Download_policy_denial_uses_a_warm_alternative_without_eviction_or_duplicate_inference(
+        bool inventoryChangesDuringPreparation, int deferredAttempts)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = limit.Token;
+        var connectionString = await postgres.CreateDatabaseAsync(token);
+        var backend = new RouterBackend(connectionString, deferAlpha: inventoryChangesDuringPreparation, betaLoaded: true)
+        {
+            AlphaColdStartAllowed = inventoryChangesDuringPreparation,
+            DenyAlphaLoad = true
+        };
+        await using var api = Start(connectionString, backend, allowAlternative: true);
+        using var client = CreateClient(api);
+        client.DefaultRequestHeaders.Add("X-SpecificModel", "local");
+
+        using var completed = await Complete(client, "default", token);
+
+        completed.StatusCode.Should().Be(HttpStatusCode.OK, await completed.Content.ReadAsStringAsync(token));
+        backend.Controls.Should().Equal(inventoryChangesDuringPreparation
+            ? ["deny-load:alpha", "infer:beta"] : ["infer:beta"]);
+        (await CountAsync(connectionString, """
+            SELECT COUNT(*) FROM "DispatchAttempts"
+            WHERE "ModelId" = 'local' AND "Status" = 'Deferred' AND "InferenceDuration" IS NULL
+            """, token)).Should().Be(deferredAttempts);
+        (await CountAsync(connectionString, """
+            SELECT COUNT(*) FROM "DispatchAttempts"
+            WHERE "ModelId" = 'beta' AND "Status" = 'Succeeded' AND "InferenceDuration" IS NOT NULL
+            """, token)).Should().Be(1);
+        (await CountAsync(connectionString, """SELECT COUNT(*) FROM "DispatchAttempts" """, token))
+            .Should().Be(deferredAttempts + 1);
+    }
+
+    [Theory]
     [InlineData(true, HttpStatusCode.BadGateway, "model_preparation_failed")]
     [InlineData(false, HttpStatusCode.BadRequest, "model_not_eligible")]
     public async Task A_failed_load_or_insufficient_verified_context_never_starts_inference(
@@ -268,7 +337,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
     private static WebApplicationFactory<Program> Start(
         string connectionString, RouterBackend backend, bool allowAlternative = false, int maxSlots = 1, bool shareAlias = false,
-        bool manualObservations = false) =>
+        bool manualObservations = false, int? memoryBudgetMiB = null) =>
         new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             builder.UseUrls("http://127.0.0.1:0");
@@ -281,7 +350,8 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
                     ["Routing:Observation:PollIntervalMs"] = "100",
                     ["Routing:Nodes:local:BaseUrl"] = "http://router.example",
                     ["Routing:Nodes:local:MaxSlots"] = maxSlots.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    ["Routing:Nodes:local:MemoryBudgetMiB"] = allowAlternative ? "20" : "10",
+                    ["Routing:Nodes:local:MemoryBudgetMiB"] =
+                        (memoryBudgetMiB ?? (allowAlternative ? 20 : 10)).ToString(System.Globalization.CultureInfo.InvariantCulture),
                     ["Routing:Models:local:BackendModel"] = "alpha",
                     ["Routing:Models:local:EstimatedMemoryMiB"] = "6",
                     ["Routing:Models:beta:BackendModel"] = "beta",
@@ -338,13 +408,13 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
     private sealed class RouterBackend(
         string connectionString, bool deferAlpha = false, bool rejectAlpha = false, int readyContextTokens = 1024,
-        int slots = 1, int? residentLimit = null, bool aliasMoved = false)
+        int slots = 1, int? residentLimit = null, bool aliasMoved = false, bool betaLoaded = false)
         : IInferenceMachineClient, IInferenceClient
     {
         private readonly ConcurrentDictionary<string, MachineResidency> states = new(StringComparer.Ordinal)
         {
             ["alpha"] = aliasMoved ? MachineResidency.Loaded : MachineResidency.Registered,
-            ["beta"] = deferAlpha || aliasMoved ? MachineResidency.Loaded : MachineResidency.Registered
+            ["beta"] = deferAlpha || aliasMoved || betaLoaded ? MachineResidency.Loaded : MachineResidency.Registered
         };
         private int rejectUnload = 1;
         private int runningInferences;
@@ -356,6 +426,8 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         public TaskCompletionSource? ReleaseLoad { get; init; }
         public TaskCompletionSource? ReleaseInference { get; init; }
         public string? LastInferenceModel { get; private set; }
+        public bool AlphaColdStartAllowed { get; init; } = true;
+        public bool DenyAlphaLoad { get; init; }
 
         public Task<MachineObservation> ObserveAsync(Uri baseUrl, CancellationToken cancellationToken) =>
             Task.FromResult(new MachineObservation(DateTimeOffset.UtcNow, MachineMode.Router, MachineAvailability.Ready,
@@ -364,12 +436,18 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
                     string[] aliases = entry.Key == (aliasMoved ? "beta" : "alpha") ? ["alpha-alias"] : [];
                     return entry.Value == MachineResidency.Loaded
                         ? new MachineModel(entry.Key, aliases, entry.Value, slots, 0, readyContextTokens)
-                        : new MachineModel(entry.Key, aliases, entry.Value);
+                        : new MachineModel(entry.Key, aliases, entry.Value,
+                            ColdStartAllowed: entry.Key != "alpha" || AlphaColdStartAllowed);
                 }).ToArray()));
 
         public async Task<MachineOperationResult> LoadModelAsync(Uri baseUrl, string model, CancellationToken token)
         {
             await VerifyClaimAsync(model == "alpha" ? "local" : "beta", token);
+            if (DenyAlphaLoad && model == "alpha")
+            {
+                Controls.Enqueue($"deny-load:{model}");
+                return MachineOperationResult.DownloadPolicyDenied;
+            }
             Controls.Enqueue($"load:{model}");
             LoadStarted.TrySetResult();
             if (ReleaseLoad is { } release)
@@ -390,7 +468,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         public async Task<MachineOperationResult> UnloadModelAsync(Uri baseUrl, string model, CancellationToken token)
         {
-            await VerifyClaimAsync("beta", token);
+            await VerifyClaimAsync(model == "alpha" ? "beta" : "local", token);
             if (Interlocked.Exchange(ref rejectUnload, 0) != 0)
             {
                 Controls.Enqueue($"defer-unload:{model}");
@@ -403,11 +481,9 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         public async Task<InferenceResponse> CompleteChatAsync(InferenceRequest request, CancellationToken token)
         {
-            request.DisableAutoLoad.Should().BeTrue();
             LastInferenceModel = request.Model;
-            var canonical = request.Model == "alpha-alias" ? (aliasMoved ? "beta" : "alpha") : request.Model;
-            states[canonical].Should().Be(MachineResidency.Loaded);
-            Controls.Enqueue($"infer:{canonical}");
+            states[request.Model].Should().Be(MachineResidency.Loaded);
+            Controls.Enqueue($"infer:{request.Model}");
             InferenceStarted.TrySetResult();
             if (ReleaseInference is { } release)
             {

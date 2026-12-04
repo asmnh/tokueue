@@ -59,6 +59,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
 
         var call = await backend.NextAsync();
         call.Authorization.Should().BeEmpty();
+        call.Query.Should().Be("?autoload=0");
         using var sent = JsonDocument.Parse(call.Body);
         sent.RootElement.GetProperty("model").GetString().Should().Be("backend-model");
         sent.RootElement.GetProperty("max_tokens").GetInt32().Should().Be(12);

@@ -38,7 +38,6 @@ public sealed class ModelResidencyTests
         ready.Status.Should().Be(ResidencyStatus.Ready);
         lease.Should().NotBeNull();
         ready.ContextTokens.Should().Be(1024);
-        ready.DisableAutoLoad.Should().BeTrue();
         ready.TotalSlots.Should().Be(2);
         ready.BusySlots.Should().Be(0);
         fake.Controls.Should().Equal("node:load:alpha");
@@ -378,12 +377,49 @@ public sealed class ModelResidencyTests
         fake.Controls.Should().Equal("node:load:alpha", "node:load:beta");
     }
 
+    [Fact]
+    public async Task Denied_cold_start_leaves_an_unrelated_idle_model_resident_and_usable()
+    {
+        var fake = new Machine(("node", 1, [Cold("remote") with { ColdStartAllowed = false }, Warm("local")]));
+        var manager = Create(fake, [Policy("node", null, ("remote", 1), ("local", 1))]);
+
+        var denied = await Acquire(manager, Target("remote"));
+        var ready = await Acquire(manager, Target("local"));
+        using var lease = ready.Lease;
+
+        denied.Status.Should().Be(ResidencyStatus.Deferred);
+        ready.Status.Should().Be(ResidencyStatus.Ready);
+        fake.Controls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Policy_denial_during_load_clears_the_pending_change_for_another_cold_model()
+    {
+        var fake = new Machine(("node", 1, [Cold("remote"), Cold("local")]));
+        var manager = Create(fake, [Policy("node", null, ("remote", 1), ("local", 1))]);
+        fake.OnLoad = (address, model, _) =>
+        {
+            fake.Set(address, Cold(model) with { ColdStartAllowed = false });
+            return Task.FromResult(MachineOperationResult.DownloadPolicyDenied);
+        };
+
+        var denied = await Acquire(manager, Target("remote"));
+        fake.OnLoad = null;
+        var ready = await Acquire(manager, Target("local"));
+        using var lease = ready.Lease;
+
+        denied.Status.Should().Be(ResidencyStatus.Deferred);
+        ready.Status.Should().Be(ResidencyStatus.Ready);
+        fake.Controls.Should().Equal("node:load:remote", "node:load:local");
+    }
+
     [Theory]
     [InlineData("competing load", ResidencyStatus.Deferred)]
     [InlineData("already loaded", ResidencyStatus.Ready)]
     [InlineData("already loading", ResidencyStatus.Ready)]
     [InlineData("disappeared", ResidencyStatus.Deferred)]
     [InlineData("downloading", ResidencyStatus.Deferred)]
+    [InlineData("download policy changed", ResidencyStatus.Deferred)]
     [InlineData("unsupported", ResidencyStatus.Failed)]
     [InlineData("still eligible", ResidencyStatus.Failed)]
     public async Task A_rejected_load_is_classified_using_fresh_backend_state(string state, ResidencyStatus expected)
@@ -420,6 +456,10 @@ public sealed class ModelResidencyTests
             {
                 fake.Set(address, Cold(model) with { Residency = MachineResidency.Downloading });
             }
+            if (state == "download policy changed")
+            {
+                fake.Set(address, Cold(model) with { ColdStartAllowed = false });
+            }
             return Task.FromResult(state == "unsupported" ? MachineOperationResult.Unsupported : MachineOperationResult.Rejected);
         };
         var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))]);
@@ -443,7 +483,6 @@ public sealed class ModelResidencyTests
 
         result.Status.Should().Be(ResidencyStatus.Ready);
         result.ContextTokens.Should().Be(1024);
-        result.DisableAutoLoad.Should().BeFalse();
         fake.Controls.Should().BeEmpty();
         manager.RecentLoadTime(Target("alpha")).Should().BeNull();
     }
@@ -556,7 +595,7 @@ public sealed class ModelResidencyTests
     private static ResidencyNodePolicy Policy(string host, int? budget, params (string Model, int MiB)[] estimates) =>
         new(new Uri($"http://{host}"), budget, estimates.ToDictionary(estimate => estimate.Model, estimate => (int?)estimate.MiB));
 
-    private static MachineModel Cold(string id) => new(id, [], MachineResidency.Registered);
+    private static MachineModel Cold(string id) => new(id, [], MachineResidency.Registered, ColdStartAllowed: true);
 
     private static MachineModel Warm(string id) => new(id, [], MachineResidency.Loaded, 2, 0, 1024);
 
