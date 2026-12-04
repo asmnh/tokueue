@@ -119,6 +119,21 @@ public sealed class LlamaCppMachineClientTests
     }
 
     [Fact]
+    public async Task Fixed_properties_can_disable_the_slot_request_while_retaining_known_limits()
+    {
+        var properties = FixedProps.Replace("\"endpoint_slots\":true", "\"endpoint_slots\":false");
+        using var wire = new Wire(Get("/props", properties), Get("/models", FixedInventory));
+
+        var observed = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+
+        var model = observed.Models.Should().ContainSingle().Subject;
+        model.TotalSlots.Should().Be(2);
+        model.ContextTokens.Should().Be(1024);
+        model.BusySlots.Should().BeNull();
+        wire.Verify();
+    }
+
+    [Fact]
     public async Task Observes_router_inventory_and_checks_only_loaded_children_without_autoload()
     {
         const string catalog = """
@@ -220,11 +235,13 @@ public sealed class LlamaCppMachineClientTests
         wire.Verify();
     }
 
-    [Fact]
-    public async Task A_paused_partial_download_does_not_occupy_a_router_instance()
+    [Theory]
+    [InlineData("incomplete", MachineResidency.Incomplete)]
+    [InlineData("downloaded", MachineResidency.Downloaded)]
+    public async Task An_inactive_download_does_not_occupy_a_router_instance(string status, MachineResidency residency)
     {
-        const string catalog = """
-            {"data":[{"id":"paused","status":{"value":"incomplete"}},{"id":"alpha","status":{"value":"unloaded"}}]}
+        var catalog = $$$"""
+            {"data":[{"id":"download","status":{"value":"{{{status}}}"}},{"id":"alpha","status":{"value":"unloaded"}}]}
             """;
         const string props = """{"role":"router","max_instances":1}""";
         using var wire = new Wire(Get("/props", props), Get("/models", catalog),
@@ -233,7 +250,7 @@ public sealed class LlamaCppMachineClientTests
         var observed = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
         var loaded = await wire.Client.LoadModelAsync(BaseUrl, "alpha", Cancellation);
 
-        observed.Models[0].Residency.Should().Be(MachineResidency.Incomplete);
+        observed.Models[0].Residency.Should().Be(residency);
         loaded.Should().Be(MachineOperationResult.Accepted);
         wire.Verify();
     }
@@ -283,6 +300,28 @@ public sealed class LlamaCppMachineClientTests
             : wire.Client.UnloadModelAsync(BaseUrl, "alpha", Cancellation));
 
         result.Should().Be(MachineOperationResult.Unsupported);
+        wire.Verify();
+    }
+
+    [Fact]
+    public async Task Load_reports_unavailability_when_the_router_cannot_be_observed()
+    {
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", "", 503));
+
+        var result = await wire.Client.LoadModelAsync(BaseUrl, "alpha", Cancellation);
+
+        result.Should().Be(MachineOperationResult.Unavailable);
+        wire.Verify();
+    }
+
+    [Fact]
+    public async Task Load_rejects_an_unregistered_model_without_posting_a_control_request()
+    {
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", Catalog("unloaded")));
+
+        var result = await wire.Client.LoadModelAsync(BaseUrl, "never-registered", Cancellation);
+
+        result.Should().Be(MachineOperationResult.Rejected);
         wire.Verify();
     }
 
@@ -398,6 +437,21 @@ public sealed class LlamaCppMachineClientTests
 
         result.Availability.Should().Be(MachineAvailability.Unavailable);
         result.Models.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Http_timeout_marks_the_observation_unavailable()
+    {
+        using var http = new HttpClient(new Handler(async (_, token) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("Expected timeout");
+        })) { Timeout = TimeSpan.FromMilliseconds(50) };
+        var client = new LlamaCppMachineClient(http, new TestClock());
+
+        var result = await client.ObserveAsync(BaseUrl, Cancellation);
+
+        result.Availability.Should().Be(MachineAvailability.Unavailable);
     }
 
     [Fact]
