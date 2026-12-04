@@ -183,7 +183,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     [InlineData(BasicBody, "X-Async", "true", "invalid_callback")]
     [InlineData(BasicBody, "X-CallbackUrl", "https://callbacks.example", "invalid_callback")]
     [InlineData("""{"model":"missing","messages":[{"role":"user","content":"Hello"}]}""", "", "", "model_not_found")]
-    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"stream":true}""", "", "", "unsupported_option")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"stream_options":{}}""", "", "", "unsupported_option")]
     [InlineData("""{"model":"default","model":"second","messages":[{"role":"user","content":"Hello"}]}""", "", "", "invalid_json")]
     [InlineData("""{"model":"\ud800","messages":[{"role":"user","content":"Hello"}]}""", "", "", "invalid_json")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"\ud800"}]}""", "", "", "invalid_json")]

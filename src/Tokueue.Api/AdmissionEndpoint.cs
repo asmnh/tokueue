@@ -1,8 +1,11 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
+using Microsoft.AspNetCore.Http.Features;
 using Tokueue.Core;
 using Tokueue.Data.Postgres;
+using Tokueue.InferenceClient;
 using Tokueue.Scheduler;
 
 namespace Tokueue.Api;
@@ -21,7 +24,7 @@ internal sealed class AdmissionEndpoint
                 return Results.Json(new { submission_id = submissionId }, statusCode: StatusCodes.Status201Created);
             }
             dispatch.Scheduler.SignalCommitted(waiter);
-            return await WaitAsync(context.RequestAborted, submissionId, waiter, dispatch);
+            return await WaitAsync(context, submissionId, waiter, dispatch, waiting);
         }
         catch (AdmissionException error)
         {
@@ -109,7 +112,7 @@ internal sealed class AdmissionEndpoint
                 throw new AdmissionException(
                     "model_not_eligible", "The model group has no compatible node and model for this request.", "model");
             }
-            waiter = dispatch.Scheduler.Register(submissionId, targets, waiterCancellation, demand);
+            waiter = dispatch.Scheduler.Register(submissionId, targets, waiterCancellation, demand, input.Streaming);
         }
 
         try
@@ -147,7 +150,7 @@ internal sealed class AdmissionEndpoint
                 new JsonDocumentOptions { AllowDuplicateProperties = false }, cancellationToken);
             var requestBody = body.RootElement.GetRawText();
             var input = AdmissionInput.Parse(body.RootElement, request.Headers);
-            AdmissionInput.ValidateForExecution(body.RootElement);
+            AdmissionInput.ValidateForExecution(body.RootElement, asynchronous: input.CallbackUrl is not null);
             return (input, requestBody, RequestDemand.Measure(body.RootElement, requestBody));
         }
         catch (BadHttpRequestException error)
@@ -162,23 +165,74 @@ internal sealed class AdmissionEndpoint
     }
 
     private static async Task<IResult> WaitAsync(
-        CancellationToken requestAborted, Guid submissionId, SynchronousWaiter waiter, DispatchContext dispatch)
+        HttpContext context, Guid submissionId, SynchronousWaiter waiter, DispatchContext dispatch, CancellationTokenSource waiting)
     {
+        var completed = false;
         try
         {
-            var result = await waiter.Response.WaitAsync(waiter.Cancellation);
-            return Results.Content(result.Body, "application/json", Encoding.UTF8, result.StatusCode);
+            var result = waiter.Chunks is { } chunks
+                ? await WriteStreamAsync(context, waiter.Response, chunks, waiter.Cancellation)
+                : JsonResponse(await waiter.Response.WaitAsync(waiter.Cancellation));
+            completed = true;
+            return result;
         }
         catch (OperationCanceledException) when (waiter.Cancellation.IsCancellationRequested)
         {
-            dispatch.Abandonment.Enqueue(submissionId);
-            return requestAborted.IsCancellationRequested
+            return context.RequestAborted.IsCancellationRequested || context.Response.HasStarted
                 ? Results.Empty
                 : OpenAiError.Create(StatusCodes.Status503ServiceUnavailable, "router_stopping", "The router is shutting down.");
         }
+        catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            context.Abort();
+            return Results.Empty;
+        }
         finally
         {
+            if (!completed)
+            {
+                // Transport write failures can surface before RequestAborted and the producer may be blocked.
+                await waiting.CancelAsync();
+                dispatch.Abandonment.Enqueue(submissionId);
+            }
             dispatch.Scheduler.Unregister(submissionId);
         }
     }
+
+    private static async Task<IResult> WriteStreamAsync(
+        HttpContext context, Task<InferenceResponse> completion, ChannelReader<InferenceStreamChunk> chunks,
+        CancellationToken cancellationToken)
+    {
+        var response = context.Response;
+        await foreach (var chunk in chunks.ReadAllAsync(cancellationToken))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!response.HasStarted)
+            {
+                context.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+                response.ContentType = "text/event-stream; charset=utf-8";
+                response.Headers.CacheControl = "no-cache";
+            }
+            await WriteEventAsync(response, chunk.Body, cancellationToken);
+        }
+
+        var result = await completion.WaitAsync(cancellationToken);
+        if (!response.HasStarted)
+        {
+            return JsonResponse(result);
+        }
+
+        await WriteEventAsync(response, result.IsSuccess ? "[DONE]" : result.Body, cancellationToken);
+        return Results.Empty;
+    }
+
+    private static Task WriteEventAsync(HttpResponse response, string data, CancellationToken cancellationToken)
+    {
+        var lines = data.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n')
+            .Replace("\n", "\ndata: ", StringComparison.Ordinal);
+        return response.WriteAsync($"data: {lines}\n\n", cancellationToken);
+    }
+
+    private static IResult JsonResponse(InferenceResponse response) =>
+        Results.Content(response.Body, "application/json", Encoding.UTF8, response.StatusCode);
 }

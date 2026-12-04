@@ -6,7 +6,7 @@ Milestones 1 through 4 are implemented. The shared fleet scheduler runs asynchro
 
 ## Submission contract
 
-Start with `POST /v1/chat/completions`. Preserve the supported OpenAI request fields, response shape, usage, finish reasons and error envelope. Translate the requested alias into the backend model only at dispatch. Document which fields and endpoints work at each milestone. Return an explicit unsupported-option error for features such as streaming until their milestone lands.
+Start with `POST /v1/chat/completions`. Preserve the supported OpenAI request fields, response shape, usage, finish reasons and error envelope. Translate the requested alias into the backend model only at dispatch. Document which fields and endpoints work at each milestone. Return an explicit unsupported-option error for features that are unavailable for a request.
 
 | Input | Planned behavior |
 | --- | --- |
@@ -70,7 +70,7 @@ Handle the crash window between recording dispatch intent and receiving a backen
 
 ### 5. Finish compatibility, telemetry and retention
 
-Add synchronous Chat Completions streaming with OpenAI-compatible SSE chunks, first-token timing, cancellation and terminal framing. Before the stream opens, use the normal HTTP error envelope. Define how a backend failure terminates an already-open stream. Keep asynchronous callbacks as one complete response and reject `stream: true` with async mode. Authenticated `GET /v1/models` lists public routing aliases. Scope additional OpenAI endpoints separately against real client needs.
+Synchronous Chat Completions streams OpenAI-compatible SSE chunks, records first-token timing and cancels inference when the caller disconnects. Before the stream opens, return errors using the normal HTTP envelope. After opening, send backend errors as SSE data and close. A successful stream sends `[DONE]` after its terminal summary is durable. Asynchronous callbacks carry a single complete result, and async admission rejects `stream: true`. Authenticated `GET /v1/models` lists public routing aliases. Scope additional OpenAI endpoints separately against real client needs.
 
 Build telemetry into each milestone. Correlate request, submission, router instance, dispatch attempt and callback delivery IDs. Record what was sent using endpoint, requested alias, resolved node and model, capabilities, payload size, token counts when available and outcome. Measure admission, queue wait, scheduling, model loading/unloading, inference, time to first token, total caller latency and callback attempts separately. Keep request bodies required for execution under the submission's retention policy. Exclude credentials and raw prompt or response text from routine telemetry.
 

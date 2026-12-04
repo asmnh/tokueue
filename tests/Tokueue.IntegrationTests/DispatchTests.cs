@@ -25,7 +25,7 @@ using Xunit;
 
 namespace Tokueue.IntegrationTests;
 
-public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>, IAsyncLifetime
+public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>, IAsyncLifetime
 {
     private const string Key = "dispatch-test-key";
     private const string Body = """
@@ -1489,7 +1489,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     private static async Task<HttpResponseMessage> Complete(
         HttpClient client, string source = "integration", bool asynchronous = false,
         CancellationToken cancellationToken = default, string body = Body, string? expectedLatency = null,
-        string key = Key, bool oneShot = false)
+        string key = Key, bool oneShot = false, HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, TestCancellation);
         deadline.CancelAfter(Deadline);
@@ -1512,7 +1512,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
             request.Headers.Add("X-Async", "true");
             request.Headers.Add("X-CallbackUrl", "https://callbacks.example");
         }
-        return await client.SendAsync(request, deadline.Token);
+        return await client.SendAsync(request, completion, deadline.Token);
     }
 
     private static async Task<string?> ReadErrorCode(HttpResponseMessage response)
@@ -1736,7 +1736,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         private int probeCount;
 
         private FakeBackend(
-            WebApplication app, Func<BackendCall, Task<(int Status, string Body)>> reply, Func<FakeMachine> observe)
+            WebApplication app, Func<HttpContext, BackendCall, Task> reply, Func<FakeMachine> observe)
         {
             this.app = app;
             app.MapGet("/props", (HttpContext context) =>
@@ -1775,10 +1775,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
                     context.Request.Headers.Authorization.ToString(), context.RequestAborted, context.Request.QueryString.ToString());
                 Interlocked.Increment(ref callCount);
                 calls.Writer.TryWrite(call);
-                var (status, body) = await reply(call);
-                context.Response.StatusCode = status;
-                context.Response.ContentType = "application/json";
-                await context.Response.WriteAsync(body, context.RequestAborted);
+                await reply(context, call);
             });
         }
 
@@ -1789,8 +1786,18 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         public async Task<BackendCall> NextAsync() =>
             await calls.Reader.ReadAsync(TestCancellation).AsTask().WaitAsync(Deadline, TestCancellation);
 
+        public static Task<FakeBackend> StartAsync(
+            Func<BackendCall, Task<(int Status, string Body)>> reply, Func<FakeMachine>? observe = null) =>
+            StartAsync(async (context, call) =>
+            {
+                var (status, body) = await reply(call);
+                context.Response.StatusCode = status;
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(body, context.RequestAborted);
+            }, observe);
+
         public static async Task<FakeBackend> StartAsync(
-            Func<BackendCall, Task<(int Status, string Body)>> reply, Func<FakeMachine>? observe = null)
+            Func<HttpContext, BackendCall, Task> reply, Func<FakeMachine>? observe = null)
         {
             var builder = WebApplication.CreateBuilder();
             builder.WebHost.UseUrls("http://127.0.0.1:0");
@@ -1839,7 +1846,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         {
             Messages.Enqueue(formatter(state, exception));
             if (state is IReadOnlyList<KeyValuePair<string, object?>> fields &&
-                fields.Any(field => field.Key == "RoutingScore"))
+                fields.Any(field => field.Key is "RoutingScore" or "FirstTokenMilliseconds"))
             {
                 Fields.Enqueue(fields.ToArray());
             }

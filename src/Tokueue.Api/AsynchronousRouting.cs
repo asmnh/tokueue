@@ -16,7 +16,7 @@ internal sealed class AsynchronousRouting(RoutingConfiguration routing) : IAsync
         {
             using var request = JsonDocument.Parse(body, new JsonDocumentOptions { AllowDuplicateProperties = false });
             _ = AdmissionInput.Parse(request.RootElement, new HeaderDictionary());
-            AdmissionInput.ValidateForExecution(request.RootElement);
+            AdmissionInput.ValidateForExecution(request.RootElement, asynchronous: true);
             return (RequestDemand.Measure(request.RootElement, body), null);
         }
         catch (AdmissionException error)

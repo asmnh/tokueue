@@ -1,5 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
+    <InternalsVisibleTo Include="Tokueue.Scheduler.Tests" />
     <ProjectReference Include="../Tokueue.Core/Tokueue.Core.csproj" />
     <ProjectReference Include="../Tokueue.Data.Postgres/Tokueue.Data.Postgres.csproj" />
     <ProjectReference Include="../Tokueue.InferenceClient/Tokueue.InferenceClient.csproj" />

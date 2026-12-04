@@ -35,6 +35,35 @@ public sealed class SynchronousSchedulerTests
     }
 
     [Fact]
+    public async Task Streaming_waiter_buffers_one_chunk_blocks_producers_and_closes_after_completion()
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var scheduler = new SynchronousScheduler(Guid.NewGuid());
+        var waiter = scheduler.Register(Guid.NewGuid(), [Target], lifetime.Token, streaming: true);
+        var output = waiter.Chunks!;
+        var input = waiter.ChunkWriter!;
+        var first = new InferenceStreamChunk("first", false);
+        var second = new InferenceStreamChunk("second", true);
+
+        await input.WriteAsync(first, lifetime.Token);
+        var pending = input.WriteAsync(second, lifetime.Token).AsTask();
+        pending.IsCompleted.Should().BeFalse();
+        (await output.ReadAsync(lifetime.Token)).Should().Be(first);
+        await pending;
+
+        var blocked = input.WriteAsync(first, lifetime.Token).AsTask();
+        blocked.IsCompleted.Should().BeFalse();
+        await lifetime.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocked);
+
+        var result = new InferenceResponse(200, "{}");
+        waiter.Complete(result);
+        (await output.ReadAsync(TestContext.Current.CancellationToken)).Should().Be(second);
+        (await output.WaitToReadAsync(TestContext.Current.CancellationToken)).Should().BeFalse();
+        (await waiter.Response).Should().Be(result);
+    }
+
+    [Fact]
     public async Task Publishing_observations_wakes_the_scheduler_and_captures_an_immutable_case_insensitive_snapshot()
     {
         var scheduler = new SynchronousScheduler(Guid.NewGuid());
