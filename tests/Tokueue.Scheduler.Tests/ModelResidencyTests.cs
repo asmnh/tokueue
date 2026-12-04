@@ -39,6 +39,8 @@ public sealed class ModelResidencyTests
         lease.Should().NotBeNull();
         ready.ContextTokens.Should().Be(1024);
         ready.DisableAutoLoad.Should().BeTrue();
+        ready.TotalSlots.Should().Be(2);
+        ready.BusySlots.Should().Be(0);
         fake.Controls.Should().Equal("node:load:alpha");
         manager.RecentLoadTime(Target("alpha")).Should().NotBeNull();
     }
@@ -313,6 +315,60 @@ public sealed class ModelResidencyTests
         fake.Controls.Should().Equal("node:load:alpha", "node:load:beta");
     }
 
+    [Theory]
+    [InlineData("competing load", ResidencyStatus.Deferred)]
+    [InlineData("already loaded", ResidencyStatus.Ready)]
+    [InlineData("already loading", ResidencyStatus.Ready)]
+    [InlineData("disappeared", ResidencyStatus.Deferred)]
+    [InlineData("downloading", ResidencyStatus.Deferred)]
+    [InlineData("unsupported", ResidencyStatus.Failed)]
+    [InlineData("still eligible", ResidencyStatus.Failed)]
+    public async Task A_rejected_load_is_classified_using_fresh_backend_state(string state, ResidencyStatus expected)
+    {
+        var fake = new Machine(("node", 1, [Cold("alpha"), Cold("beta")]));
+        fake.OnLoad = (address, model, _) =>
+        {
+            if (state == "competing load")
+            {
+                fake.Set(address, Cold("beta") with { Residency = MachineResidency.Loading });
+            }
+            if (state == "already loaded")
+            {
+                fake.Set(address, Warm(model));
+            }
+            if (state == "already loading")
+            {
+                fake.Set(address, Cold(model) with { Residency = MachineResidency.Loading });
+                var observed = 0;
+                fake.BeforeObserve = (_, _) =>
+                {
+                    if (Interlocked.Increment(ref observed) == 2)
+                    {
+                        fake.Set(address, Warm(model));
+                    }
+                    return Task.CompletedTask;
+                };
+            }
+            if (state == "disappeared")
+            {
+                fake.Remove(address, model);
+            }
+            if (state == "downloading")
+            {
+                fake.Set(address, Cold(model) with { Residency = MachineResidency.Downloading });
+            }
+            return Task.FromResult(state == "unsupported" ? MachineOperationResult.Unsupported : MachineOperationResult.Rejected);
+        };
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))]);
+
+        var result = await Acquire(manager, Target("alpha"));
+        using var lease = result.Lease;
+
+        result.Status.Should().Be(expected);
+        fake.Controls.Should().Equal("node:load:alpha");
+        manager.RecentLoadTime(Target("alpha")).Should().BeNull();
+    }
+
     [Fact]
     public async Task Fixed_model_is_leased_without_router_controls()
     {
@@ -339,6 +395,86 @@ public sealed class ModelResidencyTests
 
         result.Status.Should().Be(ResidencyStatus.Deferred);
         result.Lease.Should().BeNull();
+        fake.Controls.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(null, MachineMode.Router)]
+    [InlineData(0, MachineMode.Router)]
+    [InlineData(1, MachineMode.Fixed)]
+    public async Task A_cold_model_requires_managed_mode_and_a_known_capacity_bound(int? maximum, MachineMode mode)
+    {
+        var fake = new Machine(("node", maximum, [Cold("alpha")])) { Mode = mode };
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1))]);
+
+        (await Acquire(manager, Target("alpha"))).Status.Should().Be(ResidencyStatus.Deferred);
+        fake.Controls.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task A_loading_child_can_finish_without_another_control_request()
+    {
+        var fake = new Machine(("node", 1, [Cold("alpha") with { Residency = MachineResidency.Loading }]));
+        var observed = 0;
+        fake.BeforeObserve = (address, _) =>
+        {
+            if (Interlocked.Increment(ref observed) == 2)
+            {
+                fake.Set(address, Warm("alpha"));
+            }
+            return Task.CompletedTask;
+        };
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1))]);
+
+        var result = await Acquire(manager, Target("alpha"));
+        using var lease = result.Lease;
+
+        result.Status.Should().Be(ResidencyStatus.Ready);
+        fake.Controls.Should().BeEmpty();
+        manager.RecentLoadTime(Target("alpha")).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task An_unconfigured_node_and_an_adapter_exception_fail_safely()
+    {
+        var fake = new Machine(("node", 1, [Warm("alpha")]));
+        fake.BeforeObserve = (_, _) => throw new InvalidOperationException("backend observer failed");
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1))]);
+        var unconfigured = Target("alpha", baseUrl: "http://unknown.example");
+
+        (await Acquire(manager, unconfigured)).Status.Should().Be(ResidencyStatus.Failed);
+        manager.Generation(unconfigured).Should().Be(0);
+        manager.RecentLoadTime(unconfigured).Should().BeNull();
+        (await Acquire(manager, Target("alpha"))).Status.Should().Be(ResidencyStatus.Failed);
+        fake.BeforeObserve = null;
+        var ready = await Acquire(manager, Target("alpha"));
+        using var lease = ready.Lease;
+
+        ready.Status.Should().Be(ResidencyStatus.Ready);
+    }
+
+    [Fact]
+    public async Task Cancelling_the_only_waiter_during_observation_prevents_control()
+    {
+        var fake = new Machine(("node", 1, [Cold("alpha"), Warm("beta")]));
+        var entered = Signal();
+        var release = Signal();
+        fake.BeforeObserve = (_, _) =>
+        {
+            entered.TrySetResult();
+            return release.Task;
+        };
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))]);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
+        var pending = manager.AcquireAsync(Target("alpha"), caller.Token, Cancellation);
+        await entered.Task.WaitAsync(Cancellation);
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        release.TrySetResult();
+        var ready = await Acquire(manager, Target("beta"));
+        using var lease = ready.Lease;
+
+        ready.Status.Should().Be(ResidencyStatus.Ready);
         fake.Controls.Should().BeEmpty();
     }
 
@@ -386,16 +522,22 @@ public sealed class ModelResidencyTests
         public ConcurrentQueue<string> Controls { get; } = new();
         public Func<Uri, string, CancellationToken, Task<MachineOperationResult>>? OnLoad { get; set; }
         public Func<Uri, string, CancellationToken, Task<MachineOperationResult>>? OnUnload { get; set; }
+        public Func<Uri, CancellationToken, Task>? BeforeObserve { get; set; }
 
         public void Set(Uri url, MachineModel model) => nodes[url.Host].Models[model.Id] = model;
+        public void Remove(Uri url, string id) => nodes[url.Host].Models.TryRemove(id, out _);
 
-        public Task<MachineObservation> ObserveAsync(Uri baseUrl, CancellationToken cancellationToken)
+        public async Task<MachineObservation> ObserveAsync(Uri baseUrl, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (BeforeObserve is { } before)
+            {
+                await before(baseUrl, cancellationToken);
+            }
             var node = nodes[baseUrl.Host];
-            return Task.FromResult(new MachineObservation(
+            return new MachineObservation(
                 DateTimeOffset.UtcNow, Mode, MachineAvailability.Ready, node.Limit,
-                node.Models.Values.ToArray()));
+                node.Models.Values.ToArray());
         }
 
         public Task<MachineOperationResult> LoadModelAsync(Uri baseUrl, string model, CancellationToken cancellationToken)

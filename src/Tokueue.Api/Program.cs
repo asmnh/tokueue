@@ -30,6 +30,18 @@ builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => clien
 builder.Services.AddHttpClient<IInferenceMachineClient, LlamaCppMachineClient>(
     client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+builder.Services.AddSingleton(services =>
+{
+    var configuration = services.GetRequiredService<RoutingConfiguration>();
+    var policies = configuration.Nodes.Select(node => new ResidencyNodePolicy(
+        node.Value.BaseUrl, node.Value.MemoryBudgetMiB,
+        configuration.Models.Values.Where(model => model.Nodes.Contains(node.Key, StringComparer.OrdinalIgnoreCase))
+            .GroupBy(model => model.BackendModel, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Max(model => model.EstimatedMemoryMiB), StringComparer.Ordinal)))
+        .ToArray();
+    return new ModelResidency(services.GetRequiredService<IInferenceMachineClient>(), policies, configuration.Residency,
+        services.GetRequiredService<TimeProvider>(), services.GetRequiredService<ILogger<ModelResidency>>());
+});
 builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddHostedService<SynchronousDispatch>();
 

@@ -69,6 +69,23 @@ public sealed class FleetObserverTests
         result.DisableAutoLoad.Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(MachineResidency.Registered, true)]
+    [InlineData(MachineResidency.Loading, true)]
+    [InlineData(MachineResidency.Failed, true)]
+    [InlineData(MachineResidency.Unknown, false)]
+    [InlineData(MachineResidency.Downloading, false)]
+    public void Router_cold_candidates_get_one_provisional_slot_for_residency_preparation(
+        MachineResidency state, bool preparable)
+    {
+        var result = Project(Node, [Model("primary", "backend")],
+            Ready(MachineMode.Router, new MachineModel("backend", [], state)))[Pair];
+
+        result.CanDispatch.Should().Be(preparable);
+        result.AvailableSlots.Should().Be(preparable ? 1 : 0);
+        result.EstimatedLoadTime.Should().Be(TimeSpan.FromSeconds(1));
+    }
+
     [Fact]
     public void A_fixed_model_name_mismatch_is_definitive_only_while_the_measurement_is_fresh()
     {

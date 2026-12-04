@@ -292,9 +292,9 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     }
 
     [Fact]
-    public async Task Router_models_wait_for_residency_and_dispatch_with_autoload_disabled()
+    public async Task Router_models_that_are_still_downloading_wait_and_dispatch_with_autoload_disabled()
     {
-        var machine = new FakeMachine(Router: true, Residency: "unloaded");
+        var machine = new FakeMachine(Router: true, Residency: "downloading");
         await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref machine));
         await using var api = Start(backend);
         using var client = api.CreateClient();

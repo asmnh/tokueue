@@ -104,6 +104,8 @@ public sealed class FleetObserver(
             var report = machine.Models.FirstOrDefault(observed => Matches(observed, model.BackendModel));
             var resident = ready && report?.Residency == MachineResidency.Loaded;
             var serving = ready && report?.Residency is MachineResidency.Loaded or MachineResidency.Sleeping;
+            var preparable = ready && machine.Mode == MachineMode.Router && nodeFree > 0 &&
+                report?.Residency is MachineResidency.Registered or MachineResidency.Loading or MachineResidency.Failed;
             var available = report?.TotalSlots is int total && report.BusySlots is int busy
                 ? Math.Min(nodeFree, Math.Max(0, total - busy))
                 : Math.Min(nodeFree, report?.TotalSlots ?? node.MaxSlots);
@@ -120,9 +122,9 @@ public sealed class FleetObserver(
             yield return KeyValuePair.Create(pair, new DispatchObservation(
                 IsResident: resident,
                 EstimatedLoadTime: resident ? TimeSpan.Zero : model.EstimatedLoadTime,
-                AvailableSlots: serving ? available : 0,
+                AvailableSlots: serving ? available : preparable ? 1 : 0,
                 MemoryPressure: pressure,
-                CanDispatch: serving && !overBudget,
+                CanDispatch: (serving && !overBudget) || preparable,
                 ContextTokens: ready ? context : null,
                 ObservedAt: machine.ObservedAt,
                 ValidUntil: expires,

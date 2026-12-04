@@ -30,6 +30,12 @@ public sealed record RoutingConfiguration(
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     private static readonly FrozenSet<string> ObservationFields =
         new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+    private static readonly FrozenSet<string> ResidencyFields =
+        new[] { "PreparationTimeoutMs", "PollIntervalMs", "LoadSampleMaxAgeMs" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+    private static readonly ResidencyOptions ResidencyDefaults =
+        new(TimeSpan.FromSeconds(60), TimeSpan.FromMilliseconds(250), TimeSpan.FromMinutes(30));
+
+    public ResidencyOptions Residency { get; init; } = ResidencyDefaults;
 
     public static RoutingConfiguration Load(
         IConfigurationSection effectiveSettings, IEnumerable<KeyValuePair<string, string>> overrides)
@@ -58,7 +64,10 @@ public sealed record RoutingConfiguration(
             .Where(IsEnabled)
             .ToFrozenDictionary(group => group.Key, group => ReadGroup(group, models), StringComparer.OrdinalIgnoreCase);
 
-        return new RoutingConfiguration(nodes, models, groups, ReadObservation(routing.GetSection("Observation")));
+        return new RoutingConfiguration(nodes, models, groups, ReadObservation(routing.GetSection("Observation")))
+        {
+            Residency = ReadResidency(routing.GetSection("Residency"))
+        };
     }
 
     public IReadOnlyList<DispatchTarget> EnumerateTargets(string modelGroup, IReadOnlyList<Capability> requiredCapabilities, InferenceDemand demand = default)
@@ -90,9 +99,14 @@ public sealed record RoutingConfiguration(
 
     private static bool IsOverridePath(string[] path) =>
         path.Length >= 3 && path[0].Equals("Routing", StringComparison.OrdinalIgnoreCase) &&
-        (path.Length == 3 && path[1].Equals("Observation", StringComparison.OrdinalIgnoreCase) && ObservationFields.Contains(path[2])
+        (path.Length == 3 && FlatFields(path[1])?.Contains(path[2]) == true
          || path.Length == 4 && AdmissionValidation.IsIdentifier(path[2]) &&
             Fields.TryGetValue(path[1], out var fields) && fields.Contains(path[3]));
+
+    private static FrozenSet<string>? FlatFields(string section) =>
+        section.Equals("Observation", StringComparison.OrdinalIgnoreCase) ? ObservationFields
+        : section.Equals("Residency", StringComparison.OrdinalIgnoreCase) ? ResidencyFields
+        : null;
 
     private static Dictionary<string, string?> ReadSettings(IConfigurationSection routing)
     {
@@ -104,9 +118,9 @@ public sealed record RoutingConfiguration(
         var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         foreach (var collection in routing.GetChildren())
         {
-            if (collection.Key.Equals("Observation", StringComparison.OrdinalIgnoreCase) && collection.Value is null)
+            if (FlatFields(collection.Key) is { } flatFields && collection.Value is null)
             {
-                ReadFields(collection, ObservationFields, values);
+                ReadFields(collection, flatFields, values);
                 continue;
             }
 
@@ -146,6 +160,11 @@ public sealed record RoutingConfiguration(
         new(TimeSpan.FromMilliseconds(ReadInt(section, "PollIntervalMs") ?? 2000),
             TimeSpan.FromMilliseconds(ReadInt(section, "ProbeTimeoutMs") ?? 1500),
             ReadInt(section, "MaxConcurrentProbes") ?? 4);
+
+    private static ResidencyOptions ReadResidency(IConfigurationSection section) =>
+        new(TimeSpan.FromMilliseconds(ReadInt(section, "PreparationTimeoutMs") ?? ResidencyDefaults.PreparationTimeout.TotalMilliseconds),
+            TimeSpan.FromMilliseconds(ReadInt(section, "PollIntervalMs") ?? ResidencyDefaults.PollInterval.TotalMilliseconds),
+            TimeSpan.FromMilliseconds(ReadInt(section, "LoadSampleMaxAgeMs") ?? ResidencyDefaults.LoadSampleMaxAge.TotalMilliseconds));
 
     private static int? ReadInt(IConfigurationSection section, string field, int minimum = 1)
     {

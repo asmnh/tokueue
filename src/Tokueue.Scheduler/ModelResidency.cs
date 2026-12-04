@@ -16,7 +16,8 @@ public enum ResidencyStatus
 }
 
 public sealed record ResidencyResult(
-    ResidencyStatus Status, IDisposable? Lease = null, int? ContextTokens = null, bool DisableAutoLoad = false);
+    ResidencyStatus Status, IDisposable? Lease = null, int? ContextTokens = null, bool DisableAutoLoad = false,
+    int? TotalSlots = null, int? BusySlots = null, DateTimeOffset? ObservedAt = null);
 
 public sealed class ModelResidency(
     IInferenceMachineClient machine,
@@ -25,7 +26,7 @@ public sealed class ModelResidency(
     TimeProvider clock,
     ILogger<ModelResidency> logger)
 {
-    private readonly FrozenDictionary<string, Node> nodes = policies.GroupBy(policy => AddressKey(policy.BaseUrl))
+    private readonly FrozenDictionary<string, Node> nodes = policies.GroupBy(policy => PhysicalNodeKey(policy.BaseUrl))
         .ToFrozenDictionary(group => group.Key, group => new Node(
             group.Select(policy => policy.MemoryBudgetMiB).Min(),
             group.SelectMany(policy => policy.EstimatedMemoryMiB)
@@ -37,7 +38,7 @@ public sealed class ModelResidency(
     {
         callerCancellation.ThrowIfCancellationRequested();
         stoppingToken.ThrowIfCancellationRequested();
-        if (!nodes.TryGetValue(AddressKey(target.BaseUrl), out var node))
+        if (!nodes.TryGetValue(PhysicalNodeKey(target.BaseUrl), out var node))
         {
             return new(ResidencyStatus.Failed);
         }
@@ -54,7 +55,8 @@ public sealed class ModelResidency(
             callerCancellation.ThrowIfCancellationRequested();
             if (result.Status == ResidencyStatus.Ready)
             {
-                return new(result.Status, pin, result.ContextTokens, result.DisableAutoLoad);
+                return new(result.Status, pin, result.ContextTokens, result.DisableAutoLoad,
+                    result.TotalSlots, result.BusySlots, result.ObservedAt);
             }
 
             pin.Dispose();
@@ -68,9 +70,12 @@ public sealed class ModelResidency(
     }
 
     public TimeSpan? RecentLoadTime(DispatchTarget target) =>
-        nodes.TryGetValue(AddressKey(target.BaseUrl), out var node)
+        nodes.TryGetValue(PhysicalNodeKey(target.BaseUrl), out var node)
             ? node.RecentLoadTime(target.BackendModel, clock, options.LoadSampleMaxAge)
             : null;
+
+    public long Generation(DispatchTarget target) =>
+        nodes.TryGetValue(PhysicalNodeKey(target.BaseUrl), out var node) ? node.Generation : 0;
 
     private async Task RunPreparationAsync(
         Node node, DispatchTarget target, TaskCompletionSource<Preparation> flight, CancellationToken stoppingToken)
@@ -134,7 +139,7 @@ public sealed class ModelResidency(
             }
             if (IsReady(model))
             {
-                return ReadyToLease(model, observation.Mode);
+                return ReadyToLease(model, observation);
             }
             if (observation.Mode != MachineMode.Router)
             {
@@ -176,7 +181,7 @@ public sealed class ModelResidency(
     {
         token.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
-        node.PendingChange = new(model.Id, ChangeKind.Load, model.Residency);
+        node.BeginChange(new(model.Id, ChangeKind.Load, model.Residency));
         var result = await machine.LoadModelAsync(target.BaseUrl, model.Id, token);
         logger.LogInformation("Model load request for node {NodeId} model {ModelId} returned {ManagementStatus}",
             target.NodeId, target.ModelId, result);
@@ -188,15 +193,43 @@ public sealed class ModelResidency(
         {
             MachineOperationResult.Accepted => await WaitForLoadAsync(node, target, model.Id, started, token),
             MachineOperationResult.Unavailable => Preparation.Deferred,
+            MachineOperationResult.Rejected => await ClassifyRejectionAsync(node, target, model.Id, token),
             _ => Preparation.Failed
         };
+    }
+
+    private async Task<Preparation> ClassifyRejectionAsync(Node node, DispatchTarget target, string modelId, CancellationToken token)
+    {
+        var observed = await machine.ObserveAsync(target.BaseUrl, token);
+        var model = FindModel(observed, modelId);
+        if (model is null)
+        {
+            return Preparation.Deferred;
+        }
+        if (IsReady(model))
+        {
+            return ReadyToLease(model, observed);
+        }
+        if (model.Residency == MachineResidency.Loading)
+        {
+            return await WaitForLoadAsync(node, target, model.Id, null, token);
+        }
+        if (model.Residency is not (MachineResidency.Registered or MachineResidency.Failed) || observed.Mode != MachineMode.Router)
+        {
+            return Preparation.Deferred;
+        }
+
+        var plan = PlanEvictions(node, observed, model);
+        return plan.Status == ResidencyStatus.Deferred || plan.Evict.Count > 0
+            ? Preparation.Deferred
+            : Preparation.Failed;
     }
 
     private async Task<MachineObservation?> EvictAsync(Node node, DispatchTarget target, string model, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
-        node.PendingChange = new(model, ChangeKind.Unload, MachineResidency.Unknown);
+        node.BeginChange(new(model, ChangeKind.Unload, MachineResidency.Unknown));
         var result = await machine.UnloadModelAsync(target.BaseUrl, model, token);
         logger.LogInformation("Model unload request on node {NodeId} backend model {BackendModel} returned {ManagementStatus}",
             target.NodeId, model, result);
@@ -241,7 +274,7 @@ public sealed class ModelResidency(
                     logger.LogInformation("Model load verified on node {NodeId} model {ModelId} in {LoadMilliseconds} ms",
                         target.NodeId, target.ModelId, elapsed.TotalMilliseconds);
                 }
-                return ReadyToLease(ready, observed.Mode);
+                return ReadyToLease(ready, observed);
             }
             if (ready?.Residency == MachineResidency.Failed)
             {
@@ -326,10 +359,11 @@ public sealed class ModelResidency(
     private static bool IsReady(MachineModel model) =>
         model.Residency is MachineResidency.Loaded or MachineResidency.Sleeping;
 
-    private static Preparation ReadyToLease(MachineModel model, MachineMode mode) =>
+    private static Preparation ReadyToLease(MachineModel model, MachineObservation observation) =>
         model.Residency == MachineResidency.Loaded && model.TotalSlots is int total && model.BusySlots is int busy && busy >= total
             ? Preparation.Deferred
-            : new(ResidencyStatus.Ready, model.ContextTokens, mode == MachineMode.Router);
+            : new(ResidencyStatus.Ready, model.ContextTokens, observation.Mode == MachineMode.Router,
+                model.TotalSlots, model.BusySlots, observation.ObservedAt);
 
     private static bool IsIdle(MachineModel model) =>
         model.Residency == MachineResidency.Sleeping ||
@@ -338,7 +372,7 @@ public sealed class ModelResidency(
     private static bool OccupiesInstance(MachineModel model) =>
         model.Residency is MachineResidency.Loaded or MachineResidency.Loading or MachineResidency.Sleeping or MachineResidency.Unknown;
 
-    private static string AddressKey(Uri address) =>
+    public static string PhysicalNodeKey(Uri address) =>
         address.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
 
     private sealed record EvictionPlan(ResidencyStatus Status, IReadOnlyList<MachineModel> Evict);
@@ -348,7 +382,9 @@ public sealed class ModelResidency(
     private sealed record PendingModelChange(
         string ModelId, ChangeKind Kind, MachineResidency InitialResidency, long? QuarantinedAt = null);
 
-    private readonly record struct Preparation(ResidencyStatus Status, int? ContextTokens = null, bool DisableAutoLoad = false)
+    private readonly record struct Preparation(
+        ResidencyStatus Status, int? ContextTokens = null, bool DisableAutoLoad = false,
+        int? TotalSlots = null, int? BusySlots = null, DateTimeOffset? ObservedAt = null)
     {
         public static Preparation Deferred => new(ResidencyStatus.Deferred);
         public static Preparation Failed => new(ResidencyStatus.Failed);
@@ -360,10 +396,18 @@ public sealed class ModelResidency(
         private readonly Dictionary<string, int> pins = new(StringComparer.Ordinal);
         private readonly Dictionary<string, TaskCompletionSource<Preparation>> flights = new(StringComparer.Ordinal);
         private readonly Dictionary<string, (long Timestamp, TimeSpan Duration)> samples = new(StringComparer.Ordinal);
+        private long generation;
 
         public int? MemoryBudgetMiB { get; } = memoryBudgetMiB;
         public SemaphoreSlim Management { get; } = new(1, 1);
         public PendingModelChange? PendingChange { get; set; }
+        public long Generation => Volatile.Read(ref generation);
+
+        public void BeginChange(PendingModelChange change)
+        {
+            PendingChange = change;
+            Interlocked.Increment(ref generation);
+        }
 
         public (TaskCompletionSource<Preparation> Flight, bool Start, IDisposable Pin) Join(string name)
         {
