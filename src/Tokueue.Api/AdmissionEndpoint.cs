@@ -64,6 +64,12 @@ internal sealed class AdmissionEndpoint
             throw new AdmissionException("model_not_found", "The requested model group is unknown.", "model");
         }
 
+        if (input.CallbackUrl is { } destination && !dispatch.Callbacks.Allows(destination))
+        {
+            throw new AdmissionException(
+                "callback_not_allowed", "The callback destination is not configured.", "X-CallbackUrl");
+        }
+
         requestAborted.ThrowIfCancellationRequested();
         var now = dispatch.Clock.GetUtcNow();
         var submissionId = Guid.CreateVersion7(now);

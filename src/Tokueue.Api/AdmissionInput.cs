@@ -126,7 +126,7 @@ public sealed record AdmissionInput(
         {
             return null;
         }
-        if (!asynchronous || !AdmissionValidation.TryHttpUrl(callback, out _))
+        if (!asynchronous || !CallbackDestinationPolicy.TryCallbackUrl(callback, out _))
         {
             throw new AdmissionException(
                 "invalid_callback",

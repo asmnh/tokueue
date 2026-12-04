@@ -11,7 +11,10 @@ var connectionString = builder.Configuration.GetConnectionString("Postgres");
 var bootstrapVerifier = BootstrapCredential.ReadVerifier(builder.Configuration);
 var instanceId = Guid.NewGuid();
 RoutingConfiguration? activeRouting = null;
+CallbackDestinationPolicy? activeCallbacks = null;
 builder.Services.AddSingleton(_ => activeRouting ?? throw new InvalidOperationException("Routing startup has not completed."));
+builder.Services.AddSingleton(_ => activeCallbacks ?? throw new InvalidOperationException("Callback startup has not completed."));
+builder.Services.AddSingleton<CallbackTransport>();
 builder.Services.AddSingleton(services =>
     new ModelDownloadOptions(services.GetRequiredService<RoutingConfiguration>().AllowModelDownloads));
 // Admission logs storage failures without exception details, which may contain the stored payload.
@@ -52,11 +55,11 @@ builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddHostedService<SynchronousDispatch>();
 
 var app = builder.Build();
-var routing = await DatabaseStartup.InitializeAsync(
+(activeRouting, activeCallbacks) = await DatabaseStartup.InitializeAsync(
     app.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>(),
-    builder.Configuration.GetSection("Routing"), bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
-activeRouting = routing;
-app.Services.GetRequiredService<DispatchObservations>().Publish(FleetObserver.InitialSnapshot(routing));
+    builder.Configuration.GetSection("Routing"), builder.Configuration.GetSection("Callbacks"),
+    bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
+app.Services.GetRequiredService<DispatchObservations>().Publish(FleetObserver.InitialSnapshot(activeRouting));
 
 app.Use((context, next) =>
 {

@@ -80,7 +80,20 @@ Streaming, remote image URLs, and unsupported non-null options return `unsupport
 
 - New submissions, fleet updates, released capacity and a periodic tick wake scheduling. Each pass reads metadata for queued and dispatching work and ranks eligible choices for queued synchronous submissions with a live HTTP waiter. Urgency gives recent requests a head start, and waiting longer raises priority. Equal scores follow admission order and stable IDs. Tokueue commits each dispatch attempt before contacting llama.cpp, releases its capacity when inference ends and commits the outcome before replying. Dispatch logs include queue wait and inference duration alongside the request, submission, router instance and attempt IDs.
 - Disconnecting releases the waiter and propagates cancellation to any active backend HTTP call. PostgreSQL records the abandonment when available. A late outcome cannot reopen an abandoned submission. During a transient storage failure, Tokueue retries the database operation with the same attempt and result. The backend call runs once for that attempt.
-- Startup marks outstanding synchronous submissions from earlier router instances abandoned and their active attempts interrupted before accepting traffic. With `X-Async: true` and an absolute HTTP or HTTPS `X-CallbackUrl` without credentials or a fragment, the API commits the submission and callback destination and returns `201 Created` with `{"submission_id":"…"}`. This stages work durably. Asynchronous inference and callback delivery arrive in milestone 4.
+- Startup marks outstanding synchronous submissions from earlier router instances abandoned and their active attempts interrupted before accepting traffic. With `X-Async: true` and an approved `X-CallbackUrl`, the API commits the submission and callback destination and returns `201 Created` with `{"submission_id":"…"}`. This stages work durably. Asynchronous inference and callback delivery are subsequent milestone 4 work.
+
+## Callback destinations
+
+The default callback allowlist is empty. Configure each trusted recipient as an exact absolute HTTP or HTTPS URL with one or more allowed IP networks. The scheme, hostname spelling, port, path, and query in `X-CallbackUrl` must match the configured string. User information and fragments are disallowed. For example, configure an HTTPS recipient reachable at a private address.
+
+```sh
+export Callbacks__Destinations__home__Url='https://receiver.home.arpa:8443/tokueue/results'
+export Callbacks__Destinations__home__Addresses='192.168.10.20/32'
+```
+
+`Callbacks:Destinations:<id>:Addresses` is a comma-separated list of IPv4 or IPv6 CIDRs. Use an address and prefix length, such as `192.168.10.0/24` or `fd31::/64`. The prefix authorizes the whole subnet, even when the supplied address contains host bits. A bare IP is shorthand for a single-address prefix (`/32` or `/128`). A literal-IP URL must be within an allowed network. For a hostname, the transport resolves it on each delivery attempt, connects directly to an approved result, and keeps the configured hostname for HTTP and HTTPS certificate validation. This applies to single-address prefixes too. IPv4-mapped DNS results are evaluated as IPv4. Use narrow networks and configure only recipients authorized to receive full inference results. Broad prefixes, including an explicit `/0`, authorize DNS results throughout the listed networks.
+
+The same policy is checked before each callback POST, including for previously queued destinations. Disable a recipient with `Callbacks:Destinations:<id>:Enabled=false`. Configuration follows file defaults, environment or command-line settings, then values in `"RoutingOverrides"`. Restart Tokueue to activate changes. `Callbacks:TimeoutMs` defaults to 10000 and accepts 1–60000 milliseconds to resolve the hostname, connect, upload the POST, and receive response headers. Callback POSTs carry the stored result and stable `X-Tokueue-Submission-Id` and `X-Tokueue-Delivery-Id` headers. The transport returns redirect status to the delivery worker and disables proxies, cookies and inbound authorization and trace forwarding. Tokueue omits callback URLs and payloads from application logs.
 
 ## Routing configuration
 
