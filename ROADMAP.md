@@ -2,7 +2,7 @@
 
 The first usable release should let an OpenAI client submit a chat completion to a model group, wait while Tokueue finds eligible hardware, and receive the backend result. A caller that opts into asynchronous execution should be able to disconnect after acceptance and receive the result by callback, even across a router restart.
 
-The .NET solution, PostgreSQL migration at startup, container image and CI already exist. The milestones below are planned work. Start with one non-streaming chat completion, one configured model alias and one llama.cpp machine. Keep that path working while adding routing choices and delivery modes.
+The .NET solution, container image and CI are in place. Milestone 1 implements request admission, PostgreSQL migrations at startup, and durable recovery. Milestone 2 is next and will complete one non-streaming chat completion through a configured model alias and one llama.cpp machine. Keep that path working while adding routing choices and delivery modes.
 
 ## Submission contract
 
@@ -38,7 +38,7 @@ Load node, model and alias defaults from configuration files. Define precedence 
 
 Define the smallest backend contract needed in `InferenceClient` and implement it in `LlamaCppInference`. Introduce the singleton scheduler with one eligible pair and one available slot. Persist the submission, wake the scheduler after commit, record a dispatch attempt, call the backend, persist its outcome, then signal the HTTP waiter. Keep the HTTP handler cancellation-aware without holding a database transaction or connection while waiting. Register the waiter before work becomes dispatchable, or recheck durable completion after registration.
 
-On client disconnect, release the waiter, cancel queued synchronous work, and propagate cancellation to an active backend call when supported. A late result must not reopen an abandoned submission. Once an asynchronous submission commits, the accepting HTTP connection has no role in its lifetime.
+On client disconnect, release the waiter, cancel queued synchronous work, and propagate cancellation to an active backend call when supported. A disconnect can leave a submission durably queued until PostgreSQL recovers. Before claiming synchronous work, confirm that its waiter is live and coordinate the claim with disconnect handling. A late result must not reopen an abandoned submission. Once an asynchronous submission commits, the accepting HTTP connection has no role in its lifetime.
 
 **Acceptance.** A standard Chat Completions client receives one response through Tokueue from a real llama.cpp server. In CI, a deterministic backend double exercises immediate completion, backend failure and disconnects before and during dispatch. A restart during an active synchronous call leaves no orphaned waiter or runnable submission. Capture queue wait and inference duration on this first path.
 

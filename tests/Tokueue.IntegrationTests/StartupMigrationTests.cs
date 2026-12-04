@@ -20,7 +20,11 @@ public class StartupMigrationTests
         for (var start = 0; start < 2; start++)
         {
             await using var api = new WebApplicationFactory<Program>().WithWebHostBuilder(
-                builder => builder.UseSetting("ConnectionStrings:Postgres", connectionString));
+                builder =>
+                {
+                    builder.UseSetting("ConnectionStrings:Postgres", connectionString);
+                    builder.UseSetting("Bootstrap:ApiKey", "migration-integration-key");
+                });
             using var client = api.CreateClient();
 
             await using var connection = new NpgsqlConnection(connectionString);
@@ -35,6 +39,7 @@ public class StartupMigrationTests
             }
 
             migrations.Should().ContainSingle(id => id.EndsWith("_InitialBaseline"));
+            migrations.Should().ContainSingle(id => id.EndsWith("_Admission"));
             migrations.Should().OnlyHaveUniqueItems();
         }
     }
