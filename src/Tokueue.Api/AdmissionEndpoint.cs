@@ -18,6 +18,7 @@ internal sealed class AdmissionEndpoint
             var (submissionId, waiter) = await AdmitAsync(context, dispatch, waiting.Token);
             if (waiter is null)
             {
+                dispatch.Scheduler.Wake();
                 return Results.Json(new { submission_id = submissionId }, statusCode: StatusCodes.Status201Created);
             }
             dispatch.Scheduler.SignalCommitted(waiter);
@@ -99,6 +100,9 @@ internal sealed class AdmissionEndpoint
             RequiredCapabilities = input.RequiredCapabilities,
             SourceSystem = input.SourceSystem,
             RequestBody = requestBody,
+            InputBytes = demand.InputBytes,
+            EstimatedPromptTokens = demand.EstimatedPromptTokens,
+            RequestedCompletionTokens = demand.RequestedCompletionTokens,
             AcceptedAt = now,
             NextAttemptAt = now,
             Callback = callback
@@ -151,12 +155,8 @@ internal sealed class AdmissionEndpoint
                 new JsonDocumentOptions { AllowDuplicateProperties = false }, cancellationToken);
             var requestBody = body.RootElement.GetRawText();
             var input = AdmissionInput.Parse(body.RootElement, request.Headers);
-            if (input.CallbackUrl is null)
-            {
-                AdmissionInput.ValidateForExecution(body.RootElement);
-                return (input, requestBody, RequestDemand.Measure(body.RootElement, requestBody));
-            }
-            return (input, requestBody, default);
+            AdmissionInput.ValidateForExecution(body.RootElement);
+            return (input, requestBody, RequestDemand.Measure(body.RootElement, requestBody));
         }
         catch (BadHttpRequestException error)
         {

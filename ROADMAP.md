@@ -2,7 +2,7 @@
 
 The first usable release should let an OpenAI client submit a chat completion to a model group, wait while Tokueue finds eligible hardware, and receive the backend result. A caller that opts into asynchronous execution should be able to disconnect after acceptance and receive the result by callback, even across a router restart.
 
-Milestones 1 through 3 are implemented. Tokueue admits requests durably in PostgreSQL, runs non-streaming synchronous completions, and schedules across llama.cpp machines with managed model residency. Milestone 4 adds asynchronous inference and callback delivery. [Current contract and setup](README.md#chat-completions-contract)
+Milestones 1 through 3 are implemented. Milestone 4 now runs asynchronous completions in the shared fleet scheduler and records their outcomes for delivery. Callback delivery across restarts follows separately. [Current contract and setup](README.md#chat-completions-contract)
 
 ## Submission contract
 
@@ -18,7 +18,7 @@ Start with `POST /v1/chat/completions`. Preserve the supported OpenAI request fi
 | Body `prompt_cache_key` | Record the standard OpenAI cache hint. Milestone 3 uses it for affinity scoped to the caller and compatible model, and treats a miss as a normal request. `X-Oneshot` takes precedence. Omit `X-CacheId` for this contract. |
 | `X-Capabilities` | Comma-separated required tags such as `vision,tool_use`. Trim and deduplicate. A candidate must satisfy **all** tags and the capabilities implied by the supported payload features. |
 | `X-SourceSystem` | Record the supplied source ID, falling back to `User-Agent` when absent or blank. Record an unknown source if both are absent. Use it for attribution only. |
-| `X-Async`, `X-CallbackUrl` | Default to synchronous execution. With `X-Async: true`, require an exact configured callback URL with approved destination addresses. Return `201 Created` with `{"submission_id":"…"}` only after the submission and destination commit. Reject invalid or unconfigured destinations before creating work. Milestone 4 adds asynchronous execution and delivery. |
+| `X-Async`, `X-CallbackUrl` | Default to synchronous execution. With `X-Async: true`, require an exact configured callback URL with approved destination addresses. Return `201 Created` with `{"submission_id":"…"}` only after the submission and destination commit. Reject invalid or unconfigured destinations before creating work. Accepted work continues after the client disconnects. |
 
 OpenAI defines `prompt_cache_key` as a cache optimization hint. It fits the scheduling use case. An opaque, router-issued handle that restores a particular backend KV slot would be a separate feature with its own lifetime and ownership rules. Each request still carries the context required for a cold run. [OpenAI Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
 

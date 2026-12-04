@@ -41,7 +41,13 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     private string connectionString = null!;
 
     public async ValueTask InitializeAsync() => connectionString = await postgres.CreateDatabaseAsync(TestCancellation);
-    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    public ValueTask DisposeAsync()
+    {
+        using var connection = new NpgsqlConnection(connectionString);
+        NpgsqlConnection.ClearPool(connection);
+        return ValueTask.CompletedTask;
+    }
 
     [Fact]
     public async Task Immediate_completion_preserves_the_OpenAI_payload_and_is_committed_before_the_HTTP_reply()
@@ -74,6 +80,367 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
                 AND a."InferenceDuration" >= interval '0 seconds' AND a."ResponseStatusCode" = 200 AND s."NextAttemptAt" IS NULL
                 AND s."Outcome" = @outcome::jsonb AND a."Outcome" = s."Outcome"
             """, requestId, Completion)).Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Asynchronous_acceptance_outlives_the_client_and_commits_the_outcome_with_the_pending_callback(bool succeeds)
+    {
+        const string backendError = """{"error":{"message":"Unsupported grammar","type":"invalid_request_error","code":"grammar_error"}}""";
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var backend = await FakeBackend.StartAsync(async _ =>
+        {
+            await release.Task.WaitAsync(Deadline, TestCancellation);
+            return succeeds ? (200, Completion) : (422, backendError);
+        });
+        await using var api = Start(backend);
+        var client = api.CreateClient();
+        Guid submissionId;
+        using (client)
+        using (var response = await Complete(client, asynchronous: true, cancellationToken: TestCancellation))
+        {
+            response.StatusCode.Should().Be(HttpStatusCode.Created);
+            submissionId = await ReadSubmissionId(response);
+        }
+
+        Guid deliveryId;
+        try
+        {
+            var call = await backend.NextAsync();
+            call.Aborted.IsCancellationRequested.Should().BeFalse();
+            deliveryId = await Scalar<Guid>(
+                """
+                SELECT c."Id" FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
+                WHERE s."Id" = @id AND s."Status" = 'Dispatching' AND c."Status" = 'WaitingForOutcome'
+                    AND c."NextAttemptAt" IS NULL AND s."Outcome" IS NULL
+                """, submissionId);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        await Observe(async () => await Scalar<long>(
+            """
+            SELECT COUNT(*) FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
+                JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+            WHERE c."Id" = @id AND c."Status" = 'Pending' AND c."NextAttemptAt" = s."CompletedAt"
+                AND s."Outcome" = @outcome::jsonb AND a."Outcome" = s."Outcome" AND a."Status" = s."Status"
+                AND s."NextAttemptAt" IS NULL AND c."AttemptCount" = 0
+            """, deliveryId, succeeds ? Completion : backendError) == 1);
+        backend.CallCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Restart_interrupts_an_uncertain_asynchronous_attempt_and_resumes_only_the_queued_submission()
+    {
+        var calls = 0;
+        await using var backend = await FakeBackend.StartAsync(async call =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                await WaitForCancellation(call.Aborted);
+            }
+            return (200, Completion);
+        });
+        Guid interrupted;
+        Guid queued;
+        Guid interruptedDelivery;
+        Guid queuedDelivery;
+        await using (var api = Start(backend))
+        {
+            using var client = api.CreateClient();
+            using var active = await Complete(client, "uncertain", asynchronous: true, cancellationToken: TestCancellation);
+            interrupted = await ReadSubmissionId(active);
+            interruptedDelivery = await Scalar<Guid>("""SELECT "Id" FROM "CallbackDeliveries" WHERE "SubmissionId" = @id """, interrupted);
+            var call = await backend.NextAsync();
+
+            var queuedBody = Body.Replace("Hello", "survives restart", StringComparison.Ordinal);
+            using var accepted = await Complete(client, "queued", asynchronous: true, cancellationToken: TestCancellation, body: queuedBody);
+            queued = await ReadSubmissionId(accepted);
+            queuedDelivery = await Scalar<Guid>("""SELECT "Id" FROM "CallbackDeliveries" WHERE "SubmissionId" = @id """, queued);
+            backend.CallCount.Should().Be(1);
+            await api.DisposeAsync().AsTask().WaitAsync(Deadline, TestCancellation);
+            await WaitForCancellation(call.Aborted);
+        }
+
+        await using (var restarted = Start(backend))
+        {
+            using var client = restarted.CreateClient();
+            var call = await backend.NextAsync();
+            call.Body.Should().Contain("survives restart");
+            await Observe(async () => await Scalar<long>("""
+                SELECT COUNT(*) FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
+                    JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+                WHERE c."Id" = @id AND c."Status" = 'Pending' AND s."Status" = 'Succeeded'
+                    AND a."ExecutingInstanceId" <> s."AcceptingInstanceId"
+                """, queuedDelivery) == 1);
+            (await Scalar<long>("""
+                SELECT COUNT(*) FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
+                    JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+                WHERE c."Id" = @id AND c."Status" = 'Pending' AND c."NextAttemptAt" = s."CompletedAt"
+                    AND s."Status" = 'Failed' AND s."Outcome"->'error'->>'code' = 'execution_interrupted'
+                    AND a."Status" = 'Interrupted' AND a."Outcome" = s."Outcome"
+                """, interruptedDelivery)).Should().Be(1);
+        }
+
+        await using var afterCompletion = Start(backend);
+        using var lastClient = afterCompletion.CreateClient();
+        (await Scalar<long>("""
+            SELECT COUNT(*) FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
+            WHERE c."Id" = @id AND c."Status" = 'Pending' AND s."Status" = 'Succeeded' AND s."Outcome" = @outcome::jsonb
+            """, queuedDelivery, Completion)).Should().Be(1);
+        backend.CallCount.Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Asynchronous_outcome_storage_retries_keep_the_same_result_attempt_and_delivery(bool loseAcknowledgment)
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acknowledgement = new LoseDispatchCommitAcknowledgment(DispatchStatus.Succeeded);
+        await using var backend = await FakeBackend.StartAsync(async _ =>
+        {
+            await release.Task.WaitAsync(Deadline, TestCancellation);
+            return (200, Completion);
+        });
+        using var logs = new DispatchLogs();
+        await using var api = Start(backend, loseAcknowledgment ? acknowledgement : null).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
+        using var client = api.CreateClient();
+        using var response = await Complete(client, asynchronous: true, cancellationToken: TestCancellation);
+        var submission = await ReadSubmissionId(response);
+        var delivery = await Scalar<Guid>("""SELECT "Id" FROM "CallbackDeliveries" WHERE "SubmissionId" = @id """, submission);
+        await backend.NextAsync();
+        var attempt = await Scalar<Guid>("""SELECT "Id" FROM "DispatchAttempts" WHERE "SubmissionId" = @id """, submission);
+
+        if (!loseAcknowledgment)
+        {
+            await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
+        }
+        try
+        {
+            release.TrySetResult();
+            await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains("Dispatch storage failed"))));
+        }
+        finally
+        {
+            if (!loseAcknowledgment)
+            {
+                await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
+            }
+        }
+
+        await Observe(async () => await Scalar<long>("""
+            SELECT COUNT(*) FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
+            WHERE c."Id" = @id AND c."Status" = 'Pending' AND c."AttemptCount" = 0 AND c."NextAttemptAt" = s."CompletedAt"
+                AND s."Status" = 'Succeeded' AND s."Outcome" = @outcome::jsonb
+            """, delivery, Completion) == 1);
+        (await Scalar<Guid>("""SELECT "Id" FROM "DispatchAttempts" WHERE "SubmissionId" = @id """, submission)).Should().Be(attempt);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(1);
+        backend.CallCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Synchronous_and_asynchronous_requests_rank_together_and_share_the_last_slot()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var backend = await FakeBackend.StartAsync(async _ =>
+        {
+            await release.Task.WaitAsync(Deadline, TestCancellation);
+            return (200, Completion);
+        });
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+        var first = Complete(client, "active", cancellationToken: TestCancellation);
+        await backend.NextAsync();
+        Guid batch;
+        var foregroundBody = Body.Replace("Hello", "foreground", StringComparison.Ordinal);
+        Task<HttpResponseMessage> immediate;
+        try
+        {
+            using var accepted = await Complete(client, "batch", asynchronous: true, expectedLatency: "batch",
+                cancellationToken: TestCancellation);
+            batch = await ReadSubmissionId(accepted);
+            immediate = Complete(client, "foreground", expectedLatency: "immediate",
+                cancellationToken: TestCancellation, body: foregroundBody);
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, 2);
+            backend.CallCount.Should().Be(1);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        (await backend.NextAsync()).Body.Should().Contain("foreground");
+        using var firstResponse = await first;
+        using var immediateResponse = await immediate;
+        firstResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        immediateResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+        await Observe(async () => await Scalar<long>("""
+            SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "SubmissionId" = @id AND "Status" = 'Pending'
+            """, batch) == 1);
+        backend.CallCount.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task Legacy_payloads_are_measured_individually_and_bad_rows_do_not_block_later_work()
+    {
+        var state = new FakeMachine(Online: false);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref state));
+        await using (var offline = Start(backend))
+        {
+            using var client = offline.CreateClient();
+            foreach (var source in new[] { "corrupt", "unsupported", "valid" })
+            {
+                using var accepted = await Complete(client, source, asynchronous: true, cancellationToken: TestCancellation);
+                accepted.StatusCode.Should().Be(HttpStatusCode.Created);
+            }
+        }
+
+        (await Scalar<long>("""
+            WITH legacy AS (
+                UPDATE "Submissions" SET "InputBytes" = NULL, "EstimatedPromptTokens" = NULL, "RequestedCompletionTokens" = NULL,
+                    "RequestBody" = CASE "SourceSystem" WHEN 'corrupt' THEN '{'
+                        WHEN 'unsupported' THEN '{"model":"default","messages":[{"role":"user","content":"legacy"}],"grammar":"unsafe"}'
+                        ELSE "RequestBody" END
+                RETURNING "Id")
+            SELECT COUNT(*) FROM legacy
+            """)).Should().Be(3);
+
+        Volatile.Write(ref state, new FakeMachine());
+        var queries = new SubmissionReadQueries();
+        await using var restarted = Start(backend, queries);
+        using var restartedClient = restarted.CreateClient();
+        await Observe("""SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "Status" = 'Pending' """, 3);
+        (await Scalar<long>("""
+            SELECT COUNT(*) FROM "Submissions" WHERE
+                ("SourceSystem" = 'valid' AND "Status" = 'Succeeded' AND "InputBytes" > 0 AND "EstimatedPromptTokens" > 0
+                    AND "RequestedCompletionTokens" = 12)
+             OR ("SourceSystem" = 'unsupported' AND "Status" = 'Failed' AND "Outcome"->'error'->>'code' = 'unsupported_option')
+             OR ("SourceSystem" = 'corrupt' AND "Status" = 'Failed' AND "Outcome"->'error'->>'code' = 'invalid_json')
+            """)).Should().Be(3);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(1);
+        backend.CallCount.Should().Be(1);
+        queries.Commands.Where(sql => sql.Contains("RequestBody", StringComparison.Ordinal))
+            .Should().HaveCount(4).And.OnlyContain(sql => sql.Contains("s.\"Id\" =", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_legacy_row_repaired_before_the_payload_read_dispatches_from_the_next_snapshot()
+    {
+        var state = new FakeMachine(Online: false);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref state));
+        Guid id;
+        await using (var offline = Start(backend))
+        {
+            using var client = offline.CreateClient();
+            using var accepted = await Complete(client, asynchronous: true, cancellationToken: TestCancellation);
+            id = await ReadSubmissionId(accepted);
+        }
+
+        await Scalar<Guid>("""
+            UPDATE "Submissions" SET "InputBytes" = NULL, "EstimatedPromptTokens" = NULL, "RequestedCompletionTokens" = NULL
+            WHERE "Id" = @id RETURNING "Id"
+            """, id);
+        var paused = new PausePayloadRead();
+        Volatile.Write(ref state, new FakeMachine());
+        await using var restarted = Start(backend, paused);
+        using var connected = restarted.CreateClient();
+        try
+        {
+            await paused.Started.Task.WaitAsync(Deadline, TestCancellation);
+            await Scalar<Guid>("""
+                UPDATE "Submissions" SET "InputBytes" = 512, "EstimatedPromptTokens" = 17, "RequestedCompletionTokens" = 12
+                WHERE "Id" = @id RETURNING "Id"
+                """, id);
+        }
+        finally
+        {
+            paused.Resume.TrySetResult();
+        }
+
+        await Observe(async () => await Scalar<long>("""
+            SELECT COUNT(*) FROM "Submissions" WHERE "Id" = @id AND "Status" = 'Succeeded' AND "InputBytes" = 512
+            """, id) == 1);
+        backend.CallCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Removing_a_model_group_after_acceptance_queues_the_refusal_for_delivery_without_inference()
+    {
+        var state = new FakeMachine(Online: false);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref state));
+        Guid id;
+        await using (var offline = Start(backend))
+        {
+            using var client = offline.CreateClient();
+            using var accepted = await Complete(client, asynchronous: true, cancellationToken: TestCancellation);
+            id = await ReadSubmissionId(accepted);
+        }
+
+        await Scalar<string>("""
+            INSERT INTO "RoutingOverrides" ("Key", "Value") VALUES ('Routing:Groups:default:Enabled', 'false') RETURNING "Key"
+            """);
+        Volatile.Write(ref state, new FakeMachine());
+        await using var restarted = Start(backend);
+        using var restartedClient = restarted.CreateClient();
+        await Observe(async () => await Scalar<long>("""
+            SELECT COUNT(*) FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
+            WHERE s."Id" = @id AND s."Status" = 'Failed' AND s."Outcome"->'error'->>'code' = 'model_not_eligible'
+                AND c."Status" = 'Pending' AND c."NextAttemptAt" = s."CompletedAt"
+            """, id) == 1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(0);
+        backend.CallCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task A_backlog_of_incompatible_async_jobs_cannot_fill_the_database_pool_or_block_eligible_work()
+    {
+        var state = new FakeMachine(Online: false);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref state));
+        await using (var offline = Start(backend))
+        {
+            using var client = offline.CreateClient();
+            for (var index = 0; index < 6; index++)
+            {
+                using var accepted = await Complete(client, asynchronous: true, cancellationToken: TestCancellation);
+                accepted.StatusCode.Should().Be(HttpStatusCode.Created);
+            }
+        }
+
+        await Scalar<long>("""
+            WITH configs AS (
+                INSERT INTO "RoutingOverrides" ("Key", "Value") VALUES
+                    ('Routing:Groups:default:Enabled', 'false'), ('Routing:Groups:available:Models', 'local')
+                RETURNING "Key")
+            SELECT COUNT(*) FROM configs
+            """);
+        var stopRefusals = new PauseRefusals();
+        Volatile.Write(ref state, new FakeMachine());
+        await using var restarted = Start(backend, stopRefusals);
+        using var connected = restarted.CreateClient();
+        try
+        {
+            await stopRefusals.Started.Task.WaitAsync(Deadline, TestCancellation);
+            var available = Body.Replace("\"default\"", "\"available\"", StringComparison.Ordinal);
+            using var accepted = await Complete(connected, "eligible", asynchronous: true, body: available,
+                cancellationToken: TestCancellation);
+            var id = await ReadSubmissionId(accepted);
+            await backend.NextAsync();
+            await Observe(async () => await Scalar<long>("""
+                SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "SubmissionId" = @id AND "Status" = 'Pending'
+                """, id) == 1);
+            stopRefusals.Count.Should().Be(1);
+        }
+        finally
+        {
+            stopRefusals.Resume.TrySetResult();
+        }
+        await Observe("""SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "Status" = 'Pending' """, 7);
+        backend.CallCount.Should().Be(1);
     }
 
     [Fact]
@@ -142,6 +509,19 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     }
 
     [Fact]
+    public async Task Unsupported_options_are_rejected_before_asynchronous_acceptance()
+    {
+        const string unsupported = """{"model":"default","messages":[{"role":"user","content":"Hello"}],"grammar":"unsafe backend option"}""";
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+        using var rejected = await Complete(client, asynchronous: true, cancellationToken: TestCancellation, body: unsupported);
+        rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ReadErrorCode(rejected)).Should().Be("unsupported_option");
+        (await Scalar<long>("""SELECT COUNT(*) FROM "CallbackDeliveries" """)).Should().Be(0);
+    }
+
+    [Fact]
     public async Task Queued_disconnect_during_an_outage_never_dispatches_after_the_slot_and_database_recover()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -189,7 +569,11 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
             firstResponse.StatusCode.Should().Be(HttpStatusCode.OK);
             secondResponse.StatusCode.Should().Be(HttpStatusCode.OK);
             thirdResponse.StatusCode.Should().Be(HttpStatusCode.OK);
-            backend.CallCount.Should().Be(3);
+            await Observe("""
+                SELECT COUNT(*) FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
+                WHERE s."SourceSystem" = 'async' AND s."Status" = 'Succeeded' AND d."Status" = 'Pending'
+                """, 1);
+            backend.CallCount.Should().Be(4);
             (await Scalar<bool>(
                 """
                 SELECT
@@ -202,7 +586,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
             (await Scalar<long>(
                 """
                 SELECT COUNT(*) FROM "DispatchAttempts" a JOIN "Submissions" s ON a."SubmissionId" = s."Id"
-                WHERE s."SourceSystem" IN ('cancelled', 'async')
+                WHERE s."SourceSystem" = 'cancelled'
                 """)).Should().Be(0);
         }
         finally
@@ -379,9 +763,6 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         await Observe(() => Task.FromResult(
             observations.Snapshot[new DispatchPair("local", "local")].CanDispatch == true &&
             observations.Snapshot[new DispatchPair("secondary", "local")].CanDispatch == true));
-        using var staged = await Complete(client, "staged", asynchronous: true, cancellationToken: TestCancellation);
-        staged.StatusCode.Should().Be(HttpStatusCode.Created);
-
         var first = Complete(client, "concurrent-first", cancellationToken: TestCancellation);
         var second = Complete(client, "concurrent-second", cancellationToken: TestCancellation);
         try
@@ -396,8 +777,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
                 .CreateDbContextAsync(TestCancellation);
             var snapshot = await DispatchStore.ReadOutstandingAsync(database, TestCancellation);
             snapshot.Select(row => (row.Mode, row.Status)).Should().BeEquivalentTo(
-                [(SubmissionMode.Asynchronous, ExecutionStatus.Queued),
-                    (SubmissionMode.Synchronous, ExecutionStatus.Dispatching),
+                [(SubmissionMode.Synchronous, ExecutionStatus.Dispatching),
                     (SubmissionMode.Synchronous, ExecutionStatus.Dispatching)]);
             first.IsCompleted.Should().BeFalse();
             second.IsCompleted.Should().BeFalse();
@@ -1084,6 +1464,13 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         return body.RootElement.GetProperty("error").GetProperty("code").GetString();
     }
 
+    private static async Task<Guid> ReadSubmissionId(HttpResponseMessage response)
+    {
+        response.StatusCode.Should().Be(HttpStatusCode.Created);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestCancellation));
+        return body.RootElement.GetProperty("submission_id").GetGuid();
+    }
+
     private async Task<T> Scalar<T>(string sql, Guid? id = null, string? outcome = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -1172,6 +1559,29 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
             if (command.CommandText.StartsWith("SELECT s.\"RequestBody\"", StringComparison.Ordinal) &&
                 Interlocked.Exchange(ref paused, 1) == 0)
             {
+                Started.TrySetResult();
+                await Resume.Task.WaitAsync(Deadline, cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class PauseRefusals : DbCommandInterceptor
+    {
+        private int count;
+        public int Count => Volatile.Read(ref count);
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("UPDATE \"Submissions\"", StringComparison.Ordinal) &&
+                command.CommandText.Contains("\"Outcome\"", StringComparison.Ordinal) &&
+                command.CommandText.Contains("'Queued'", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref count);
                 Started.TrySetResult();
                 await Resume.Task.WaitAsync(Deadline, cancellationToken);
             }
