@@ -84,6 +84,29 @@ public sealed class DispatchRankingTests
     }
 
     [Fact]
+    public void Fresh_load_samples_use_configured_estimates_as_fallback_and_managed_changes_invalidate_affinity()
+    {
+        var submission = Submission(cacheKey: "key");
+        var request = new DispatchRequest(submission, [Alpha, Beta]);
+        var affinity = new CacheAffinity();
+        affinity.Record(submission, Alpha.Pair, 4, 2);
+        var observations = new Dictionary<DispatchPair, DispatchObservation>
+        {
+            [Alpha.Pair] = new(IsResident: false, EstimatedLoadTime: TimeSpan.FromSeconds(30), ResidencyGeneration: 4),
+            [Beta.Pair] = new(IsResident: false, EstimatedLoadTime: TimeSpan.FromSeconds(10))
+        };
+
+        var ranked = DispatchRanking.Rank([request], observations, affinity, Now,
+            target => target == Alpha ? TimeSpan.FromSeconds(5) : null, _ => 3);
+
+        ranked.Should().HaveCount(2);
+        ranked[0].Target.Should().Be(Alpha);
+        ranked[0].Score.LoadCost.Should().Be(0.5);
+        ranked[0].Score.CacheHit.Should().BeFalse();
+        ranked[1].Score.LoadCost.Should().Be(1);
+    }
+
+    [Fact]
     public void Estimated_context_steers_ranking_while_only_a_hard_completion_limit_excludes_a_pair()
     {
         var request = new DispatchRequest(Submission(), [Alpha, Beta], new InferenceDemand(500, 300, 10));

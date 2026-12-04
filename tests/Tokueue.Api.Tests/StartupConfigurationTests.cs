@@ -180,6 +180,7 @@ public sealed class StartupConfigurationTests
         var routing = RoutingConfiguration.Load(config.GetSection("Routing"), []);
 
         routing.Observation.Should().Be(new ProbeSettings(TimeSpan.FromSeconds(2), TimeSpan.FromMilliseconds(1500), 4));
+        routing.Residency.Should().Be(new ResidencyOptions(TimeSpan.FromSeconds(60), TimeSpan.FromMilliseconds(250), TimeSpan.FromMinutes(30)));
         routing.Nodes["a"].MaxSlots.Should().Be(1);
         routing.Nodes["a"].MemoryBudgetMiB.Should().BeNull();
     }
@@ -188,7 +189,7 @@ public sealed class StartupConfigurationTests
     public void Fleet_settings_use_file_then_environment_then_persisted_precedence()
     {
         WithRoutingFile("""
-            {"Routing":{"Observation":{"PollIntervalMs":500},
+            {"Routing":{"Observation":{"PollIntervalMs":500},"Residency":{"PreparationTimeoutMs":4000,"PollIntervalMs":150},
                 "Nodes":{"local":{"MaxSlots":2,"MemoryBudgetMiB":1024}},
                 "Models":{"m":{"EstimatedMemoryMiB":1024,"ContextTokens":2048,"MaxInputBytes":8192,"EstimatedLoadTimeMs":0}}}}
             """, configuration =>
@@ -196,11 +197,13 @@ public sealed class StartupConfigurationTests
             var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), new Dictionary<string, string>
             {
                 ["ROUTING:OBSERVATION:POLLINTERVALMS"] = "300",
+                ["Routing:Residency:PreparationTimeoutMs"] = "8000",
                 ["Routing:Models:m:EstimatedMemoryMiB"] = "512"
             });
 
             routing.Observation.PollInterval.Should().Be(TimeSpan.FromMilliseconds(300));
             routing.Observation.ProbeTimeout.Should().Be(TimeSpan.FromMilliseconds(1500));
+            routing.Residency.Should().Be(new ResidencyOptions(TimeSpan.FromSeconds(8), TimeSpan.FromMilliseconds(150), TimeSpan.FromMinutes(30)));
             routing.Nodes["local"].MaxSlots.Should().Be(3);
             routing.Nodes["local"].MemoryBudgetMiB.Should().Be(1024);
             var model = routing.Models["m"];
@@ -208,7 +211,8 @@ public sealed class StartupConfigurationTests
             model.ContextTokens.Should().Be(2048);
             model.MaxInputBytes.Should().Be(8192);
             model.EstimatedLoadTime.Should().Be(TimeSpan.Zero);
-        }, ("Routing__Observation__PollIntervalMs", "400"), ("Routing__Nodes__local__MaxSlots", "3"));
+        }, ("Routing__Observation__PollIntervalMs", "400"), ("Routing__Nodes__local__MaxSlots", "3"),
+            ("Routing__Residency__PreparationTimeoutMs", "6000"));
     }
 
     [Theory]
@@ -224,6 +228,10 @@ public sealed class StartupConfigurationTests
     [InlineData("Routing:Observation:Typo", "40")]
     [InlineData("Routing:Observation:ProbeTimeoutMs:extra", "40")]
     [InlineData("Routing:Observation", "scalar")]
+    [InlineData("Routing:Residency:PreparationTimeoutMs", "0")]
+    [InlineData("Routing:Residency:PollIntervalMs", "-1")]
+    [InlineData("Routing:Residency:LoadSampleMaxAgeMs", "invalid")]
+    [InlineData("Routing:Residency:Typo", "40")]
     public void Rejects_invalid_fleet_settings_and_structures(string setting, string value)
     {
         var configuration = Defaults();

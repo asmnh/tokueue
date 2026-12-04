@@ -13,6 +13,7 @@ public sealed class SynchronousDispatch(
     IDbContextFactory<TokueueDbContext> factory,
     IInferenceClient inference,
     DispatchObservations observations,
+    ModelResidency residency,
     TimeProvider clock,
     ILogger<SynchronousDispatch> logger) : BackgroundService
 {
@@ -61,7 +62,12 @@ public sealed class SynchronousDispatch(
                 }
             }
 
-            var best = DispatchRanking.Rank(requests, snapshot, affinity, now).FirstOrDefault();
+            var dispatchable = requests.Select(request => request with
+            {
+                Targets = scheduler.GetLive(request.Submission.Id)?.TargetsForRanking(now) ?? []
+            });
+            var best = DispatchRanking.Rank(dispatchable, snapshot, affinity, now, residency.RecentLoadTime, residency.Generation)
+                .FirstOrDefault();
             if (best is null)
             {
                 return;
@@ -123,11 +129,7 @@ public sealed class SynchronousDispatch(
         var observation = observations.Snapshot.GetValueOrDefault(target.Pair);
         if (observation?.CanRun(waiter.Demand, clock.GetUtcNow()) == false)
         {
-            var deferredAt = clock.GetUtcNow();
-            await WithDatabaseRetryAsync((database, cancellation) =>
-                DispatchStore.DeferAsync(database, attempt, deferredAt, deferredAt, waiter.Cancellation, cancellation),
-                stoppingToken);
-            logger.LogInformation("Deferred attempt {DispatchAttemptId} before inference because its target became unavailable", attempt.Id);
+            await DeferAsync(attempt, waiter, stoppingToken);
             return;
         }
 
@@ -139,26 +141,58 @@ public sealed class SynchronousDispatch(
             submission.Id, scheduler.InstanceId, target.NodeId, target.ModelId, score.Total, score.QueueAgeSeconds, score.UrgencyBoost,
             score.PreferredModel, score.CacheHit, score.IsResident, score.LoadCost, score.AvailableSlots, score.MemoryPressure, score.EstimatedContextFit);
 
-        affinity.Forget(target.Pair);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(waiter.Cancellation, stoppingToken);
-        var started = Stopwatch.GetTimestamp();
-        InferenceResponse response;
+        ResidencyResult prepared;
         try
         {
-            response = await inference.CompleteChatAsync(
-                new InferenceRequest(target.BaseUrl, target.BackendModel, body, submission.OneShot), lifetime.Token);
+            prepared = await residency.AcquireAsync(target, lifetime.Token, stoppingToken);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
+            scheduler.Wake();
             return;
         }
-        catch (Exception error)
+
+        if (prepared.Status == ResidencyStatus.Deferred || !waiter.Demand.FitsContext(prepared.ContextTokens))
         {
-            logger.LogWarning("Inference failed for dispatch attempt {DispatchAttemptId} ({ErrorType})", attemptId, error.GetType().Name);
-            response = InferenceResponse.Error(502, "backend_unavailable", "The inference backend could not complete the request.");
+            prepared.Lease?.Dispose();
+            await DeferAsync(attempt, waiter, stoppingToken);
+            return;
         }
 
-        attempt.InferenceDuration = Stopwatch.GetElapsedTime(started);
+        InferenceResponse response;
+        if (prepared.Status == ResidencyStatus.Ready)
+        {
+            affinity.Forget(target.Pair);
+            var started = Stopwatch.GetTimestamp();
+            try
+            {
+                using var lease = prepared.Lease;
+                lifetime.Token.ThrowIfCancellationRequested();
+                response = await inference.CompleteChatAsync(
+                    new InferenceRequest(target.BaseUrl, target.BackendModel, body, submission.OneShot), lifetime.Token);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception error)
+            {
+                logger.LogWarning("Inference failed for dispatch attempt {DispatchAttemptId} ({ErrorType})", attemptId, error.GetType().Name);
+                response = InferenceResponse.Error(502, "backend_unavailable", "The inference backend could not complete the request.");
+            }
+            finally
+            {
+                attempt.InferenceDuration = Stopwatch.GetElapsedTime(started);
+                scheduler.Wake();
+            }
+        }
+        else
+        {
+            response = InferenceResponse.Error(502, "model_preparation_failed", "The inference model could not be prepared.");
+            scheduler.Wake();
+        }
+
         attempt.CompletedAt = clock.GetUtcNow();
         SetOutcome(attempt, response);
 
@@ -174,14 +208,33 @@ public sealed class SynchronousDispatch(
         {
             if (response.IsSuccess)
             {
-                affinity.Record(submission, target.Pair, observation?.ResidencyGeneration ?? 0);
+                affinity.Record(submission, target.Pair, observation?.ResidencyGeneration ?? 0, residency.Generation(target));
             }
             logger.LogInformation(
                 "Dispatch attempt {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
                 "used node {NodeId} and model {ModelId} with status {ResponseStatusCode}, queue wait {QueueMilliseconds} ms and inference {InferenceMilliseconds} ms",
                 attempt.Id, submission.RequestId, submission.Id, scheduler.InstanceId, attempt.NodeId, attempt.ModelId,
-                response.StatusCode, (attempt.StartedAt - submission.AcceptedAt).TotalMilliseconds, attempt.InferenceDuration.Value.TotalMilliseconds);
+                response.StatusCode, (attempt.StartedAt - submission.AcceptedAt).TotalMilliseconds, attempt.InferenceDuration?.TotalMilliseconds);
             waiter.Complete(response);
+        }
+    }
+
+    private async Task DeferAsync(DispatchAttempt attempt, SynchronousWaiter waiter, CancellationToken stoppingToken)
+    {
+        var deferredAt = clock.GetUtcNow();
+        var retryAt = deferredAt + RetryDelay;
+        var pair = new DispatchPair(attempt.NodeId, attempt.ModelId);
+        waiter.DeferPair(pair, retryAt);
+        var snapshot = observations.Snapshot;
+        var alternate = waiter.TargetsForRanking(deferredAt).Any(target =>
+            snapshot.GetValueOrDefault(target.Pair)?.CanRun(waiter.Demand, deferredAt) != false);
+        var next = alternate ? deferredAt : retryAt;
+        if (await WithDatabaseRetryAsync((database, cancellation) =>
+            DispatchStore.DeferAsync(database, attempt, deferredAt, next, waiter.Cancellation, cancellation),
+            stoppingToken))
+        {
+            logger.LogInformation("Deferred attempt {DispatchAttemptId} before inference because its target became unavailable", attempt.Id);
+            scheduler.Wake();
         }
     }
 

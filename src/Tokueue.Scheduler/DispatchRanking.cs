@@ -26,7 +26,9 @@ public static class DispatchRanking
         IEnumerable<DispatchRequest> requests,
         IReadOnlyDictionary<DispatchPair, DispatchObservation> observations,
         CacheAffinity affinity,
-        DateTimeOffset now)
+        DateTimeOffset now,
+        Func<DispatchTarget, TimeSpan?>? recentLoadTime = null,
+        Func<DispatchTarget, long>? managedGeneration = null)
     {
         var ranked = new List<RankedDispatch>();
         foreach (var request in requests)
@@ -40,7 +42,9 @@ public static class DispatchRanking
                 }
 
                 ranked.Add(new RankedDispatch(request.Submission, target,
-                    Score(request, target, observation, affinity, now)));
+                    Score(request, target, observation, affinity, now,
+                        observation?.IsResident == true ? null : recentLoadTime?.Invoke(target),
+                        managedGeneration?.Invoke(target) ?? 0)));
             }
         }
 
@@ -53,7 +57,8 @@ public static class DispatchRanking
     }
 
     private static DispatchScore Score(
-        DispatchRequest request, DispatchTarget target, DispatchObservation? observation, CacheAffinity affinity, DateTimeOffset now)
+        DispatchRequest request, DispatchTarget target, DispatchObservation? observation, CacheAffinity affinity,
+        DateTimeOffset now, TimeSpan? recentLoadTime, long managedGeneration)
     {
         var submission = request.Submission;
         // Queue age has no cap so that bounded preferences cannot starve comparable older work.
@@ -68,8 +73,8 @@ public static class DispatchRanking
         };
 
         var preferredModel = target.ModelId.Equals(submission.SpecificModel, StringComparison.OrdinalIgnoreCase);
-        var cacheHit = affinity.Matches(submission, target.Pair, observation?.ResidencyGeneration ?? 0);
-        var loadCost = Math.Clamp(observation?.EstimatedLoadTime?.TotalSeconds ?? 0, 0, 120) / 10;
+        var cacheHit = affinity.Matches(submission, target.Pair, observation?.ResidencyGeneration ?? 0, managedGeneration);
+        var loadCost = Math.Clamp((recentLoadTime ?? observation?.EstimatedLoadTime)?.TotalSeconds ?? 0, 0, 120) / 10;
         var pressure = observation?.MemoryPressure is >= 0 and <= 1 ? observation.MemoryPressure : null;
 
         return new DispatchScore(age, urgency, preferredModel, cacheHit, observation?.IsResident,

@@ -35,8 +35,14 @@ public sealed record RoutingConfiguration(
         {
             ["Observation"] = new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes" }
                 .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            ["Residency"] = new[] { "PreparationTimeoutMs", "PollIntervalMs", "LoadSampleMaxAgeMs" }
+                .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
             ["Downloads"] = new[] { "Enabled" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
+    private static readonly ResidencyOptions ResidencyDefaults =
+        new(TimeSpan.FromSeconds(60), TimeSpan.FromMilliseconds(250), TimeSpan.FromMinutes(30));
+
+    public ResidencyOptions Residency { get; init; } = ResidencyDefaults;
 
     public static RoutingConfiguration Load(
         IConfigurationSection effectiveSettings, IEnumerable<KeyValuePair<string, string>> overrides)
@@ -67,6 +73,7 @@ public sealed record RoutingConfiguration(
 
         return new RoutingConfiguration(nodes, models, groups, ReadObservation(routing.GetSection("Observation")))
         {
+            Residency = ReadResidency(routing.GetSection("Residency")),
             AllowModelDownloads = ReadBoolean(routing.GetSection("Downloads:Enabled"), defaultValue: false)
         };
     }
@@ -156,6 +163,11 @@ public sealed record RoutingConfiguration(
         new(TimeSpan.FromMilliseconds(ReadInt(section, "PollIntervalMs") ?? 2000),
             TimeSpan.FromMilliseconds(ReadInt(section, "ProbeTimeoutMs") ?? 1500),
             ReadInt(section, "MaxConcurrentProbes") ?? 4);
+
+    private static ResidencyOptions ReadResidency(IConfigurationSection section) =>
+        new(TimeSpan.FromMilliseconds(ReadInt(section, "PreparationTimeoutMs") ?? ResidencyDefaults.PreparationTimeout.TotalMilliseconds),
+            TimeSpan.FromMilliseconds(ReadInt(section, "PollIntervalMs") ?? ResidencyDefaults.PollInterval.TotalMilliseconds),
+            TimeSpan.FromMilliseconds(ReadInt(section, "LoadSampleMaxAgeMs") ?? ResidencyDefaults.LoadSampleMaxAge.TotalMilliseconds));
 
     private static int? ReadInt(IConfigurationSection section, string field, int minimum = 1)
     {
