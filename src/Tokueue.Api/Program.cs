@@ -12,6 +12,8 @@ var bootstrapVerifier = BootstrapCredential.ReadVerifier(builder.Configuration);
 var instanceId = Guid.NewGuid();
 RoutingConfiguration? activeRouting = null;
 builder.Services.AddSingleton(_ => activeRouting ?? throw new InvalidOperationException("Routing startup has not completed."));
+builder.Services.AddSingleton(services =>
+    new ModelDownloadOptions(services.GetRequiredService<RoutingConfiguration>().AllowModelDownloads));
 // Admission logs storage failures without exception details, which may contain the stored payload.
 builder.Services.AddDbContextFactory<TokueueDbContext>(options => options
     .UseNpgsql(connectionString)
@@ -28,6 +30,7 @@ builder.Services.AddSingleton<DispatchContext>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+// Limit each buffered catalog, properties, slot, or control reply before JSON parsing.
 builder.Services.AddHttpClient<IInferenceMachineClient, LlamaCppMachineClient>(
     client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });

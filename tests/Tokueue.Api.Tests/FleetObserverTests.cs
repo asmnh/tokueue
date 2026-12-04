@@ -31,7 +31,6 @@ public sealed class FleetObserverTests
         projected[Pair].ContextTokens.Should().Be(128);
         projected[Pair].MemoryPressure.Should().Be(0.95);
         projected[Pair].EstimatedLoadTime.Should().Be(TimeSpan.Zero);
-        projected[Pair].DisableAutoLoad.Should().BeTrue();
         projected[Pair].ValidUntil.Should().Be(Now.AddSeconds(3));
     }
 
@@ -66,7 +65,6 @@ public sealed class FleetObserverTests
         result.CanDispatch.Should().Be(serving);
         result.IsResident.Should().Be(resident);
         result.AvailableSlots.Should().Be(serving ? Node.MaxSlots : 0);
-        result.DisableAutoLoad.Should().BeFalse();
     }
 
     [Fact]

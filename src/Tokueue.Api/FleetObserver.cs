@@ -127,7 +127,6 @@ public sealed class FleetObserver(
                 ObservedAt: machine.ObservedAt,
                 ValidUntil: expires,
                 ResidencyGeneration: generation,
-                DisableAutoLoad: machine.Mode == MachineMode.Router,
                 FixedModelMismatch: ready && machine.Mode == MachineMode.Fixed && report is null));
         }
     }

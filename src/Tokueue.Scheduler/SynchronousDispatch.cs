@@ -146,8 +146,7 @@ public sealed class SynchronousDispatch(
         try
         {
             response = await inference.CompleteChatAsync(
-                new InferenceRequest(target.BaseUrl, target.BackendModel, body, submission.OneShot,
-                    observation?.DisableAutoLoad == true), lifetime.Token);
+                new InferenceRequest(target.BaseUrl, target.BackendModel, body, submission.OneShot), lifetime.Token);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {

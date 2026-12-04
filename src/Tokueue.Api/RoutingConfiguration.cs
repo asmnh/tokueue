@@ -18,6 +18,8 @@ public sealed record RoutingConfiguration(
     IReadOnlyDictionary<string, ModelGroup> Groups,
     ProbeSettings Observation)
 {
+    public bool AllowModelDownloads { get; init; }
+
     private static readonly FrozenDictionary<string, FrozenSet<string>> Fields =
         new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
         {
@@ -28,8 +30,13 @@ public sealed record RoutingConfiguration(
             }.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
             ["Groups"] = new[] { "Enabled", "Models", "CapabilityTags" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
-    private static readonly FrozenSet<string> ObservationFields =
-        new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+    private static readonly FrozenDictionary<string, FrozenSet<string>> ScalarSections =
+        new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Observation"] = new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes" }
+                .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            ["Downloads"] = new[] { "Enabled" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     public static RoutingConfiguration Load(
         IConfigurationSection effectiveSettings, IEnumerable<KeyValuePair<string, string>> overrides)
@@ -58,7 +65,10 @@ public sealed record RoutingConfiguration(
             .Where(IsEnabled)
             .ToFrozenDictionary(group => group.Key, group => ReadGroup(group, models), StringComparer.OrdinalIgnoreCase);
 
-        return new RoutingConfiguration(nodes, models, groups, ReadObservation(routing.GetSection("Observation")));
+        return new RoutingConfiguration(nodes, models, groups, ReadObservation(routing.GetSection("Observation")))
+        {
+            AllowModelDownloads = ReadBoolean(routing.GetSection("Downloads:Enabled"), defaultValue: false)
+        };
     }
 
     public IReadOnlyList<DispatchTarget> EnumerateTargets(string modelGroup, IReadOnlyList<Capability> requiredCapabilities, InferenceDemand demand = default)
@@ -90,7 +100,7 @@ public sealed record RoutingConfiguration(
 
     private static bool IsOverridePath(string[] path) =>
         path.Length >= 3 && path[0].Equals("Routing", StringComparison.OrdinalIgnoreCase) &&
-        (path.Length == 3 && path[1].Equals("Observation", StringComparison.OrdinalIgnoreCase) && ObservationFields.Contains(path[2])
+        (path.Length == 3 && ScalarSections.TryGetValue(path[1], out var scalarFields) && scalarFields.Contains(path[2])
          || path.Length == 4 && AdmissionValidation.IsIdentifier(path[2]) &&
             Fields.TryGetValue(path[1], out var fields) && fields.Contains(path[3]));
 
@@ -104,9 +114,9 @@ public sealed record RoutingConfiguration(
         var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         foreach (var collection in routing.GetChildren())
         {
-            if (collection.Key.Equals("Observation", StringComparison.OrdinalIgnoreCase) && collection.Value is null)
+            if (ScalarSections.TryGetValue(collection.Key, out var scalarFields) && collection.Value is null)
             {
-                ReadFields(collection, ObservationFields, values);
+                ReadFields(collection, scalarFields, values);
                 continue;
             }
 
@@ -185,11 +195,14 @@ public sealed record RoutingConfiguration(
             loadTime is int milliseconds ? TimeSpan.FromMilliseconds(milliseconds) : null);
     }
 
-    private static bool IsEnabled(IConfigurationSection section) => section["Enabled"] switch
+    private static bool IsEnabled(IConfigurationSection section) =>
+        ReadBoolean(section.GetSection("Enabled"), defaultValue: true);
+
+    private static bool ReadBoolean(IConfigurationSection section, bool defaultValue) => section.Value switch
     {
-        null => true,
+        null => defaultValue,
         var setting when bool.TryParse(setting, out var enabled) => enabled,
-        _ => throw Invalid(section, "Enabled must be true or false")
+        _ => throw Invalid(section, "must be true or false")
     };
 
     private static ModelGroup ReadGroup(IConfigurationSection section, IReadOnlyDictionary<string, RoutingModel> models)

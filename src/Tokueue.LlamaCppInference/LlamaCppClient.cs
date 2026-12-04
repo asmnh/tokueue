@@ -28,16 +28,14 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
             return InvalidStoredRequest();
         }
 
+        var query = request.BaseUrl.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
+            .Where(pair => !Uri.UnescapeDataString(pair.Split('=', 2)[0]).Equals("autoload", StringComparison.OrdinalIgnoreCase));
         var endpoint = new UriBuilder(request.BaseUrl)
         {
-            Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions"
-        };
-        if (request.DisableAutoLoad)
-        {
-            endpoint.Query = "autoload=0";
-        }
-
-        using var outgoing = new HttpRequestMessage(HttpMethod.Post, endpoint.Uri)
+            Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions",
+            Query = string.Join('&', query.Append("autoload=0"))
+        }.Uri;
+        using var outgoing = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
