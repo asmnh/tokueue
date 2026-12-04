@@ -47,8 +47,8 @@ internal static class DatabaseStartup
 
         var interruption = InferenceResponse.Error(503, "execution_interrupted",
             "The router stopped before the inference outcome could be determined.");
-        var interrupted = await SubmissionStore.InterruptAsyncSubmissionsAsync(database, interruption.Body,
-            interruption.StatusCode, now, cancellationToken);
+        var recovery = await SubmissionStore.RecoverAsynchronousSubmissionsAsync(database, interruption.Body,
+            interruption.StatusCode, now, routing.MaxInterruptedRetries, cancellationToken);
         var outstanding = database.Submissions.Where(submission =>
             submission.Mode == SubmissionMode.Synchronous &&
             submission.AcceptingInstanceId != instanceId &&
@@ -64,8 +64,10 @@ internal static class DatabaseStartup
         var recovered = await CallbackStore.RecoverInterruptedAsync(database, now, delivery.MaxAttempts, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         logger.LogInformation(
-            "Router instance {RouterInstanceId} abandoned {AbandonedCount} synchronous submissions, interrupted {InterruptedCount} asynchronous submissions, and recovered {RecoveredCount} callbacks at startup",
-            instanceId, abandoned, interrupted, recovered);
+            "Router instance {RouterInstanceId} abandoned {AbandonedCount} synchronous submissions, " +
+            "failed {InterruptedCount} interrupted asynchronous submissions, requeued {RequeuedCount}, " +
+            "and recovered {RecoveredCount} callbacks at startup",
+            instanceId, abandoned, recovery.Failed, recovery.Requeued, recovered);
         return (routing, callbacks, delivery);
     }
 }

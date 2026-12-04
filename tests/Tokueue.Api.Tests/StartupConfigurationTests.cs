@@ -171,6 +171,21 @@ public sealed class StartupConfigurationTests
     }
 
     [Fact]
+    public void Interrupted_retry_limit_defaults_to_zero_and_uses_effective_routing_precedence()
+    {
+        RoutingConfiguration.Load(Defaults().GetSection("Routing"), []).MaxInterruptedRetries.Should().Be(0);
+        WithRoutingFile("""{"Routing":{"AsyncExecution":{"MaxInterruptedRetries":1}}}""", configuration =>
+        {
+            RoutingConfiguration.Load(configuration.GetSection("Routing"), []).MaxInterruptedRetries.Should().Be(2);
+            RoutingConfiguration.Load(configuration.GetSection("Routing"),
+                [new("ROUTING:ASYNCEXECUTION:MAXINTERRUPTEDRETRIES", "3")]).MaxInterruptedRetries.Should().Be(3);
+            var invalid = Assert.Throws<InvalidOperationException>(() => RoutingConfiguration.Load(configuration.GetSection("Routing"),
+                [new("Routing:AsyncExecution:MaxInterruptedRetries", "-1")]));
+            invalid.Message.Should().Contain("Routing:AsyncExecution:MaxInterruptedRetries");
+        }, ("Routing__AsyncExecution__MaxInterruptedRetries", "2"));
+    }
+
+    [Fact]
     public void Legacy_configuration_without_observation_fields_uses_compatibility_defaults()
     {
         var config = Configuration(
