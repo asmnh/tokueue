@@ -2,6 +2,8 @@
 
 Tokueue is a scaffold for an OpenAI-compatible LLM proxy that routes requests to heterogeneous inference machines in a homelab. It targets a single running instance, with ephemeral state in memory and durable state in PostgreSQL. The API currently starts the host and applies database migrations. Proxy endpoints and scheduling behavior are still to come.
 
+The [development roadmap](ROADMAP.md) covers the submission contract, scheduler, callback delivery and acceptance tests.
+
 ## Solution
 
 | Project | Responsibility |
