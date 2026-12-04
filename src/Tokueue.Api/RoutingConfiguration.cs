@@ -12,18 +12,18 @@ public sealed record RoutingConfiguration(
     IReadOnlyDictionary<string, RoutingModel> Models,
     IReadOnlyDictionary<string, ModelGroup> Groups)
 {
-    private static readonly FrozenSet<string> MutableFields = new[]
-    {
-        "Nodes:BaseUrl", "Models:BackendModel", "Models:Nodes", "Models:Capabilities",
-        "Groups:Enabled", "Groups:Models", "Groups:CapabilityTags"
-    }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+    private static readonly FrozenDictionary<string, FrozenSet<string>> Fields =
+        new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Nodes"] = new[] { "BaseUrl" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            ["Models"] = new[] { "BackendModel", "Nodes", "Capabilities" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            ["Groups"] = new[] { "Enabled", "Models", "CapabilityTags" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     public static RoutingConfiguration Load(
         IConfigurationSection effectiveSettings, IEnumerable<KeyValuePair<string, string>> overrides)
     {
-        var values = effectiveSettings.AsEnumerable(makePathsRelative: true)
-            .Where(item => item.Value is not null)
-            .ToDictionary(item => item.Key, item => item.Value, StringComparer.OrdinalIgnoreCase);
+        var values = ReadSettings(effectiveSettings);
         var overriddenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var (key, value) in overrides)
@@ -32,30 +32,66 @@ public sealed record RoutingConfiguration(
             if (path.Length != 4
                 || !path[0].Equals("Routing", StringComparison.OrdinalIgnoreCase)
                 || !AdmissionValidation.IsIdentifier(path[2])
-                || !MutableFields.Contains(path[1] + ":" + path[3])
+                || !Fields.TryGetValue(path[1], out var fields)
+                || !fields.Contains(path[3])
                 || !overriddenKeys.Add(key))
             {
                 throw new InvalidOperationException($"Invalid or duplicate routing override '{key}'.");
             }
 
-            values[string.Join(':', path.Skip(1))] = value;
+            values[key] = value;
         }
 
-        var effective = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
-        var nodes = effective.GetSection("Nodes").GetChildren().ToFrozenDictionary(Identifier, ReadNode, StringComparer.OrdinalIgnoreCase);
-        var models = effective.GetSection("Models").GetChildren().ToFrozenDictionary(
-            Identifier, model => ReadModel(model, nodes), StringComparer.OrdinalIgnoreCase);
-        var groups = effective.GetSection("Groups").GetChildren()
+        using var effective = new ConfigurationManager();
+        effective.AddInMemoryCollection(values);
+        var routing = effective.GetSection("Routing");
+        var nodes = routing.GetSection("Nodes").GetChildren()
+            .ToFrozenDictionary(node => node.Key, ReadNode, StringComparer.OrdinalIgnoreCase);
+        var models = routing.GetSection("Models").GetChildren()
+            .ToFrozenDictionary(model => model.Key, model => ReadModel(model, nodes), StringComparer.OrdinalIgnoreCase);
+        var groups = routing.GetSection("Groups").GetChildren()
             .Where(IsEnabled)
-            .ToFrozenDictionary(Identifier, group => ReadGroup(group, models), StringComparer.OrdinalIgnoreCase);
+            .ToFrozenDictionary(group => group.Key, group => ReadGroup(group, models), StringComparer.OrdinalIgnoreCase);
 
         return new RoutingConfiguration(nodes, models, groups);
     }
 
-    private static string Identifier(IConfigurationSection section) =>
-        AdmissionValidation.IsIdentifier(section.Key)
-            ? section.Key
-            : throw Invalid(section, "use a nonempty identifier without commas or whitespace");
+    private static Dictionary<string, string?> ReadSettings(IConfigurationSection routing)
+    {
+        if (routing.Value is not null)
+        {
+            throw Invalid(routing, "use an object containing routing collections");
+        }
+
+        var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var collection in routing.GetChildren())
+        {
+            if (!Fields.TryGetValue(collection.Key, out var fields) || collection.Value is not null)
+            {
+                throw Invalid(collection, "use a known routing collection containing entries");
+            }
+
+            foreach (var entry in collection.GetChildren())
+            {
+                if (!AdmissionValidation.IsIdentifier(entry.Key) || entry.Value is not null)
+                {
+                    throw Invalid(entry, "use an identifier and an object containing routing fields");
+                }
+
+                values.Add(entry.Path, null);
+                foreach (var field in entry.GetChildren())
+                {
+                    if (!fields.Contains(field.Key) || field.Value is null || field.GetChildren().Any())
+                    {
+                        throw Invalid(field, "use a known routing field with a scalar value");
+                    }
+                    values.Add(field.Path, field.Value);
+                }
+            }
+        }
+
+        return values;
+    }
 
     private static RoutingNode ReadNode(IConfigurationSection section)
     {
@@ -136,5 +172,5 @@ public sealed record RoutingConfiguration(
     }
 
     private static InvalidOperationException Invalid(IConfigurationSection section, string reason) =>
-        new($"Invalid Routing:{section.Path} configuration. {reason}.");
+        new($"Invalid {section.Path} configuration. {reason}.");
 }

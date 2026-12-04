@@ -54,6 +54,76 @@ public sealed class StartupConfigurationTests
         routing.Groups["default"].Models.Should().Equal("M");
     }
 
+    [Theory]
+    [InlineData("""{"Routing":"invalid"}""", "Routing")]
+    [InlineData("""{"Routing":{"Nodez":{}}}""", "Routing:Nodez")]
+    [InlineData("""{"Routing":{"Nodes":{"local":"invalid"}}}""", "Routing:Nodes:local")]
+    [InlineData("""{"Routing":{"Nodes":{"extra":{}}}}""", "Routing:Nodes:extra")]
+    [InlineData("""{"Routing":{"Groups":{"extra":{}}}}""", "Routing:Groups:extra")]
+    [InlineData("""{"Routing":{"Nodes":{"local":{"BaseURlTypo":null}}}}""", "Routing:Nodes:local:BaseURlTypo")]
+    [InlineData("""{"Routing":{"Models":{"m":{"Nodes":["local"]}}}}""", "Routing:Models:m:Nodes")]
+    [InlineData("""{"Routing":{"Groups":{"default":{"Enabled":false,"Typo":[]}}}}""", "Routing:Groups:default:Typo")]
+    [InlineData("""{"Routing":{"Groups":{"default":{"Enabled":false,"Models":{"id":"m"}}}}}""", "Routing:Groups:default:Models")]
+    [InlineData("""{"Routing":{"Models":{"m":{"Capabilities":null}}}}""", "Routing:Models:m:Capabilities")]
+    public void Rejects_unknown_and_malformed_routing_from_a_file(string json, string failedPath)
+    {
+        WithRoutingFile(json, configuration =>
+        {
+            var error = Assert.Throws<InvalidOperationException>(() => RoutingConfiguration.Load(configuration.GetSection("Routing"), []));
+            error.Message.Should().ContainEquivalentOf(failedPath);
+        });
+    }
+
+    [Theory]
+    [InlineData("ROUTING__NODES__LOCAL__BASEURLTYPO", "http://localhost", "Routing:Nodes:local:BaseUrlTypo")]
+    [InlineData("ROUTING__MODELS__M__NODES__0", "local", "Routing:Models:m:Nodes")]
+    [InlineData("ROUTING__GROUPS", "invalid", "Routing:Groups")]
+    [InlineData("ROUTING__GROUPS____MODELS", "m", "Routing:Groups:")]
+    [InlineData("ROUTING__GROUPS__DEFAULT__TYPO", "disabled does not suppress validation", "Routing:Groups:default:Typo")]
+    public void Rejects_unknown_and_malformed_routing_from_real_environment_variables(string key, string value, string failedPath)
+    {
+        WithRoutingFile("""{"Routing":{"Groups":{"default":{"Enabled":false}}}}""", configuration =>
+        {
+            var error = Assert.Throws<InvalidOperationException>(() => RoutingConfiguration.Load(configuration.GetSection("Routing"), []));
+            error.Message.Should().ContainEquivalentOf(failedPath);
+        }, (key, value));
+    }
+
+    [Fact]
+    public void File_environment_and_database_use_the_same_case_insensitive_fields_and_precedence()
+    {
+        WithRoutingFile("""
+            {"routing":{"nodes":{"local":{"BaseUrl":"http://file.example"}},"groups":{"staged":{"Enabled":false}}}}
+            """, configuration =>
+        {
+            var runtime = RoutingConfiguration.Load(configuration.GetSection("Routing"), []);
+            runtime.Nodes["local"].BaseUrl.Should().Be(new Uri("http://runtime.example"));
+            runtime.Groups.Should().NotContainKey("staged");
+
+            var persisted = RoutingConfiguration.Load(configuration.GetSection("Routing"),
+                new Dictionary<string, string> { ["ROUTING:NODES:LOCAL:BASEURL"] = "http://persisted.example" });
+            persisted.Nodes["local"].BaseUrl.Should().Be(new Uri("http://persisted.example"));
+        }, ("Routing__Nodes__LOCAL__BASEURL", "http://runtime.example"));
+    }
+
+    [Fact]
+    public void Database_overrides_can_complete_empty_file_entries()
+    {
+        WithRoutingFile("""
+            {"Routing":{"Nodes":{"staged":{}},"Groups":{"staged":{}}}}
+            """, configuration =>
+        {
+            var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), new Dictionary<string, string>
+            {
+                ["Routing:Nodes:staged:BaseUrl"] = "http://staged.example",
+                ["Routing:Groups:staged:Models"] = "m"
+            });
+
+            routing.Nodes["staged"].BaseUrl.Should().Be(new Uri("http://staged.example"));
+            routing.Groups["staged"].Models.Should().Equal("m");
+        });
+    }
+
     [Fact]
     public void Explicit_group_names_model_ids()
     {
@@ -198,6 +268,32 @@ public sealed class StartupConfigurationTests
     {
         var headers = new HeaderDictionary { ["Authorization"] = new StringValues(["Bearer one", "Bearer two"]) };
         BootstrapCredential.RequestVerifier(headers).Should().BeNull();
+    }
+
+    private static void WithRoutingFile(
+        string json, Action<IConfigurationRoot> verify, params (string Key, string Value)[] variables)
+    {
+        var path = Path.GetTempFileName();
+        var prefix = $"TOKUEUE_TEST_{Guid.NewGuid():N}_";
+        try
+        {
+            File.WriteAllText(path, json);
+            foreach (var (key, value) in variables)
+            {
+                Environment.SetEnvironmentVariable(prefix + key, value);
+            }
+            using var configuration = new ConfigurationManager();
+            configuration.AddConfiguration(Defaults()).AddJsonFile(path).AddEnvironmentVariables(prefix);
+            verify(configuration);
+        }
+        finally
+        {
+            foreach (var (key, _) in variables)
+            {
+                Environment.SetEnvironmentVariable(prefix + key, null);
+            }
+            File.Delete(path);
+        }
     }
 
     private static IConfigurationRoot Defaults() => Configuration(

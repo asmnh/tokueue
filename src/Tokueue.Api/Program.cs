@@ -12,6 +12,11 @@ builder.Services.AddDbContextFactory<TokueueDbContext>(options => options
     .UseNpgsql(connectionString)
     .ConfigureWarnings(warnings => warnings.Ignore(
         RelationalEventId.CommandError, CoreEventId.QueryIterationFailed, CoreEventId.SaveChangesFailed)));
+builder.Services.AddSingleton(services => new SynchronousAbandonment(
+    services.GetRequiredService<IDbContextFactory<TokueueDbContext>>(),
+    instanceId,
+    services.GetRequiredService<ILogger<SynchronousAbandonment>>()));
+builder.Services.AddHostedService(services => services.GetRequiredService<SynchronousAbandonment>());
 
 var app = builder.Build();
 var routing = await DatabaseStartup.InitializeAsync(
@@ -31,8 +36,9 @@ app.Use((context, next) =>
 });
 
 app.MapPost("/v1/chat/completions",
-    (HttpContext context, IDbContextFactory<TokueueDbContext> database, ILogger<AdmissionEndpoint> logger) =>
-        AdmissionEndpoint.HandleAsync(context, database, logger, instanceId, routing, app.Lifetime.ApplicationStopping));
+    (HttpContext context, IDbContextFactory<TokueueDbContext> database, ILogger<AdmissionEndpoint> logger,
+        SynchronousAbandonment abandonment) =>
+        AdmissionEndpoint.HandleAsync(context, database, logger, instanceId, routing, abandonment, app.Lifetime.ApplicationStopping));
 
 await app.RunAsync();
 

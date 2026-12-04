@@ -16,6 +16,7 @@ internal sealed class AdmissionEndpoint
         ILogger<AdmissionEndpoint> logger,
         Guid instanceId,
         RoutingConfiguration routing,
+        SynchronousAbandonment abandonment,
         CancellationToken stoppingToken)
     {
         try
@@ -25,7 +26,7 @@ internal sealed class AdmissionEndpoint
             {
                 return Results.Json(new { submission_id = submissionId }, statusCode: StatusCodes.Status201Created);
             }
-            return await WaitAsync(context, factory, instanceId, submissionId, stoppingToken);
+            return await WaitAsync(context.RequestAborted, stoppingToken, submissionId, abandonment);
         }
         catch (AdmissionException error)
         {
@@ -141,18 +142,14 @@ internal sealed class AdmissionEndpoint
     }
 
     private static async Task<IResult> WaitAsync(
-        HttpContext context, IDbContextFactory<TokueueDbContext> factory, Guid instanceId, Guid submissionId,
-        CancellationToken stoppingToken)
+        CancellationToken requestAborted, CancellationToken stoppingToken,
+        Guid submissionId, SynchronousAbandonment abandonment)
     {
-        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stoppingToken);
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, stoppingToken);
         await Task.Delay(Timeout.InfiniteTimeSpan, waiting.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
-        await using var database = await factory.CreateDbContextAsync();
-        await SubmissionStore.AbandonAsync(database.Submissions.Where(queued =>
-            queued.Id == submissionId && queued.AcceptingInstanceId == instanceId && queued.Status == ExecutionStatus.Queued),
-            DateTimeOffset.UtcNow, CancellationToken.None);
-
-        return context.RequestAborted.IsCancellationRequested
+        abandonment.Enqueue(submissionId);
+        return requestAborted.IsCancellationRequested
             ? Results.Empty
             : Error(StatusCodes.Status503ServiceUnavailable, "router_stopping", "The router is shutting down.");
     }

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Data.Common;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -7,6 +8,8 @@ using AwesomeAssertions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -207,6 +210,131 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     }
 
     [Fact]
+    public async Task Disconnects_during_an_outage_finish_the_HTTP_requests_and_reconcile_after_Postgres_recovers()
+    {
+        using var logs = new CapturedLogs();
+        await using var api = Start().WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
+        using var client = api.CreateClient();
+        using var disconnectFirst = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+        using var disconnectSecond = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+        using var first = Request(BasicBody, BootstrapKey);
+        first.Headers.Add("X-SourceSystem", "disconnect-first");
+        using var second = Request(BasicBody, BootstrapKey);
+        second.Headers.Add("X-SourceSystem", "disconnect-second");
+        using var connectedCancellation = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+        using var connected = Request(BasicBody, BootstrapKey);
+        connected.Headers.Add("X-SourceSystem", "connected");
+        var firstResponse = client.SendAsync(first, disconnectFirst.Token);
+        var secondResponse = client.SendAsync(second, disconnectSecond.Token);
+        var connectedResponse = client.SendAsync(connected, connectedCancellation.Token);
+        await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Synchronous' AND "Status" = 'Queued' """, 3);
+        using var durable = await SubmitAsync(client);
+        durable.StatusCode.Should().Be(HttpStatusCode.Created);
+        await Observe(() => Task.FromResult(
+            logs.Messages.Any(message => message.Contains("Request finished", StringComparison.Ordinal))));
+
+        await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
+        DateTime firstDisconnectedBefore;
+        DateTime recoveredAfter;
+        try
+        {
+            await disconnectFirst.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => firstResponse);
+            await Observe(() => Task.FromResult(logs.Messages.Any(
+                message => message.Contains("Unable to abandon", StringComparison.Ordinal))));
+            firstDisconnectedBefore = DateTime.UtcNow;
+
+            await disconnectSecond.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => secondResponse);
+            await Observe(() => Task.FromResult(
+                logs.Messages.Count(message => message.Contains("Request finished", StringComparison.Ordinal)) >= 3));
+            recoveredAfter = DateTime.UtcNow;
+        }
+        finally
+        {
+            await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
+        }
+
+        await Observe("""
+            SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" LIKE 'disconnect-%'
+                AND "Status" = 'Abandoned' AND "NextAttemptAt" IS NULL
+            """, 2);
+        (await Scalar<DateTime>("""SELECT "CompletedAt" FROM "Submissions" WHERE "SourceSystem" = 'disconnect-first' """))
+            .Should().BeOnOrBefore(firstDisconnectedBefore);
+        (await Scalar<DateTime>("""SELECT "CompletedAt" FROM "Submissions" WHERE "SourceSystem" = 'disconnect-second' """))
+            .Should().BeOnOrAfter(firstDisconnectedBefore).And.BeOnOrBefore(recoveredAfter);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'connected' AND "Status" = 'Queued' """))
+            .Should().Be(1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Asynchronous' AND "Status" = 'Queued' """))
+            .Should().Be(1);
+        connectedResponse.IsCompleted.Should().BeFalse();
+        await connectedCancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => connectedResponse);
+    }
+
+    [Fact]
+    public async Task Shutdown_during_an_outage_releases_the_caller_and_startup_abandons_its_work()
+    {
+        await using (var api = Start())
+        {
+            api.UseKestrel();
+            using var client = api.CreateClient();
+            using var request = Request(BasicBody, BootstrapKey);
+            var pending = client.SendAsync(request, TestCancellation);
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Synchronous' AND "Status" = 'Queued' """, 1);
+
+            await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
+            api.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+            using var response = await pending.WaitAsync(TimeSpan.FromSeconds(5), TestCancellation);
+            response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            (await ReadJson(response)).GetProperty("error").GetProperty("code").GetString().Should().Be("router_stopping");
+            await api.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(8), TestCancellation);
+        }
+
+        await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """)).Should().Be(1);
+        await using var restarted = Start(null);
+        using var restartedClient = restarted.CreateClient();
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' """)).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Shutdown_finishes_stopping_services_when_an_in_flight_abandonment_does_not_observe_cancellation()
+    {
+        var blockedWrite = new BlockedAbandonment();
+        await using var api = Start().WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            services.ConfigureDbContext<TokueueDbContext>(options => options.AddInterceptors(blockedWrite))));
+        api.UseKestrel();
+        using var client = api.CreateClient();
+        using var request = Request(BasicBody, BootstrapKey);
+        var pending = client.SendAsync(request, TestCancellation);
+        await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Synchronous' AND "Status" = 'Queued' """, 1);
+
+        var lifetime = api.Services.GetRequiredService<IHostApplicationLifetime>();
+        var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var onStopped = lifetime.ApplicationStopped.Register(() => stopped.TrySetResult());
+        Task? disposal = null;
+        try
+        {
+            lifetime.StopApplication();
+            using var response = await pending.WaitAsync(TimeSpan.FromSeconds(5), TestCancellation);
+            response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            await blockedWrite.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellation);
+            disposal = api.DisposeAsync().AsTask();
+            await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5), TestCancellation);
+        }
+        finally
+        {
+            blockedWrite.Release.TrySetResult();
+            if (disposal is not null)
+            {
+                await disposal.WaitAsync(TimeSpan.FromSeconds(5), TestCancellation);
+            }
+        }
+    }
+
+    [Fact]
     public async Task Shutting_down_releases_a_connected_sync_caller_with_a_service_unavailable_error()
     {
         await using var api = Start();
@@ -222,7 +350,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
         response.Headers.GetValues("X-Request-Id").Should().ContainSingle();
         (await ReadJson(response)).GetProperty("error").GetProperty("code").GetString().Should().Be("router_stopping");
-        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' """)).Should().Be(1);
+        await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' """, 1);
     }
 
     [Fact]
@@ -320,6 +448,40 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     }
 
     [Fact]
+    public async Task Two_keys_keep_distinct_attribution_and_live_revocation_only_blocks_the_revoked_key()
+    {
+        const string secondKey = "second-active-key";
+        await using var api = Start();
+        using var client = api.CreateClient();
+        var firstKeyId = await Scalar<Guid>("""SELECT "Id" FROM "ApiKeys" """);
+        var secondKeyId = await Scalar<Guid>("""
+            INSERT INTO "ApiKeys" ("Id", "Verifier", "CreatedAt")
+              VALUES (gen_random_uuid(), upper(encode(sha256(convert_to('second-active-key','UTF8')), 'hex')), now())
+            RETURNING "Id"
+            """);
+
+        using var first = await SubmitAsync(client);
+        using var second = await SubmitAsync(client, secondKey);
+        first.StatusCode.Should().Be(HttpStatusCode.Created);
+        second.StatusCode.Should().Be(HttpStatusCode.Created);
+        var firstId = (await ReadJson(first)).GetProperty("submission_id").GetGuid();
+        var secondId = (await ReadJson(second)).GetProperty("submission_id").GetGuid();
+        (await Scalar<Guid>("""SELECT "ApiKeyId" FROM "Submissions" WHERE "Id" = @id """, firstId)).Should().Be(firstKeyId);
+        (await Scalar<Guid>("""SELECT "ApiKeyId" FROM "Submissions" WHERE "Id" = @id """, secondId)).Should().Be(secondKeyId);
+
+        await Scalar<Guid>("""UPDATE "ApiKeys" SET "RevokedAt" = now() WHERE "Id" = @id RETURNING "Id" """, firstKeyId);
+        using var revoked = await SubmitAsync(client);
+        revoked.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await ReadJson(revoked)).GetProperty("error").GetProperty("code").GetString().Should().Be("invalid_api_key");
+        using var surviving = await SubmitAsync(client, secondKey);
+        surviving.StatusCode.Should().Be(HttpStatusCode.Created);
+        var survivingId = (await ReadJson(surviving)).GetProperty("submission_id").GetGuid();
+        (await Scalar<Guid>("""SELECT "ApiKeyId" FROM "Submissions" WHERE "Id" = @id """, survivingId)).Should().Be(secondKeyId);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" """)).Should().Be(3);
+        (await Scalar<long>("""SELECT COUNT(DISTINCT "AcceptingInstanceId") FROM "Submissions" """)).Should().Be(1);
+    }
+
+    [Fact]
     public async Task Initialization_marker_survives_deletion_of_the_bootstrap_verifier()
     {
         await using (var api = Start())
@@ -344,7 +506,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     }
 
     [Fact]
-    public async Task Restart_abandons_outstanding_sync_submissions_and_preserves_terminal_and_async_work()
+    public async Task Failed_startup_recovery_rolls_back_and_restart_abandons_only_outstanding_synchronous_work()
     {
         Guid firstInstance;
         await using (var api = Start())
@@ -379,8 +541,51 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             WHERE "Status" = 'Dispatching';
             """);
 
+        const string snapshot = """
+            SELECT jsonb_build_object(
+                'submissions', (SELECT jsonb_agg(to_jsonb(s) ORDER BY "Id") FROM "Submissions" s),
+                'attempts', (SELECT jsonb_agg(to_jsonb(a) ORDER BY "Id") FROM "DispatchAttempts" a),
+                'deliveries', (SELECT jsonb_agg(to_jsonb(d) ORDER BY "Id") FROM "CallbackDeliveries" d))
+            """;
+        const string unaffectedSnapshot = """
+            WITH preserved AS (
+                SELECT * FROM "Submissions" WHERE "Mode" = 'Asynchronous' OR "Status" = 'Succeeded'
+            )
+            SELECT jsonb_build_object(
+                'submissions', (SELECT jsonb_agg(to_jsonb(s) ORDER BY "Id") FROM preserved s),
+                'attempts', (SELECT jsonb_agg(to_jsonb(a) ORDER BY a."Id") FROM "DispatchAttempts" a
+                    JOIN preserved s ON s."Id" = a."SubmissionId"),
+                'deliveries', (SELECT jsonb_agg(to_jsonb(d) ORDER BY "Id") FROM "CallbackDeliveries" d))
+            """;
+        var unaffectedBeforeRecovery = await Scalar<string>(unaffectedSnapshot);
+        var beforeRecovery = await Scalar<string>(snapshot);
+        await Execute("""
+            CREATE FUNCTION refuse_abandon() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM "DispatchAttempts"
+                    WHERE "SubmissionId" = NEW."Id" AND "Status" = 'Interrupted' AND "CompletedAt" IS NOT NULL
+                ) THEN
+                    RAISE EXCEPTION 'Dispatch attempt was not interrupted before updating the submission';
+                END IF;
+                RAISE EXCEPTION 'Interruption after updating the dispatch attempt';
+            END;
+            $$;
+            CREATE TRIGGER reject_abandon BEFORE UPDATE OF "Status" ON "Submissions"
+                FOR EACH ROW WHEN (OLD."Status" = 'Dispatching' AND NEW."Status" = 'Abandoned')
+                EXECUTE FUNCTION refuse_abandon();
+            """);
+        await using (var interrupted = Start(null))
+        {
+            var error = Assert.Throws<PostgresException>(() => interrupted.CreateClient());
+            error.MessageText.Should().Be("Interruption after updating the dispatch attempt");
+        }
+        (await Scalar<string>(snapshot)).Should().Be(beforeRecovery);
+        await Execute("""DROP TRIGGER reject_abandon ON "Submissions"; DROP FUNCTION refuse_abandon() """);
+
         await using var restarted = Start(null);
         using var restartedClient = restarted.CreateClient();
+        (await Scalar<string>(unaffectedSnapshot)).Should().Be(unaffectedBeforeRecovery);
         (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' AND "CompletedAt" IS NOT NULL """))
             .Should().Be(2);
         (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Asynchronous' AND "Status" = 'Queued' """))
@@ -430,10 +635,14 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
 
         for (var start = 0; start < 2; start++)
         {
-            await using var api = Start(null,
-                ("Routing:Groups:default:Enabled", "true"),
-                ("Routing:Groups:runtime:Models", "local"),
-                ("Routing:Groups:persisted:Models", "missing"));
+            await using var api = Start(null).WithWebHostBuilder(builder =>
+                builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                    new Dictionary<string, string?>
+                    {
+                        ["Routing:Groups:default:Enabled"] = "true",
+                        ["Routing:Groups:runtime:Models"] = "local",
+                        ["Routing:Groups:persisted:Models"] = "missing"
+                    })));
             using var client = api.CreateClient();
             using var defaultAlias = await SubmitAsync(client);
             defaultAlias.StatusCode.Should().Be(HttpStatusCode.BadRequest);
@@ -532,6 +741,24 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         await command.ExecuteNonQueryAsync(TestCancellation);
     }
 
+    private sealed class BlockedAbandonment : DbCommandInterceptor
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("FROM unnest", StringComparison.Ordinal))
+            {
+                Started.TrySetResult();
+                await Release.Task;
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return result;
+        }
+    }
+
     private sealed class CapturedLogs : ILoggerProvider, ILogger
     {
         public ConcurrentQueue<string> Messages { get; } = new();
@@ -546,11 +773,13 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             Messages.Enqueue(formatter(state, exception) + exception);
     }
 
-    private async Task Observe(string sql, long expected)
+    private Task Observe(string sql, long expected) => Observe(async () => await Scalar<long>(sql) == expected);
+
+    private static async Task Observe(Func<Task<bool>> condition)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
-        while (await Scalar<long>(sql) != expected)
+        while (!await condition())
         {
             await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
         }
@@ -580,6 +809,17 @@ public sealed class AdmissionPostgres : IAsyncLifetime
             "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = @name", connection);
         terminate.Parameters.AddWithValue("name", database!);
         await terminate.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task EnableConnectionsAsync(string connectionString, CancellationToken cancellationToken)
+    {
+        var database = new NpgsqlConnectionStringBuilder(connectionString).Database;
+        using var commandBuilder = new NpgsqlCommandBuilder();
+        var identifier = commandBuilder.QuoteIdentifier(database!);
+        await using var connection = new NpgsqlConnection(postgres.GetConnectionString());
+        await connection.OpenAsync(cancellationToken);
+        await using var enable = new NpgsqlCommand($"ALTER DATABASE {identifier} ALLOW_CONNECTIONS true", connection);
+        await enable.ExecuteNonQueryAsync(cancellationToken);
     }
 
     public async Task<string> CreateDatabaseAsync(CancellationToken cancellationToken)
