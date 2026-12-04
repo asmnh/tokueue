@@ -25,6 +25,9 @@ builder.Services.AddSingleton<DispatchObservations>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+builder.Services.AddHttpClient<IInferenceMachineClient, LlamaCppMachineClient>(
+    client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 builder.Services.AddHostedService<SynchronousDispatch>();
 
 var app = builder.Build();

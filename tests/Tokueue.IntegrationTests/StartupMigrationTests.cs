@@ -1,8 +1,11 @@
 using AwesomeAssertions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Testcontainers.PostgreSql;
+using Tokueue.InferenceClient;
+using Tokueue.LlamaCppInference;
 using Xunit;
 
 namespace Tokueue.IntegrationTests;
@@ -27,6 +30,7 @@ public class StartupMigrationTests
                     builder.UseSetting("Bootstrap:ApiKey", "migration-integration-key");
                 });
             using var client = api.CreateClient();
+            api.Services.GetRequiredService<IInferenceMachineClient>().Should().BeOfType<LlamaCppMachineClient>();
 
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync(cancellationToken);
