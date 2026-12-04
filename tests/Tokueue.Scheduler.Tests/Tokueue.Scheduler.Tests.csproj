@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../../src/Tokueue.Scheduler/Tokueue.Scheduler.csproj" />
+  </ItemGroup>
+</Project>

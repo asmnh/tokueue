@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <ItemGroup>
+    <ProjectReference Include="../Tokueue.Core/Tokueue.Core.csproj" />
+    <ProjectReference Include="../Tokueue.Scheduler/Tokueue.Scheduler.csproj" />
+    <ProjectReference Include="../Tokueue.Data.Postgres/Tokueue.Data.Postgres.csproj" />
+    <ProjectReference Include="../Tokueue.LlamaCppInference/Tokueue.LlamaCppInference.csproj" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" PrivateAssets="all" />
+  </ItemGroup>
+</Project>

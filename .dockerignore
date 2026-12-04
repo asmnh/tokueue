@@ -1,0 +1,10 @@
+.git
+.github
+**/bin
+**/obj
+**/TestResults
+.env
+.idea
+.vs
+tests
+**/appsettings.Development.json

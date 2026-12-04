@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Tokueue.InferenceClient/Tokueue.InferenceClient.csproj" />
+  </ItemGroup>
+</Project>
