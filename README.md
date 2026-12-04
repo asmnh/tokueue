@@ -1,6 +1,6 @@
 # Tokueue
 
-Tokueue is an OpenAI-compatible LLM proxy for homelab inference machines. Milestone 2 runs non-streaming Chat Completions through llama.cpp, one synchronous request at a time. Tokueue runs as a single instance, with in-memory HTTP waiters and durable state in PostgreSQL.
+Tokueue is an OpenAI-compatible LLM proxy for homelab inference machines. It runs non-streaming synchronous Chat Completions across llama.cpp machines and manages model residency on compatible routers. Tokueue runs as a single instance, with in-memory HTTP waiters and durable state in PostgreSQL.
 
 The [development roadmap](ROADMAP.md) covers the submission contract, scheduler, callback delivery and acceptance tests.
 
@@ -72,13 +72,13 @@ The backend HTTP call uses the standard `HttpClient` timeout of 100 seconds star
 | `temperature`, `top_p`, `n`, `stop`, `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias`, `logprobs`, `top_logprobs`, `response_format`, `reasoning_effort` | Forwards these options to llama.cpp for validation and execution. Availability depends on the backend, resident model and chat template. |
 | `tools`, `tool_choice`, `parallel_tool_calls` | Forwards function tools and tool options to eligible models. |
 | `stream` | Accepts omission, `false` and `null`. |
-| `prompt_cache_key`, `X-Oneshot` | Records the affinity hint for future scheduling. `X-Oneshot: true` discards the hint and sends llama.cpp `cache_prompt: false`, a request to skip KV cache reuse. KV retention follows llama.cpp's server policy. |
+| `prompt_cache_key`, `X-Oneshot` | Uses the cache key as a scheduling hint scoped to the caller and backend model. `X-Oneshot: true` discards the hint and sends llama.cpp `cache_prompt: false`, a request to skip KV cache reuse. KV retention follows llama.cpp's server policy. |
 
 Streaming, remote image URLs, and unsupported non-null options return `unsupported_option`. This includes audio, legacy function calling, web search, and llama.cpp-specific overrides. Errors use the OpenAI envelope. The API adds a new `X-Request-Id` to every response. See the [submission contract](ROADMAP.md#submission-contract) for other routing and attribution headers.
 
 ### Execution and recovery
 
-- When the slot opens, Tokueue ranks eligible choices for every queued synchronous submission with a live HTTP waiter. Urgency gives recent requests a head start, and waiting longer raises priority. Equal scores follow admission order and stable IDs. Tokueue commits a dispatch attempt before contacting llama.cpp, then commits the outcome before replying. Dispatch records store the start time and inference duration. Dispatch logs include queue wait and inference duration alongside the request, submission, router instance and attempt IDs.
+- New submissions, fleet updates, released capacity and a periodic tick wake scheduling. Each pass reads metadata for queued and dispatching work and ranks eligible choices for queued synchronous submissions with a live HTTP waiter. Urgency gives recent requests a head start, and waiting longer raises priority. Equal scores follow admission order and stable IDs. Tokueue commits each dispatch attempt before contacting llama.cpp, releases its capacity when inference ends and commits the outcome before replying. Dispatch logs include queue wait and inference duration alongside the request, submission, router instance and attempt IDs.
 - Disconnecting releases the waiter and propagates cancellation to any active backend HTTP call. PostgreSQL records the abandonment when available. A late outcome cannot reopen an abandoned submission. During a transient storage failure, Tokueue retries the database operation with the same attempt and result. The backend call runs once for that attempt.
 - Startup marks outstanding synchronous submissions from earlier router instances abandoned and their active attempts interrupted before accepting traffic. With `X-Async: true` and an absolute HTTP or HTTPS `X-CallbackUrl` without credentials or a fragment, the API commits the submission and callback destination and returns `201 Created` with `{"submission_id":"…"}`. This stages work durably. Asynchronous inference and callback delivery arrive in milestone 4.
 
@@ -90,9 +90,9 @@ Tokueue validates the effective routing configuration on startup. File defaults 
 
 A synchronous request with no configured node and model that satisfy the group, required capabilities and configured input limits returns `model_not_eligible` at admission. A fresh fixed-machine model mismatch or insufficient hard context at every eligible pair also returns that error. Tokueue persists the failure before replying if it discovers incompatibility after admission. At dispatch, the scheduler considers every eligible node and model together. An eligible `X-SpecificModel` and cache affinity improve a candidate's rank. The affinity hint is scoped to the caller's key, concrete model and `prompt_cache_key`. Tokueue remembers the last successful cacheable request per node and model in memory, and `X-Oneshot` skips that hint. The inference server controls actual KV retention.
 
-Tokueue polls each llama.cpp machine for its mode, models, residency, slots and context. `Routing:Observation` accepts `PollIntervalMs` (2000), `ProbeTimeoutMs` (1500) and `MaxConcurrentProbes` (4). Each machine has an independent schedule and deadline. Results wake the scheduler as they arrive. Busy, offline and stale choices wait for a fresh usable observation while the client remains connected. Disconnect or router shutdown ends that wait. Tokueue currently uses one global dispatch slot and can prepare an unloaded model on a managed llama.cpp router. It tries other available pairs when a preferred pair defers before inference. Router-mode inference disables implicit model loading.
+Tokueue polls each llama.cpp machine for its mode, models, residency, slots and context. `Routing:Observation` accepts `PollIntervalMs` (2000), `ProbeTimeoutMs` (1500) and `MaxConcurrentProbes` (4). Each machine has an independent schedule and deadline. Busy, offline and stale choices wait for a usable observation while the client remains connected. Disconnect or router shutdown ends that wait. Tokueue reserves room for as many eligible submissions as fit across the fleet. If a target becomes unavailable before inference, it can defer the attempt and try another pair. Router-mode inference disables implicit model loading.
 
-- Nodes accept `MaxSlots` and optional `MemoryBudgetMiB`. Missing slot metrics use the configured cap, with one slot as the conservative fallback. Reported busy slots consume that cap.
+- Nodes accept `MaxSlots` and optional `MemoryBudgetMiB`. The default is one slot per physical endpoint. Increase `MaxSlots` alongside llama.cpp's parallel slot count to allow multiple calls on one machine. Aliases for the same normalized endpoint share capacity and use the smallest configured limits. llama.cpp reports busy counts without request ownership, so Tokueue counts those slots alongside its reservations and can leave some slots idle while existing calls are visible in both.
 - Models accept optional `EstimatedMemoryMiB`, `ContextTokens`, `MaxInputBytes` and `EstimatedLoadTimeMs`. Tokueue compares configured memory estimates with the budget and ranks estimated memory pressure when the estimates cover all occupied models. These values are operator estimates. Slot and context measurements come from llama.cpp.
 - `MaxInputBytes` limits the full UTF-8 JSON, including inline image data. Explicit positive completion limits must leave room for a prompt in the smaller of the configured and observed per-slot contexts. Ranking estimates prompt size using one token per four UTF-8 text bytes plus chat overhead, excluding image base64. The backend performs exact tokenization and vision processing.
 - The dispatcher logs ranking components and reads only the selected payload after claiming it. A model losing residency invalidates its cache affinity. A recent measured load time takes precedence over the configured `EstimatedLoadTimeMs` for cold candidates. Load and unload timings are logged separately from inference duration.
@@ -115,6 +115,13 @@ dotnet ef migrations add MigrationName --project src/Tokueue.Data.Postgres --sta
 ### llama.cpp machine observations
 
 The machine client targets llama.cpp build 12977. It discovers fixed-model and router servers through `/props` and `/models`, then observes loaded children through `/slots`. Router child probes disable autoload. Disabled or incomplete slot data leaves the busy count unknown. Sleeping children supply context and slot limits through `/props` and wake on a chat request. Frequent slot probes on an awake child can delay its idle sleep. [llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/blob/1579b0254/tools/server/README.md)
+
+To try two-node routing, start a second fixed-model server using the same alias as the [local example](#run-a-local-completion) and a different port, such as 8082. Set the following variables before starting Tokueue and send two completions to `default` while both machines are idle. Dispatch logs show which node executed each request.
+
+```sh
+export Routing__Nodes__second__BaseUrl=http://127.0.0.1:8082
+export Routing__Models__local__Nodes=local,second
+```
 
 ### Managed llama.cpp router example
 
@@ -148,7 +155,7 @@ export Routing__Groups__second__Models=beta
 dotnet run --project src/Tokueue.Api -- --urls http://127.0.0.1:8080
 ```
 
-Run the OpenAI client example with `model="default"` and then with `model="second"` to exercise a model swap. Tokueue commits each dispatch attempt before a model control call. It uses the instance limit and configured estimates to plan loading, confirms idle slots or sleeping status before unloading, and holds a lease until inference ends. Missing busy counts block eviction of awake models. With a memory budget, unknown occupied memory defers cold loading until a new observation can establish capacity.
+Run the OpenAI client example with `model="default"` and then with `model="second"` to exercise a model swap. Tokueue commits each dispatch attempt before a model control call. It uses the instance limit and configured estimates to plan loading. Waiters preparing the same backend model share its load and memory reservation, including when they use different aliases. Tokueue confirms idle slots or sleeping status before unloading and reserves models used by admitted dispatches until inference ends. Missing busy counts block eviction of awake models. With a memory budget, unknown occupied memory defers cold loading until a new observation can establish capacity.
 
 `Routing:Residency` accepts `PreparationTimeoutMs` (60000), `PollIntervalMs` (250), and `LoadSampleMaxAgeMs` (1800000). A control result with uncertain effect blocks new cold loads for up to another preparation window, pending a fresh inventory observation. A verified model-load failure returns `502 model_preparation_failed`. Capacity contention or a policy denial during preparation defers the attempt and lets another eligible pair serve the request. A cold model already blocked by the download policy stays out of dispatch selection and cannot trigger an eviction.
 

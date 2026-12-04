@@ -89,7 +89,7 @@ public sealed class DispatchRankingTests
         var submission = Submission(cacheKey: "key");
         var request = new DispatchRequest(submission, [Alpha, Beta]);
         var affinity = new CacheAffinity();
-        affinity.Record(submission, Alpha.Pair, 4, 2);
+        affinity.Record(submission, Alpha.PhysicalModel(), 4, 2);
         var observations = new Dictionary<DispatchPair, DispatchObservation>
         {
             [Alpha.Pair] = new(IsResident: false, EstimatedLoadTime: TimeSpan.FromSeconds(30), ResidencyGeneration: 4),
@@ -147,7 +147,7 @@ public sealed class DispatchRankingTests
     {
         var affinity = new CacheAffinity();
         var request = Submission(cacheKey: "cache");
-        affinity.Record(request, Beta.Pair, residencyGeneration: 1);
+        affinity.Record(request, Beta.PhysicalModel(), residencyGeneration: 1);
 
         var observations = new Dictionary<DispatchPair, DispatchObservation>
         {
@@ -160,12 +160,43 @@ public sealed class DispatchRankingTests
     }
 
     [Fact]
+    public void One_ranking_pass_uses_one_affinity_snapshot_and_one_sample_per_physical_resource()
+    {
+        var affinity = new CacheAffinity();
+        var first = Submission(cacheKey: "cache");
+        var second = first with { Id = Guid.NewGuid() };
+        var alias = Alpha with { NodeId = "alias", ModelId = "alias", BackendModel = "alias" };
+        affinity.Record(first, Alpha.PhysicalModel(), managedGeneration: 7);
+        var observations = new Dictionary<DispatchPair, DispatchObservation>
+        {
+            [Alpha.Pair] = new(CanonicalModel: "model"),
+            [alias.Pair] = new(CanonicalModel: "model")
+        };
+        var reads = 0;
+        var generations = 0;
+
+        var ranked = DispatchRanking.Rank([new(first, [Alpha]), new(second, [alias])],
+            observations, affinity, Now,
+            _ =>
+            {
+                reads++;
+                affinity.Begin(Alpha.PhysicalModel());
+                return TimeSpan.FromSeconds(reads);
+            },
+            _ => 6 + ++generations);
+
+        reads.Should().Be(1);
+        generations.Should().Be(1);
+        ranked.Should().OnlyContain(choice => choice.Score.CacheHit && choice.Score.LoadCost == 0.1);
+    }
+
+    [Fact]
     public void Scoped_affinity_beats_a_tie_only_for_the_same_caller_model_and_hint()
     {
         var affinity = new CacheAffinity();
         var owner = Guid.NewGuid();
         var initial = Submission(apiKeyId: owner, cacheKey: "shared");
-        affinity.Record(initial, Beta.Pair);
+        affinity.Record(initial, Beta.PhysicalModel());
 
         var followUp = Submission(apiKeyId: owner, cacheKey: "shared");
         Rank([new(followUp, [Alpha, Beta])], affinity: affinity)[0].Target.Should().Be(Beta);
@@ -178,12 +209,12 @@ public sealed class DispatchRankingTests
             Rank([new(request, [Alpha, Beta])], affinity: affinity)[0].Target.Should().Be(Alpha);
         }
 
-        affinity.Matches(followUp, new DispatchPair(Beta.NodeId, "different-model")).Should().BeFalse();
-        affinity.Matches(followUp, new DispatchPair("BETA", "MODEL")).Should().BeTrue();
-        affinity.Forget(Beta.Pair);
-        affinity.Record(oneshot, Beta.Pair);
-        affinity.Record(Submission(apiKeyId: owner), Beta.Pair);
-        affinity.Matches(followUp, Beta.Pair).Should().BeFalse();
+        affinity.Matches(followUp, Beta.PhysicalModel("different-model")).Should().BeFalse();
+        affinity.Matches(followUp, (Beta with { BaseUrl = new Uri("http://BETA.example:80/") }).PhysicalModel()).Should().BeTrue();
+        affinity.Begin(Beta.PhysicalModel());
+        affinity.Record(oneshot, Beta.PhysicalModel());
+        affinity.Record(Submission(apiKeyId: owner), Beta.PhysicalModel());
+        affinity.Matches(followUp, Beta.PhysicalModel()).Should().BeFalse();
     }
 
     [Fact]

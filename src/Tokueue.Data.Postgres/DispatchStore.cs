@@ -11,19 +11,27 @@ public enum DispatchCompletion
     InvalidOutcome
 }
 
+public sealed record OutstandingSubmission(
+    QueuedSubmission Submission, ExecutionStatus Status, SubmissionMode Mode, Guid Owner, DateTimeOffset? NextAttemptAt)
+{
+    public bool CanDispatch(Guid instanceId, DateTimeOffset now) =>
+        Status == ExecutionStatus.Queued && Mode == SubmissionMode.Synchronous && Owner == instanceId &&
+        (NextAttemptAt is null || NextAttemptAt <= now);
+}
+
 public static class DispatchStore
 {
     public static bool IsStorageFailure(Exception error) =>
         error is DbUpdateException or NpgsqlException or TimeoutException ||
         error is InvalidOperationException { InnerException: NpgsqlException or TimeoutException };
 
-    public static Task<QueuedSubmission[]> ReadQueuedAsync(
-        TokueueDbContext database, Guid instanceId, Guid[] liveIds, DateTimeOffset now, CancellationToken cancellationToken) =>
-        OwnedSynchronousSubmissions(database, instanceId).AsNoTracking()
-            .Where(submission => submission.Status == ExecutionStatus.Queued && liveIds.Contains(submission.Id) &&
-                (submission.NextAttemptAt == null || submission.NextAttemptAt <= now))
-            .Select(submission => new QueuedSubmission(submission.Id, submission.RequestId, submission.ApiKeyId,
-                submission.AcceptedAt, submission.ExpectedLatency, submission.SpecificModel, submission.PromptCacheKey, submission.OneShot))
+    public static Task<OutstandingSubmission[]> ReadOutstandingAsync(TokueueDbContext database, CancellationToken cancellationToken) =>
+        database.Submissions.AsNoTracking()
+            .Where(submission => submission.Status == ExecutionStatus.Queued || submission.Status == ExecutionStatus.Dispatching)
+            .Select(submission => new OutstandingSubmission(
+                new QueuedSubmission(submission.Id, submission.RequestId, submission.ApiKeyId, submission.AcceptedAt,
+                    submission.ExpectedLatency, submission.SpecificModel, submission.PromptCacheKey, submission.OneShot),
+                submission.Status, submission.Mode, submission.AcceptingInstanceId, submission.NextAttemptAt))
             .ToArrayAsync(cancellationToken);
 
     public static Task<string?> ReadPayloadAsync(

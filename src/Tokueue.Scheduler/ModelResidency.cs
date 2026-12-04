@@ -17,16 +17,17 @@ public enum ResidencyStatus
 
 public sealed record ResidencyResult(
     ResidencyStatus Status, IDisposable? Lease = null, int? ContextTokens = null,
-    int? TotalSlots = null, int? BusySlots = null, DateTimeOffset? ObservedAt = null);
+    int? TotalSlots = null, int? BusySlots = null, string? CanonicalModel = null);
 
 public sealed class ModelResidency(
     IInferenceMachineClient machine,
     IReadOnlyList<ResidencyNodePolicy> policies,
     ResidencyOptions options,
     TimeProvider clock,
-    ILogger<ModelResidency> logger)
+    ILogger<ModelResidency> logger,
+    DispatchCapacity? capacity = null)
 {
-    private readonly FrozenDictionary<string, Node> nodes = policies.GroupBy(policy => PhysicalNodeKey(policy.BaseUrl))
+    private readonly FrozenDictionary<string, Node> nodes = policies.GroupBy(policy => DispatchTarget.PhysicalNodeKey(policy.BaseUrl))
         .ToFrozenDictionary(group => group.Key, group => new Node(
             group.Select(policy => policy.MemoryBudgetMiB).Min(),
             group.SelectMany(policy => policy.EstimatedMemoryMiB)
@@ -34,19 +35,20 @@ public sealed class ModelResidency(
                 .ToFrozenDictionary(model => model.Key, model => model.Max(entry => entry.Value), StringComparer.Ordinal)));
 
     public async Task<ResidencyResult> AcquireAsync(
-        DispatchTarget target, CancellationToken callerCancellation, CancellationToken stoppingToken)
+        DispatchTarget target, CancellationToken callerCancellation, CancellationToken stoppingToken, string? expectedModel = null)
     {
         callerCancellation.ThrowIfCancellationRequested();
         stoppingToken.ThrowIfCancellationRequested();
-        if (!nodes.TryGetValue(PhysicalNodeKey(target.BaseUrl), out var node))
+        if (!nodes.TryGetValue(target.PhysicalNode, out var node))
         {
             return new(ResidencyStatus.Failed);
         }
 
-        var (flight, start, pin) = node.Join(target.BackendModel);
+        var key = expectedModel ?? target.BackendModel;
+        var (flight, start, pin) = node.Join(key);
         if (start)
         {
-            _ = RunPreparationAsync(node, target, flight, stoppingToken);
+            _ = RunPreparationAsync(node, target, key, expectedModel, flight, stoppingToken);
         }
 
         try
@@ -55,8 +57,13 @@ public sealed class ModelResidency(
             callerCancellation.ThrowIfCancellationRequested();
             if (result.Status == ResidencyStatus.Ready)
             {
+                if (FindModel(result.Observation!, target.BackendModel)?.Id != result.CanonicalModel)
+                {
+                    pin.Dispose();
+                    return new(ResidencyStatus.Deferred);
+                }
                 return new(result.Status, pin, result.ContextTokens,
-                    result.TotalSlots, result.BusySlots, result.ObservedAt);
+                    result.TotalSlots, result.BusySlots, result.CanonicalModel);
             }
 
             pin.Dispose();
@@ -70,15 +77,18 @@ public sealed class ModelResidency(
     }
 
     public TimeSpan? RecentLoadTime(DispatchTarget target) =>
-        nodes.TryGetValue(PhysicalNodeKey(target.BaseUrl), out var node)
+        nodes.TryGetValue(target.PhysicalNode, out var node)
             ? node.RecentLoadTime(target.BackendModel, clock, options.LoadSampleMaxAge)
             : null;
 
     public long Generation(DispatchTarget target) =>
-        nodes.TryGetValue(PhysicalNodeKey(target.BaseUrl), out var node) ? node.Generation : 0;
+        nodes.TryGetValue(target.PhysicalNode, out var node) ? node.Generation : 0;
+
+    public Task DrainAsync() => Task.WhenAll(nodes.Values.SelectMany(node => node.ActivePreparations()));
 
     private async Task RunPreparationAsync(
-        Node node, DispatchTarget target, TaskCompletionSource<Preparation> flight, CancellationToken stoppingToken)
+        Node node, DispatchTarget target, string key, string? expectedModel,
+        TaskCompletionSource<Preparation> flight, CancellationToken stoppingToken)
     {
         using var limit = new CancellationTokenSource(options.PreparationTimeout, clock);
         using var preparation = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, stoppingToken);
@@ -89,9 +99,9 @@ public sealed class ModelResidency(
         {
             await node.Management.WaitAsync(token);
             entered = true;
-            if (node.HasInterest(target.BackendModel))
+            if (node.HasInterest(key))
             {
-                result = await PrepareAsync(node, target, token);
+                result = await PrepareAsync(node, target, key, expectedModel, token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -118,7 +128,7 @@ public sealed class ModelResidency(
             {
                 node.PendingChange = unresolved with { QuarantinedAt = clock.GetTimestamp() };
             }
-            node.Finish(target.BackendModel, flight, result);
+            node.Finish(key, flight, result);
             if (entered)
             {
                 node.Management.Release();
@@ -126,14 +136,16 @@ public sealed class ModelResidency(
         }
     }
 
-    private async Task<Preparation> PrepareAsync(Node node, DispatchTarget target, CancellationToken token)
+    private async Task<Preparation> PrepareAsync(
+        Node node, DispatchTarget target, string key, string? expectedModel, CancellationToken token)
     {
         var observation = await machine.ObserveAsync(target.BaseUrl, token);
-        while (node.HasInterest(target.BackendModel))
+        while (node.HasInterest(key))
         {
             ReconcilePendingChange(node, observation);
             var model = FindModel(observation, target.BackendModel);
-            if (model is null || node.PendingChange is { Kind: ChangeKind.Unload } unloading && model.Id == unloading.ModelId)
+            if (model is null || (expectedModel is not null && model.Id != expectedModel) ||
+                node.PendingChange is { Kind: ChangeKind.Unload } unloading && model.Id == unloading.ModelId)
             {
                 return Preparation.Deferred;
             }
@@ -154,20 +166,22 @@ public sealed class ModelResidency(
                 return Preparation.Deferred;
             }
 
-            var plan = PlanEvictions(node, observation, model);
+            var plan = PlanEvictions(node, target.BaseUrl, observation, model);
             if (plan.Status != ResidencyStatus.Ready)
             {
                 return new(plan.Status);
             }
             if (plan.Evict.Count == 0)
             {
-                return node.HasInterest(target.BackendModel)
+                return node.HasInterest(key)
                     ? await LoadAsync(node, target, model, token)
                     : Preparation.Deferred;
             }
 
             var victim = plan.Evict[0];
-            if (!node.HasInterest(target.BackendModel) || node.IsPinned(victim) ||
+            using var eviction = capacity?.TryBeginEviction(target.BaseUrl, victim.Id);
+            if (!node.HasInterest(key) || node.IsPinned(victim) ||
+                (capacity is not null && eviction is null) ||
                 await EvictAsync(node, target, victim.Id, token) is not { } latest)
             {
                 return Preparation.Deferred;
@@ -219,7 +233,7 @@ public sealed class ModelResidency(
             return Preparation.Deferred;
         }
 
-        var plan = PlanEvictions(node, observed, model);
+        var plan = PlanEvictions(node, target.BaseUrl, observed, model);
         return plan.Status == ResidencyStatus.Deferred || plan.Evict.Count > 0
             ? Preparation.Deferred
             : Preparation.Failed;
@@ -307,7 +321,7 @@ public sealed class ModelResidency(
         }
     }
 
-    private static EvictionPlan PlanEvictions(Node node, MachineObservation observed, MachineModel model)
+    private EvictionPlan PlanEvictions(Node node, Uri address, MachineObservation observed, MachineModel model)
     {
         if (observed.MaxResidentModels is not int limit || (limit == 0 && node.MemoryBudgetMiB is null))
         {
@@ -332,7 +346,8 @@ public sealed class ModelResidency(
             memoryToRelease = Math.Max(0, occupied.Sum(memory => (long)memory!.Value) + requestedMemory.Value - memoryBudget);
         }
 
-        var victims = occupying.Where(victim => IsIdle(victim) && node.IsKnown(victim) && !node.IsPinned(victim))
+        var victims = occupying.Where(victim => IsIdle(victim) && node.IsKnown(victim) && !node.IsPinned(victim) &&
+                capacity?.IsReserved(address, victim.Id) != true)
             .OrderByDescending(node.Estimate)
             .ThenBy(victim => victim.Id, StringComparer.Ordinal);
         var evict = new List<MachineModel>();
@@ -353,7 +368,8 @@ public sealed class ModelResidency(
 
     private static MachineModel? FindModel(MachineObservation observation, string name) =>
         observation.Availability == MachineAvailability.Ready
-            ? observation.Models.FirstOrDefault(model => model.Id == name || model.Aliases.Contains(name, StringComparer.Ordinal))
+            ? observation.Models.FirstOrDefault(model => model.Id == name) ??
+                observation.Models.FirstOrDefault(model => model.Aliases.Contains(name, StringComparer.Ordinal))
             : null;
 
     private static bool IsReady(MachineModel model) =>
@@ -365,7 +381,7 @@ public sealed class ModelResidency(
     private static Preparation ReadyToLease(MachineModel model, MachineObservation observation) =>
         model.Residency == MachineResidency.Loaded && model.TotalSlots is int total && model.BusySlots is int busy && busy >= total
             ? Preparation.Deferred
-            : new(ResidencyStatus.Ready, model.ContextTokens, model.TotalSlots, model.BusySlots, observation.ObservedAt);
+            : new(ResidencyStatus.Ready, model.ContextTokens, model.TotalSlots, model.BusySlots, model.Id, observation);
 
     private static bool IsIdle(MachineModel model) =>
         model.Residency == MachineResidency.Sleeping ||
@@ -373,9 +389,6 @@ public sealed class ModelResidency(
 
     private static bool OccupiesInstance(MachineModel model) =>
         model.Residency is MachineResidency.Loaded or MachineResidency.Loading or MachineResidency.Sleeping or MachineResidency.Unknown;
-
-    public static string PhysicalNodeKey(Uri address) =>
-        address.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
 
     private sealed record EvictionPlan(ResidencyStatus Status, IReadOnlyList<MachineModel> Evict);
 
@@ -386,7 +399,7 @@ public sealed class ModelResidency(
 
     private readonly record struct Preparation(
         ResidencyStatus Status, int? ContextTokens = null,
-        int? TotalSlots = null, int? BusySlots = null, DateTimeOffset? ObservedAt = null)
+        int? TotalSlots = null, int? BusySlots = null, string? CanonicalModel = null, MachineObservation? Observation = null)
     {
         public static Preparation Deferred => new(ResidencyStatus.Deferred);
         public static Preparation Failed => new(ResidencyStatus.Failed);
@@ -435,6 +448,14 @@ public sealed class ModelResidency(
             }
         }
 
+        public Task[] ActivePreparations()
+        {
+            lock (gate)
+            {
+                return flights.Values.Select(flight => (Task)flight.Task).ToArray();
+            }
+        }
+
         public bool HasInterest(string name)
         {
             lock (gate)
@@ -462,7 +483,7 @@ public sealed class ModelResidency(
         {
             lock (gate)
             {
-                foreach (var name in model.Aliases.Append(model.Id).Where(estimates.ContainsKey))
+                foreach (var name in model.Aliases.Where(estimates.ContainsKey).Append(model.Id))
                 {
                     samples[name] = (timestamp, duration);
                 }

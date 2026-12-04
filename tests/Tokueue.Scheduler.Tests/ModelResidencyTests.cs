@@ -45,6 +45,69 @@ public sealed class ModelResidencyTests
     }
 
     [Fact]
+    public async Task Shutdown_can_drain_a_preparation_after_its_only_waiter_disconnects()
+    {
+        var fake = new Machine(("node", 2, [Cold("alpha")]));
+        var started = Signal();
+        var released = Signal();
+        fake.OnLoad = async (_, _, _) =>
+        {
+            started.TrySetResult();
+            await released.Task.WaitAsync(Cancellation);
+            return MachineOperationResult.Unavailable;
+        };
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1))]);
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
+        using var shuttingDown = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
+
+        var waiter = manager.AcquireAsync(Target("alpha"), caller.Token, shuttingDown.Token);
+        await started.Task.WaitAsync(Cancellation);
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waiter);
+        await shuttingDown.CancelAsync();
+        var drain = manager.DrainAsync();
+        try
+        {
+            drain.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            released.TrySetResult();
+        }
+        await drain.WaitAsync(Cancellation);
+    }
+
+    [Fact]
+    public async Task A_follower_whose_alias_moves_during_a_shared_load_does_not_get_the_old_model_lease()
+    {
+        var fake = new Machine(("node", 2, [Cold("alpha") with { Aliases = ["first", "second"] }, Warm("beta")]));
+        var started = Signal();
+        var release = Signal();
+        fake.OnLoad = async (target, model, token) =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(token);
+            fake.Set(target, Warm(model) with { Aliases = ["first"] });
+            fake.Set(target, Warm("beta") with { Aliases = ["second"] });
+            return MachineOperationResult.Accepted;
+        };
+        var manager = Create(fake, [Policy("node", null, ("first", 1), ("second", 1))]);
+
+        var first = manager.AcquireAsync(Target("first"), Cancellation, Cancellation, expectedModel: "alpha");
+        await started.Task.WaitAsync(Cancellation);
+        var second = manager.AcquireAsync(Target("second"), Cancellation, Cancellation, expectedModel: "alpha");
+        release.TrySetResult();
+
+        var ready = await first;
+        using var lease = ready.Lease;
+        ready.CanonicalModel.Should().Be("alpha");
+        var moved = await second;
+        moved.Status.Should().Be(ResidencyStatus.Deferred);
+        moved.Lease.Should().BeNull();
+        fake.Controls.Should().Equal("node:load:alpha");
+    }
+
+    [Fact]
     public async Task Eviction_waits_for_the_last_lease_even_for_a_different_logical_node_id_and_alias()
     {
         var fake = new Machine(("node", 1, [Warm("alpha") with { Aliases = ["a"] }, Cold("beta")]));

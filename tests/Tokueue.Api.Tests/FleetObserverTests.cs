@@ -119,6 +119,22 @@ public sealed class FleetObserverTests
     }
 
     [Fact]
+    public void Moving_an_alias_between_resident_models_changes_the_generation()
+    {
+        var models = new[] { Model("primary", "backend") };
+        var first = Project(Node, models, Ready(MachineMode.Router,
+            new MachineModel("one", ["backend"], MachineResidency.Loaded),
+            new MachineModel("two", [], MachineResidency.Loaded)));
+        var moved = Project(Node, models, Ready(MachineMode.Router,
+            new MachineModel("one", [], MachineResidency.Loaded),
+            new MachineModel("two", ["backend"], MachineResidency.Loaded)), first);
+
+        moved[Pair].IsResident.Should().BeTrue();
+        moved[Pair].CanonicalModel.Should().Be("two");
+        moved[Pair].ResidencyGeneration.Should().BeGreaterThan(first[Pair].ResidencyGeneration);
+    }
+
+    [Fact]
     public async Task A_slow_probe_times_out_without_preventing_other_nodes_from_publishing_and_recovering()
     {
         var routing = Fleet("slow", "healthy");
@@ -164,6 +180,38 @@ public sealed class FleetObserverTests
     }
 
     [Fact]
+    public async Task Shutdown_cancels_an_in_flight_probe_without_publishing_an_outage()
+    {
+        var routing = Fleet("node");
+        routing = routing with { Observation = routing.Observation with { ProbeTimeout = TimeSpan.FromMinutes(1) } };
+        var observations = new DispatchObservations(new SynchronousScheduler(Guid.NewGuid()));
+        observations.Publish(FleetObserver.InitialSnapshot(routing));
+        var initial = observations.Snapshot;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldProbe = new TaskCompletionSource<MachineObservation>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var observer = new FleetObserver(routing, new ProbeClient((_, cancellation) =>
+        {
+            started.TrySetResult();
+            return heldProbe.Task.WaitAsync(cancellation);
+        }), observations, TimeProvider.System, NullLogger<FleetObserver>.Instance);
+
+        var cancellation = TestContext.Current.CancellationToken;
+        var deadline = TimeSpan.FromSeconds(5);
+        await observer.StartAsync(cancellation);
+        try
+        {
+            await started.Task.WaitAsync(deadline, cancellation);
+        }
+        finally
+        {
+            await observer.StopAsync(cancellation).WaitAsync(deadline, cancellation);
+        }
+
+        observer.ExecuteTask!.IsCanceled.Should().BeTrue();
+        observations.Snapshot.Should().BeSameAs(initial);
+    }
+
+    [Fact]
     public async Task Probe_concurrency_is_bounded_even_when_more_nodes_are_due()
     {
         var routing = Fleet("one", "two", "three");
@@ -196,6 +244,46 @@ public sealed class FleetObserverTests
         finally
         {
             release.TrySetResult();
+            await observer.StopAsync(cancellation);
+        }
+    }
+
+    [Fact]
+    public async Task Node_aliases_share_one_probe_and_use_the_smallest_caps_and_largest_model_estimate()
+    {
+        var routing = Fleet("one", "alias") with
+        {
+            Nodes = new Dictionary<string, RoutingNode>
+            {
+                ["one"] = new(new Uri("http://machine.example/"), 3, 10),
+                ["alias"] = new(new Uri("http://MACHINE.example:80"), 2, null)
+            },
+            Models = new Dictionary<string, RoutingModel>
+            {
+                ["model"] = new("first-alias", ["one"], [], 4, null, null, null),
+                ["alias"] = new("second-alias", ["alias"], [], 6, null, null, null)
+            },
+            Observation = new ProbeSettings(TimeSpan.FromMinutes(1), TimeSpan.FromSeconds(5), 2)
+        };
+        var calls = 0;
+        var observations = new DispatchObservations(new SynchronousScheduler(Guid.NewGuid()));
+        using var observer = new FleetObserver(routing, new ProbeClient((_, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            return Task.FromResult(Ready(MachineMode.Router,
+                new MachineModel("actual", ["first-alias", "second-alias"], MachineResidency.Loaded, 3, 1)));
+        }), observations, TimeProvider.System, NullLogger<FleetObserver>.Instance);
+        var cancellation = TestContext.Current.CancellationToken;
+        await observer.StartAsync(cancellation);
+        try
+        {
+            await Observe(() => observations.Snapshot.Values.Count(observation => observation.CanDispatch == true) == 2);
+            Volatile.Read(ref calls).Should().Be(1);
+            observations.Snapshot.Values.Should().OnlyContain(observation => observation.CanonicalModel == "actual" &&
+                observation.AvailableSlots == 1 && observation.MemoryPressure == 0.6 && observation.Resources!.MaxSlots == 2);
+        }
+        finally
+        {
             await observer.StopAsync(cancellation);
         }
     }

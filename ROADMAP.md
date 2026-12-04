@@ -2,7 +2,7 @@
 
 The first usable release should let an OpenAI client submit a chat completion to a model group, wait while Tokueue finds eligible hardware, and receive the backend result. A caller that opts into asynchronous execution should be able to disconnect after acceptance and receive the result by callback, even across a router restart.
 
-The .NET solution, container image and CI are in place. Milestone 1 implements request admission, PostgreSQL migrations at startup, and durable recovery. Milestone 2 adds non-streaming synchronous completions through a configured model alias and one llama.cpp slot. Keep that path working while adding routing choices and delivery modes. [Current contract and setup](README.md#chat-completions-contract)
+Milestones 1 through 3 are implemented. Tokueue admits requests durably in PostgreSQL, runs non-streaming synchronous completions, and schedules across llama.cpp machines with managed model residency. Milestone 4 adds asynchronous inference and callback delivery. [Current contract and setup](README.md#chat-completions-contract)
 
 ## Submission contract
 
@@ -44,7 +44,7 @@ On disconnect, Tokueue releases the waiter, propagates cancellation to any activ
 
 ### 3. Schedule across machines and manage model residency
 
-The implemented milestone 3 slices enumerate and rank eligible node and model pairs and poll llama.cpp for live readiness and capacity. The router distinguishes configured impossibilities from temporary unavailability, keeps one global slot, and defers claims when a newer observation rules out the selected pair. Managed cold loads, model lifecycle operations, and multi-slot allocation follow separately.
+The scheduler ranks eligible node and model pairs using live observations, reserves slots and model memory across physical machines, and runs synchronous inference concurrently where capacity permits. It distinguishes definitive incompatibility from temporary unavailability. Managed llama.cpp routers share cold loads and evict idle models when necessary. Asynchronous admissions remain staged for milestone 4. [Routing and managed router setup](README.md#routing-configuration)
 
 1. **Wake and observe.** Wake on committed submission, inference completion, and changes to node availability. Add a periodic tick for recovery and aging. Coalesce triggers into one scheduling loop. A trigger arriving during a scan must cause another pass. Take a consistent snapshot of open submissions, configured candidates, current node observations and in-flight reservations. Scan every outstanding submission, with only queued work eligible for a new attempt.
 2. **Filter.** Enumerate eligible `(submission, node, model)` triples. Apply group membership, required capabilities, supported input/context size, model availability, node health and resource feasibility. Separate an impossible request from a temporarily busy or offline fleet. The latter stays queued under a documented wait/expiry policy.
@@ -80,6 +80,6 @@ Add a periodic, batched purge of fulfilled submissions and stored asynchronous r
 
 ## Delivery order and future work
 
-Milestones 1 and 2 form the first end-to-end checkpoint. Milestone 3 adds the routing behavior that distinguishes Tokueue. Milestone 4 can begin once the durable lifecycle and backend error contract are stable. Apply the repository's TDD and full unit coverage requirements throughout, with PostgreSQL Testcontainers for persistence and restart tests. Keep real-model smoke tests separate from routine PR CI so contributors can run the suite without inference hardware.
+Milestone 4 is next, followed by streaming, telemetry and retention work in milestone 5. Apply the repository's TDD and full unit coverage requirements throughout, with PostgreSQL Testcontainers for persistence and restart tests. Keep real-model smoke tests separate from routine PR CI so contributors can run the suite without inference hardware.
 
 Future operational endpoints and a dashboard can expose queue age, node health and residency, dispatch history and callback backlog from the same recorded state. Their API and UI design are deferred.

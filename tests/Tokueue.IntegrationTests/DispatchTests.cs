@@ -356,6 +356,65 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     }
 
     [Fact]
+    public async Task Independent_nodes_run_concurrently_with_one_durable_attempt_per_waiter()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<(int, string)> Hold(BackendCall _)
+        {
+            await release.Task.WaitAsync(Deadline, TestCancellation);
+            return (200, Completion);
+        }
+
+        await using var primary = await FakeBackend.StartAsync(Hold);
+        await using var secondary = await FakeBackend.StartAsync(Hold);
+        await using var api = Start(primary).WithWebHostBuilder(builder =>
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Routing:Nodes:secondary:BaseUrl"] = secondary.Address,
+                ["Routing:Models:local:Nodes"] = "local,secondary",
+                ["Routing:Observation:PollIntervalMs"] = "100"
+            })));
+        using var client = api.CreateClient();
+        var observations = api.Services.GetRequiredService<DispatchObservations>();
+        await Observe(() => Task.FromResult(
+            observations.Snapshot[new DispatchPair("local", "local")].CanDispatch == true &&
+            observations.Snapshot[new DispatchPair("secondary", "local")].CanDispatch == true));
+        using var staged = await Complete(client, "staged", asynchronous: true, cancellationToken: TestCancellation);
+        staged.StatusCode.Should().Be(HttpStatusCode.Created);
+
+        var first = Complete(client, "concurrent-first", cancellationToken: TestCancellation);
+        var second = Complete(client, "concurrent-second", cancellationToken: TestCancellation);
+        try
+        {
+            await Task.WhenAll(primary.NextAsync(), secondary.NextAsync()).WaitAsync(TimeSpan.FromSeconds(4), TestCancellation);
+            for (var index = 0; index < 5; index++)
+            {
+                api.Services.GetRequiredService<SynchronousScheduler>().Wake();
+            }
+            (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Started' """)).Should().Be(2);
+            await using var database = await api.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>()
+                .CreateDbContextAsync(TestCancellation);
+            var snapshot = await DispatchStore.ReadOutstandingAsync(database, TestCancellation);
+            snapshot.Select(row => (row.Mode, row.Status)).Should().BeEquivalentTo(
+                [(SubmissionMode.Asynchronous, ExecutionStatus.Queued),
+                    (SubmissionMode.Synchronous, ExecutionStatus.Dispatching),
+                    (SubmissionMode.Synchronous, ExecutionStatus.Dispatching)]);
+            first.IsCompleted.Should().BeFalse();
+            second.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+
+        using var firstResult = await first;
+        using var secondResult = await second;
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Succeeded' """)).Should().Be(2);
+        primary.CallCount.Should().Be(1);
+        secondary.CallCount.Should().Be(1);
+    }
+
+    [Fact]
     public async Task A_newer_immediate_waiter_runs_before_a_recent_batch_waiter_when_the_slot_frees()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -397,6 +456,7 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
 
             var queueReads = queries.Commands.Where(sql => sql.Contains("'Queued'", StringComparison.Ordinal));
             queueReads.Should().NotBeEmpty().And.OnlyContain(sql =>
+                sql.Contains("'Dispatching'", StringComparison.Ordinal) &&
                 !sql.Contains("RequestBody", StringComparison.Ordinal) &&
                 !sql.Contains("Outcome", StringComparison.Ordinal) &&
                 !sql.Contains("SourceSystem", StringComparison.Ordinal));
@@ -407,6 +467,90 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         {
             release.TrySetResult();
         }
+    }
+
+    [Fact]
+    public async Task A_batch_submission_eventually_runs_despite_a_new_immediate_submission_at_every_slot_release()
+    {
+        var clock = new StepClock();
+        using var release = new SemaphoreSlim(0);
+        await using var backend = await FakeBackend.StartAsync(async _ =>
+        {
+            await release.WaitAsync(TestCancellation);
+            return (200, Completion);
+        });
+        await using var api = Start(backend).WithWebHostBuilder(builder => builder
+            .ConfigureServices(services => services.AddSingleton<TimeProvider>(clock))
+            .ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Routing:Observation:PollIntervalMs"] = "100"
+            })));
+        using var client = api.CreateClient();
+        var started = new List<Task<HttpResponseMessage>>();
+        try
+        {
+            started.Add(Complete(client, "initial", cancellationToken: TestCancellation));
+            await backend.NextAsync();
+            var batchBody = Body.Replace("Hello", "waiting-batch", StringComparison.Ordinal);
+            started.Add(Complete(client, "waiting-batch", cancellationToken: TestCancellation, body: batchBody, expectedLatency: "batch"));
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'waiting-batch' AND "Status" = 'Queued' """, 1);
+            var overtaken = 0;
+            var batchRan = false;
+            for (var step = 0; step < 12; step++)
+            {
+                clock.Advance(TimeSpan.FromSeconds(8));
+                var label = $"new-immediate-{step}";
+                started.Add(Complete(client, label, cancellationToken: TestCancellation, expectedLatency: "immediate"));
+                await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, 2);
+                release.Release();
+                var call = await backend.NextAsync();
+                if (call.Body.Contains("waiting-batch", StringComparison.Ordinal))
+                {
+                    batchRan = true;
+                    break;
+                }
+                overtaken++;
+            }
+            overtaken.Should().BeGreaterThan(0);
+            batchRan.Should().BeTrue();
+        }
+        finally
+        {
+            release.Release(started.Count + 1);
+        }
+        foreach (var completion in started)
+        {
+            using var response = await completion;
+            response.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+    }
+
+    [Fact]
+    public async Task A_finished_HTTP_call_releases_capacity_while_its_outcome_commit_is_still_pending()
+    {
+        var paused = new PauseDispatchCommit(DispatchStatus.Succeeded);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend, paused);
+        using var client = api.CreateClient();
+        var first = Complete(client, "pending-outcome", cancellationToken: TestCancellation);
+        try
+        {
+            await paused.Started.Task.WaitAsync(Deadline, TestCancellation);
+            using var second = await Complete(client, "free-slot", cancellationToken: TestCancellation)
+                .WaitAsync(TimeSpan.FromSeconds(4), TestCancellation);
+            second.StatusCode.Should().Be(HttpStatusCode.OK);
+            backend.CallCount.Should().Be(2);
+            first.IsCompleted.Should().BeFalse();
+            (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Started' """)).Should().Be(1);
+        }
+        finally
+        {
+            paused.Resume.TrySetResult();
+        }
+
+        using var result = await first;
+        result.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Succeeded' """)).Should().Be(2);
     }
 
     [Fact]
@@ -437,7 +581,10 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
                 })));
         using var client = api.CreateClient();
         var observations = api.Services.GetRequiredService<DispatchObservations>();
-        observations.Publish(new Dictionary<DispatchPair, DispatchObservation>());
+        observations.Publish(new Dictionary<DispatchPair, DispatchObservation>
+        {
+            [new DispatchPair("SECONDARY", "LOCAL")] = new(AvailableSlots: 0)
+        });
         var active = Complete(client, "active", cancellationToken: TestCancellation);
         await primary.NextAsync();
 
@@ -672,9 +819,33 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     }
 
     [Fact]
+    public async Task Shutdown_cancels_the_selected_payload_read_and_releases_the_waiter()
+    {
+        var paused = new PausePayloadRead();
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend, paused);
+        using var client = api.CreateClient();
+        var pending = Complete(client, "shutdown-during-read", cancellationToken: TestCancellation);
+        try
+        {
+            await paused.Started.Task.WaitAsync(Deadline, TestCancellation);
+            api.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+            using var result = await pending;
+            result.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            (await ReadErrorCode(result)).Should().Be("router_stopping");
+            await api.DisposeAsync().AsTask().WaitAsync(Deadline, TestCancellation);
+            backend.CallCount.Should().Be(0);
+        }
+        finally
+        {
+            paused.Resume.TrySetResult();
+        }
+    }
+
+    [Fact]
     public async Task Abandonment_waiting_on_the_claim_lock_interrupts_the_just_committed_attempt()
     {
-        var beforeCommit = new PauseClaimCommit();
+        var beforeCommit = new PauseDispatchCommit(DispatchStatus.Started);
         await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
         await using var api = Start(backend, beforeCommit);
         using var client = api.CreateClient();
@@ -1006,8 +1177,9 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         }
     }
 
-    private sealed class PauseClaimCommit : DbTransactionInterceptor
+    private sealed class PauseDispatchCommit(DispatchStatus status) : DbTransactionInterceptor
     {
+        private int paused;
         public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -1015,13 +1187,23 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
             DbTransaction transaction, TransactionEventData eventData, InterceptionResult result,
             CancellationToken cancellationToken = default)
         {
-            if (eventData.Context!.ChangeTracker.Entries<DispatchAttempt>().Any(entry => entry.Entity.Status == DispatchStatus.Started))
+            if (eventData.Context!.ChangeTracker.Entries<DispatchAttempt>().Any(entry => entry.Entity.Status == status) &&
+                Interlocked.Exchange(ref paused, 1) == 0)
             {
                 Started.TrySetResult();
                 await Resume.Task.WaitAsync(Deadline, cancellationToken);
             }
             return result;
         }
+    }
+
+    private sealed class StepClock : TimeProvider
+    {
+        private long ticks = DateTimeOffset.UtcNow.UtcTicks;
+
+        public override DateTimeOffset GetUtcNow() => new(Interlocked.Read(ref ticks), TimeSpan.Zero);
+
+        public void Advance(TimeSpan interval) => Interlocked.Add(ref ticks, interval.Ticks);
     }
 
     private sealed class LoseAdmissionAcknowledgment : DbTransactionInterceptor
