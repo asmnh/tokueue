@@ -34,6 +34,65 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 
     [Fact]
+    public async Task Async_admission_is_denied_by_default_without_writing_a_submission_or_delivery()
+    {
+        await using var api = Start(configureCallbacks: false);
+        using var client = api.CreateClient();
+
+        using var response = await SubmitAsync(client);
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ReadJson(response)).GetProperty("error").GetProperty("code").GetString().Should().Be("callback_not_allowed");
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" """)).Should().Be(0);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "CallbackDeliveries" """)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Persisted_callback_policy_replaces_runtime_policy_without_deleting_old_deliveries()
+    {
+        await using (var original = Start())
+        {
+            using var client = original.CreateClient();
+            using var accepted = await SubmitAsync(client);
+            accepted.StatusCode.Should().Be(HttpStatusCode.Created);
+        }
+
+        await Execute("""
+            INSERT INTO "RoutingOverrides" ("Key", "Value") VALUES
+                ('Callbacks:Destinations:default:Enabled', 'false'),
+                ('Callbacks:Destinations:new:Url', 'http://127.0.0.1:8123/delivery'),
+                ('Callbacks:Destinations:new:Addresses', '127.0.0.0/8');
+            """);
+        await using var restarted = Start();
+        using var next = restarted.CreateClient();
+        using var rejected = await SubmitAsync(next);
+        using var acceptedAfterRestart = await Submit(next, BasicBody, BootstrapKey,
+            ("X-Async", "true"), ("X-CallbackUrl", "http://127.0.0.1:8123/delivery"));
+
+        rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        acceptedAfterRestart.StatusCode.Should().Be(HttpStatusCode.Created);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "CallbackDeliveries" """)).Should().Be(2);
+
+        var policy = restarted.Services.GetRequiredService<Tokueue.Api.CallbackDestinationPolicy>();
+        policy.Allows("https://callbacks.example").Should().BeFalse();
+        policy.Allows("http://127.0.0.1:8123/delivery").Should().BeTrue();
+        restarted.Services.GetRequiredService<Tokueue.Api.CallbackTransport>().Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task A_well_formed_callback_with_a_different_query_is_rejected_without_leaking_it()
+    {
+        await using var api = Start();
+        using var client = api.CreateClient();
+        using var response = await Submit(client, BasicBody, BootstrapKey,
+            ("X-Async", "true"), ("X-CallbackUrl", "https://callbacks.example/receive?q=should-not-leak"));
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync(TestCancellation)).Should().NotContain("should-not-leak");
+        (await Scalar<long>("""SELECT COUNT(*) FROM "CallbackDeliveries" """)).Should().Be(0);
+    }
+
+    [Fact]
     public async Task Valid_async_request_commits_the_payload_and_destination_and_rejects_an_invalid_key()
     {
         await using var api = Start();
@@ -672,8 +731,10 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     }
 
     private WebApplicationFactory<Program> Start(
-        string? key = BootstrapKey,
-        params (string Key, string Value)[] settings) =>
+        string? key = BootstrapKey, params (string Key, string Value)[] settings) => Start(true, key, settings);
+
+    private WebApplicationFactory<Program> Start(
+        bool configureCallbacks, string? key = BootstrapKey, params (string Key, string Value)[] settings) =>
         new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             // Admission and recovery tests need durable queued work and no downstream execution.
@@ -688,6 +749,18 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             if (key is not null)
             {
                 builder.UseSetting("Bootstrap:ApiKey", key);
+            }
+
+            if (configureCallbacks)
+            {
+                builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                    new Dictionary<string, string?>
+                    {
+                        ["Callbacks:Destinations:default:Url"] = "https://callbacks.example",
+                        ["Callbacks:Destinations:default:Addresses"] = "127.0.0.1",
+                        ["Callbacks:Destinations:query:Url"] = "https://callbacks.example/receive?q=1",
+                        ["Callbacks:Destinations:query:Addresses"] = "127.0.0.1"
+                    }));
             }
 
             foreach (var (name, value) in settings)

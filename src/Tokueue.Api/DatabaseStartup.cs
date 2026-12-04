@@ -6,9 +6,10 @@ namespace Tokueue.Api;
 
 internal static class DatabaseStartup
 {
-    public static async Task<RoutingConfiguration> InitializeAsync(
+    public static async Task<(RoutingConfiguration Routing, CallbackDestinationPolicy Callbacks)> InitializeAsync(
         IDbContextFactory<TokueueDbContext> factory,
         IConfigurationSection routingSettings,
+        IConfigurationSection callbackSettings,
         string? bootstrapVerifier,
         Guid instanceId,
         ILogger logger,
@@ -19,7 +20,10 @@ internal static class DatabaseStartup
 
         var overrides = await database.RoutingOverrides.AsNoTracking().ToDictionaryAsync(
             setting => setting.Key, setting => setting.Value, cancellationToken);
-        var routing = RoutingConfiguration.Load(routingSettings, overrides);
+        static bool IsCallback(KeyValuePair<string, string> option) =>
+            option.Key.StartsWith("Callbacks:", StringComparison.OrdinalIgnoreCase);
+        var routing = RoutingConfiguration.Load(routingSettings, overrides.Where(option => !IsCallback(option)));
+        var callbacks = CallbackDestinationPolicy.Load(callbackSettings, overrides.Where(IsCallback));
 
         await using var transaction = await database.Database.BeginTransactionAsync(cancellationToken);
         var now = DateTimeOffset.UtcNow;
@@ -49,6 +53,6 @@ internal static class DatabaseStartup
         await transaction.CommitAsync(cancellationToken);
         logger.LogInformation("Router instance {RouterInstanceId} initialized and abandoned {AbandonedCount} synchronous submissions",
             instanceId, abandoned);
-        return routing;
+        return (routing, callbacks);
     }
 }

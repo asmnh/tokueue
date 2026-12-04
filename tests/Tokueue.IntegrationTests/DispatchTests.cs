@@ -1037,7 +1037,9 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
                 new Dictionary<string, string?>
                 {
                     ["Routing:Nodes:local:BaseUrl"] = backend.Address,
-                    ["Routing:Models:local:BackendModel"] = "backend-model"
+                    ["Routing:Models:local:BackendModel"] = "backend-model",
+                    ["Callbacks:Destinations:integration:Url"] = "https://callbacks.example",
+                    ["Callbacks:Destinations:integration:Addresses"] = "127.0.0.1"
                 }));
 
             if (interceptor is not null)

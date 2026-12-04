@@ -18,7 +18,7 @@ Start with `POST /v1/chat/completions`. Preserve the supported OpenAI request fi
 | Body `prompt_cache_key` | Record the standard OpenAI cache hint. Milestone 3 uses it for affinity scoped to the caller and compatible model, and treats a miss as a normal request. `X-Oneshot` takes precedence. Omit `X-CacheId` for this contract. |
 | `X-Capabilities` | Comma-separated required tags such as `vision,tool_use`. Trim and deduplicate. A candidate must satisfy **all** tags and the capabilities implied by the supported payload features. |
 | `X-SourceSystem` | Record the supplied source ID, falling back to `User-Agent` when absent or blank. Record an unknown source if both are absent. Use it for attribution only. |
-| `X-Async`, `X-CallbackUrl` | Default to synchronous execution. With `X-Async: true`, require a valid callback destination and return `201 Created` with `{"submission_id":"…"}` only after the submission and destination commit. Reject invalid combinations before creating work. Milestone 4 adds execution, destination policy and delivery. |
+| `X-Async`, `X-CallbackUrl` | Default to synchronous execution. With `X-Async: true`, require an exact configured callback URL with approved destination addresses. Return `201 Created` with `{"submission_id":"…"}` only after the submission and destination commit. Reject invalid or unconfigured destinations before creating work. Milestone 4 adds asynchronous execution and delivery. |
 
 OpenAI defines `prompt_cache_key` as a cache optimization hint. It fits the scheduling use case. An opaque, router-issued handle that restores a particular backend KV slot would be a separate feature with its own lifetime and ownership rules. Each request still carries the context required for a cold run. [OpenAI Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
 
@@ -83,3 +83,7 @@ Add a periodic, batched purge of fulfilled submissions and stored asynchronous r
 Milestone 4 is next, followed by streaming, telemetry and retention work in milestone 5. Apply the repository's TDD and full unit coverage requirements throughout, with PostgreSQL Testcontainers for persistence and restart tests. Keep real-model smoke tests separate from routine PR CI so contributors can run the suite without inference hardware.
 
 Future operational endpoints and a dashboard can expose queue age, node health and residency, dispatch history and callback backlog from the same recorded state. Their API and UI design are deferred.
+
+Encrypt stored LLM requests and results at rest as future work beyond the numbered milestones.
+
+Evaluate moving all dispatch tracking into process memory as future work beyond the numbered milestones.
