@@ -107,6 +107,18 @@ dotnet tool restore
 dotnet ef migrations add MigrationName --project src/Tokueue.Data.Postgres --startup-project src/Tokueue.Api
 ```
 
+### llama.cpp machine observations
+
+The machine client targets llama.cpp build 12977. It discovers fixed-model and router servers through `/props` and `/models`, then observes loaded children through `/slots`. Router child probes disable autoload. Disabled or incomplete slot data leaves the busy count unknown. Sleeping children supply context and slot limits through `/props` and wake on a chat request. Frequent slot probes on an awake child can delay its idle sleep. The adapter is available through the host's HTTP client registration. The allocator will consume its observations in a later milestone 3 change. [llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/blob/1579b0254/tools/server/README.md)
+
+For managed residency, dedicate the router's inference traffic and model controls to Tokueue, keep all running models visible in its inventory, and start it with `--no-models-autoload --models-memory-margin 0`. The client checks the instance limit before loading and confirms fresh idle slots or sleeping status before unloading. These checks rely on the caller serializing model controls and coordinating dispatch reservations on each physical node. The server exposes per-model memory estimates when its own automatic memory eviction is enabled. Managed residency uses configured capacity because these estimates describe individual models and their device allocations.
+
+Router inventories can include a child preset and template for each model. The machine client caps each buffered catalog, properties, slot, or control reply at 32 MiB before parsing JSON, including chunked replies. An oversized reply makes the probe unavailable.
+
+`Routing:Downloads:Enabled` defaults to `false`. Start a managed router serving GGUFs already on disk with `--offline` so its effective child presets advertise offline mode. For example, `llama-server --host 127.0.0.1 --port 8081 --models-dir /srv/ggufs --models-max 1 --no-models-autoload --models-memory-margin 0 --offline --slots`. Leave Docker Hub model configuration out of the router command, presets, inherited `LLAMA_ARG_DOCKER_REPO`, and llama.cpp system config. On this build the Docker Hub resolver can contact the network before the offline download check. If the machine itself must have no network egress for model downloads, enforce that at the llama.cpp host or container.
+
+Setting `Routing__Downloads__Enabled=true` or persisting `Routing:Downloads:Enabled=true` allows an explicit Tokueue load of an already registered model whose llama.cpp preset can fetch files. Chat requests disable llama.cpp autoload in either mode. Inventory may still report downloads started externally. Tokueue has no endpoint for adding models to the llama.cpp catalog or starting its standalone downloads. [Pinned llama.cpp model loading source](https://github.com/ggml-org/llama.cpp/blob/1579b0254/common/arg.cpp)
+
 ## Container
 
 CI builds and tests pull requests. A passing build on `main` publishes `ghcr.io/asmnh/tokueue` with `latest` and `sha-<full-commit>` tags. To smoke-test the current checkout, build a local image as shown below. The container listens on port 8080.

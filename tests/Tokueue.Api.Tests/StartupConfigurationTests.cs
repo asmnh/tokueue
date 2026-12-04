@@ -32,6 +32,27 @@ public sealed class StartupConfigurationTests
         routing.Groups["vision"].CapabilityTags.Should().Equal(Capability.Vision, Capability.Parse("OCR:v2"));
     }
 
+    [Theory]
+    [InlineData(null, null, false)]
+    [InlineData("true", null, true)]
+    [InlineData("true", "false", false)]
+    [InlineData("false", "true", true)]
+    public void Downloads_are_off_by_default_and_follow_runtime_and_persisted_precedence(
+        string? runtime, string? persisted, bool enabled)
+    {
+        var configuration = Defaults();
+        if (runtime is not null)
+        {
+            configuration["Routing:Downloads:Enabled"] = runtime;
+        }
+        KeyValuePair<string, string>[] overrides = persisted is null ? [] :
+            [new("ROUTING:DOWNLOADS:ENABLED", persisted)];
+
+        var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), overrides);
+
+        routing.AllowModelDownloads.Should().Be(enabled);
+    }
+
     [Fact]
     public void Configuration_layers_match_routing_identifiers_without_regard_to_key_casing()
     {
@@ -56,6 +77,10 @@ public sealed class StartupConfigurationTests
 
     [Theory]
     [InlineData("""{"Routing":"invalid"}""", "Routing")]
+    [InlineData("""{"Routing":{"Downloads":"true"}}""", "Routing:Downloads")]
+    [InlineData("""{"Routing":{"Downloads":{"Enabled":"maybe"}}}""", "Routing:Downloads:Enabled")]
+    [InlineData("""{"Routing":{"Downloads":{"Enabled":{"nested":"true"}}}}""", "Routing:Downloads:Enabled")]
+    [InlineData("""{"Routing":{"Downloads":{"Typo":true}}}""", "Routing:Downloads:Typo")]
     [InlineData("""{"Routing":{"Nodez":{}}}""", "Routing:Nodez")]
     [InlineData("""{"Routing":{"Nodes":{"local":"invalid"}}}""", "Routing:Nodes:local")]
     [InlineData("""{"Routing":{"Nodes":{"extra":{}}}}""", "Routing:Nodes:extra")]

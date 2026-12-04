@@ -25,9 +25,10 @@ public sealed class LlamaCppClientTests
         """, false);
 
     [Theory]
-    [InlineData("http://machine.example", "/v1/chat/completions")]
-    [InlineData("https://machine.example/gateway", "/gateway/v1/chat/completions")]
-    [InlineData("https://machine.example/gateway/", "/gateway/v1/chat/completions")]
+    [InlineData("http://machine.example", "/v1/chat/completions?autoload=0")]
+    [InlineData("https://machine.example/gateway", "/gateway/v1/chat/completions?autoload=0")]
+    [InlineData("https://machine.example/gateway/", "/gateway/v1/chat/completions?autoload=0")]
+    [InlineData("https://machine.example/gateway/?network=a%26b&autoload=1&%61utoload=1&AUTOLOAD=1", "/gateway/v1/chat/completions?network=a%26b&autoload=0")]
     public async Task Posts_safe_chat_options_to_the_configured_backend_and_preserves_the_result(
         string baseUrl, string expectedPath)
     {

@@ -13,6 +13,10 @@ public sealed record RoutingConfiguration(
     IReadOnlyDictionary<string, RoutingModel> Models,
     IReadOnlyDictionary<string, ModelGroup> Groups)
 {
+    private const string DownloadsEnabledKey = "Routing:Downloads:Enabled";
+
+    public bool AllowModelDownloads { get; init; }
+
     private static readonly FrozenDictionary<string, FrozenSet<string>> Fields =
         new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
         {
@@ -30,12 +34,11 @@ public sealed record RoutingConfiguration(
         foreach (var (key, value) in overrides)
         {
             var path = key.Split(':');
-            if (path.Length != 4
-                || !path[0].Equals("Routing", StringComparison.OrdinalIgnoreCase)
-                || !AdmissionValidation.IsIdentifier(path[2])
-                || !Fields.TryGetValue(path[1], out var fields)
-                || !fields.Contains(path[3])
-                || !overriddenKeys.Add(key))
+            var validPath = key.Equals(DownloadsEnabledKey, StringComparison.OrdinalIgnoreCase) ||
+                (path.Length == 4 && path[0].Equals("Routing", StringComparison.OrdinalIgnoreCase) &&
+                 AdmissionValidation.IsIdentifier(path[2]) &&
+                 Fields.TryGetValue(path[1], out var fields) && fields.Contains(path[3]));
+            if (!validPath || !overriddenKeys.Add(key))
             {
                 throw new InvalidOperationException($"Invalid or duplicate routing override '{key}'.");
             }
@@ -54,7 +57,11 @@ public sealed record RoutingConfiguration(
             .Where(IsEnabled)
             .ToFrozenDictionary(group => group.Key, group => ReadGroup(group, models), StringComparer.OrdinalIgnoreCase);
 
-        return new RoutingConfiguration(nodes, models, groups);
+        var downloads = effective.GetSection(DownloadsEnabledKey);
+        return new RoutingConfiguration(nodes, models, groups)
+        {
+            AllowModelDownloads = ReadBoolean(downloads, defaultValue: false)
+        };
     }
 
     public IReadOnlyList<DispatchTarget> EnumerateTargets(string modelGroup, IReadOnlyList<Capability> requiredCapabilities)
@@ -86,6 +93,20 @@ public sealed record RoutingConfiguration(
         var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         foreach (var collection in routing.GetChildren())
         {
+            if (collection.Key.Equals("Downloads", StringComparison.OrdinalIgnoreCase) && collection.Value is null)
+            {
+                foreach (var field in collection.GetChildren())
+                {
+                    if (!field.Key.Equals("Enabled", StringComparison.OrdinalIgnoreCase) ||
+                        field.Value is null || field.GetChildren().Any())
+                    {
+                        throw Invalid(field, "use the scalar Enabled setting");
+                    }
+                    values.Add(field.Path, field.Value);
+                }
+                continue;
+            }
+
             if (!Fields.TryGetValue(collection.Key, out var fields) || collection.Value is not null)
             {
                 throw Invalid(collection, "use a known routing collection containing entries");
@@ -134,11 +155,14 @@ public sealed record RoutingConfiguration(
         return new RoutingModel(backendModel, nodeIds, ReadCapabilities(section, "Capabilities"));
     }
 
-    private static bool IsEnabled(IConfigurationSection section) => section["Enabled"] switch
+    private static bool IsEnabled(IConfigurationSection section) =>
+        ReadBoolean(section.GetSection("Enabled"), defaultValue: true);
+
+    private static bool ReadBoolean(IConfigurationSection section, bool defaultValue) => section.Value switch
     {
-        null => true,
+        null => defaultValue,
         var setting when bool.TryParse(setting, out var enabled) => enabled,
-        _ => throw Invalid(section, "Enabled must be true or false")
+        _ => throw Invalid(section, "must be true or false")
     };
 
     private static ModelGroup ReadGroup(IConfigurationSection section, IReadOnlyDictionary<string, RoutingModel> models)
