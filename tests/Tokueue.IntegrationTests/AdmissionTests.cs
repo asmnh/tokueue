@@ -17,6 +17,7 @@ using Npgsql;
 using Testcontainers.PostgreSql;
 using Tokueue.Core;
 using Tokueue.Data.Postgres;
+using Tokueue.Scheduler;
 using Xunit;
 
 namespace Tokueue.IntegrationTests;
@@ -675,6 +676,11 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         params (string Key, string Value)[] settings) =>
         new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
+            // Admission and recovery tests need durable queued work and no downstream execution.
+            // DispatchTests exercise the production host with its execution service enabled.
+            builder.ConfigureServices(services =>
+                services.Remove(services.Single(service => service.ImplementationType == typeof(SynchronousDispatch))));
+            builder.UseUrls("http://127.0.0.1:0");
             builder.UseSetting("ConnectionStrings:Postgres", connectionString);
             if (key is not null)
             {
@@ -749,7 +755,8 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
             DbCommand command, CommandEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.Contains("FROM unnest", StringComparison.Ordinal))
+            if (command.CommandText.Contains("UPDATE \"Submissions\" AS s", StringComparison.Ordinal) &&
+                command.CommandText.Contains("FROM unnest", StringComparison.Ordinal))
             {
                 Started.TrySetResult();
                 await Release.Task;

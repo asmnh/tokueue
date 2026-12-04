@@ -1,6 +1,6 @@
 # Tokueue
 
-Tokueue is an OpenAI-compatible LLM proxy in development for heterogeneous inference machines in a homelab. Milestone 1 admits chat completion requests and recovers durable work on startup. Tokueue runs as a single instance, with ephemeral state in memory and durable state in PostgreSQL.
+Tokueue is an OpenAI-compatible LLM proxy for homelab inference machines. Milestone 2 runs non-streaming Chat Completions through llama.cpp, one synchronous request at a time. Tokueue runs as a single instance, with in-memory HTTP waiters and durable state in PostgreSQL.
 
 The [development roadmap](ROADMAP.md) covers the submission contract, scheduler, callback delivery and acceptance tests.
 
@@ -17,31 +17,78 @@ The [development roadmap](ROADMAP.md) covers the submission contract, scheduler,
 
 ## Develop
 
-Install the .NET SDK specified in `global.json` and start a Docker-compatible engine. From the repository root, run `dotnet test Tokueue.slnx`. Each source project has a matching xUnit v3 unit test project. The integration suite uses PostgreSQL Testcontainers to exercise migrations, admission, client disconnects, and durable recovery across restarts.
+Install the .NET SDK specified in `global.json` and start a Docker-compatible engine. From the repository root, run `dotnet test Tokueue.slnx`. Each source project has a matching xUnit v3 unit test project. The integration suite uses PostgreSQL Testcontainers and a deterministic inference backend to exercise startup, admission, dispatch, failure, disconnects, and restart recovery.
 
-To run the API, use an existing PostgreSQL database and a role with schema migration privileges. Set the connection string in `src/Tokueue.Api/appsettings.Development.json` for local development or supply it through the environment. Keep passwords outside version control.
+## Run a local completion
+
+Start a fixed-model llama.cpp server with a chat-capable GGUF already on disk. This example targets llama.cpp build 12977 and uses a text-only SmolLM2 model. [llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/blob/1579b0254/tools/server/README.md)
+
+```sh
+llama-server --model ./models/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+  --alias tokueue-smoke --parallel 1 --host 127.0.0.1 --port 8081
+```
+
+In another terminal, run Tokueue with an existing PostgreSQL database and a role with schema migration privileges. The default `local` node already points to port 8081. `BackendModel` must match the alias passed to llama.cpp.
 
 ```sh
 export ConnectionStrings__Postgres='Host=localhost;Database=tokueue;Username=tokueue;Password=YOUR_PASSWORD'
 export Bootstrap__ApiKey='YOUR_HIGH_ENTROPY_BEARER_TOKEN'
-dotnet run --project src/Tokueue.Api
+export Routing__Models__local__BackendModel='tokueue-smoke'
+dotnet run --project src/Tokueue.Api -- --urls http://127.0.0.1:8080
 ```
 
-On first initialization, supply one high-entropy bearer token in `Bootstrap__ApiKey` or the path to a mounted secret in `Bootstrap__ApiKeyFile`. Tokueue stores its SHA-256 verifier and records that initialization took place. Keep the token for clients. Later starts can omit both bootstrap settings. Each admission checks its key in PostgreSQL. Multiple active keys can coexist and each submission records its originating key ID. Setting `"RevokedAt"` on a key row in `"ApiKeys"` rejects new requests using that key immediately, even while the router is running. Startup will never reseed the revoked bootstrap key. Startup applies pending migrations before accepting traffic.
+In a Python environment with the OpenAI client installed, use the same bearer token and request the public alias `default`. The client prints the model's response, finish reason, and token usage.
 
-### Admission
+```sh
+export TOKUEUE_API_KEY='YOUR_HIGH_ENTROPY_BEARER_TOKEN'
+python - <<'PY'
+import os
+from openai import OpenAI
 
-Send `POST /v1/chat/completions` with `Authorization: Bearer …`, an application/json body, a configured `model` alias, and a nonempty `messages` array. The default configuration includes the alias `default`. Admission accepts text messages, image URL parts in user messages, and function tools and tool calls. It adds `vision` or `tool_use` to the required capabilities when the payload uses those features. Generation settings such as `temperature` and `response_format` are stored with the original JSON for validation and execution by a backend in a later milestone. The [submission contract](ROADMAP.md#submission-contract) describes the routing and attribution headers supported at admission.
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.environ["TOKUEUE_API_KEY"], max_retries=0)
+completion = client.chat.completions.create(
+    model="default",
+    messages=[{"role": "user", "content": "What is 2 + 2? Answer briefly."}],
+    temperature=0,
+    max_completion_tokens=16,
+)
+choice = completion.choices[0]
+print(choice.message.content, choice.finish_reason, completion.usage)
+PY
+```
 
-- With `X-Async: true`, provide an absolute HTTP or HTTPS `X-CallbackUrl` without credentials or a fragment. After committing the request and its destination together, the API returns `201 Created` with `{"submission_id":"…"}`. Asynchronous work survives restart. Callback execution and destination policy arrive in a later milestone.
-- Synchronous admissions remain queued and wait on the connection. A client disconnect releases the HTTP request and records its queued submission for abandonment. A single worker batches these updates and retries failed batches while PostgreSQL is unavailable. It preserves the disconnect time when the database recovers. Shutdown gives the worker a short drain. In-flight database commands that have yet to observe cancellation remain subject to the host's shutdown deadline. Startup abandons outstanding synchronous work from a previous instance and commits submission and dispatch-attempt recovery together before accepting traffic. Inference execution begins in milestone 2.
-- Streaming, audio, legacy function calling, and web search return `unsupported_option`. Invalid requests use the OpenAI error envelope. The API adds a new `X-Request-Id` to every response and records it alongside the submission ID and accepting router instance ID.
+On first initialization, supply one high-entropy bearer token in `Bootstrap__ApiKey` or the path to a mounted secret in `Bootstrap__ApiKeyFile`. Tokueue stores its SHA-256 verifier and records that initialization took place. Keep the token for clients. Later starts can omit both bootstrap settings. Each admission checks its key in PostgreSQL. Multiple active keys can coexist and each submission records its originating key ID. Setting `"RevokedAt"` on a key row in `"ApiKeys"` rejects new requests using that key immediately, even while the router is running. The initialization record prevents a revoked bootstrap key from being seeded again. Startup applies pending migrations before accepting traffic.
 
-### Routing configuration
+## Chat Completions contract
+
+Send `POST /v1/chat/completions` with `Authorization: Bearer …`, a JSON body, a configured `model` alias, and a nonempty `messages` array. Tokueue translates the requested alias to the configured backend model at dispatch. The response preserves the backend payload, including its `model`, choices, finish reasons and usage. Valid backend API errors retain their status and error envelope. Unreachable or invalid backends return an OpenAI-shaped `502`. Backend timeouts return `504`.
+
+The backend HTTP call uses the standard `HttpClient` timeout of 100 seconds starting at dispatch and buffers replies up to 32 MiB. [.NET timeout reference](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.timeout?view=net-11.0)
+
+| Request options | Synchronous behavior |
+| --- | --- |
+| `messages` | Accepts text, inline base64 image data in user `image_url` parts, and function tool calls and results. Image and tool inputs require eligible models with `vision` and `tool_use`, respectively. |
+| `max_completion_tokens`, `max_tokens` | Sends llama.cpp's `max_tokens`. A non-null `max_completion_tokens` takes precedence. |
+| `temperature`, `top_p`, `n`, `stop`, `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias`, `logprobs`, `top_logprobs`, `response_format`, `reasoning_effort` | Forwards these options to llama.cpp for validation and execution. Availability depends on the backend, resident model and chat template. |
+| `tools`, `tool_choice`, `parallel_tool_calls` | Forwards function tools and tool options to eligible models. |
+| `stream` | Accepts omission, `false` and `null`. |
+| `prompt_cache_key`, `X-Oneshot` | Records the affinity hint for future scheduling. `X-Oneshot: true` discards the hint and sends llama.cpp `cache_prompt: false`, a request to skip KV cache reuse. KV retention follows llama.cpp's server policy. |
+
+Streaming, remote image URLs, and unsupported non-null options return `unsupported_option`. This includes audio, legacy function calling, web search, and llama.cpp-specific overrides. Errors use the OpenAI envelope. The API adds a new `X-Request-Id` to every response. See the [submission contract](ROADMAP.md#submission-contract) for other routing and attribution headers.
+
+### Execution and recovery
+
+- The oldest queued synchronous submission with a live HTTP waiter gets the next slot. Tokueue commits a dispatch attempt before contacting llama.cpp, then commits the outcome before replying. Dispatch records store the start time and inference duration. Dispatch logs include queue wait and inference duration alongside the request, submission, router instance and attempt IDs.
+- Disconnecting releases the waiter and propagates cancellation to any active backend HTTP call. PostgreSQL records the abandonment when available. A late outcome cannot reopen an abandoned submission. During a transient storage failure, Tokueue retries the database operation with the same attempt and result. The backend call runs once for that attempt.
+- Startup marks outstanding synchronous submissions from earlier router instances abandoned and their active attempts interrupted before accepting traffic. With `X-Async: true` and an absolute HTTP or HTTPS `X-CallbackUrl` without credentials or a fragment, the API commits the submission and callback destination and returns `201 Created` with `{"submission_id":"…"}`. This stages work durably. Asynchronous inference and callback delivery arrive in milestone 4.
+
+## Routing configuration
 
 Tokueue validates the effective routing configuration on startup. File defaults come first, followed by ASP.NET runtime configuration (environment variables and command-line overrides), then persisted values from `"RoutingOverrides"`. Unknown routing fields and malformed setting structures prevent startup across all three layers, including inside disabled groups. A disabled group can be staged without valid membership. The PostgreSQL connection and bootstrap settings come directly from ASP.NET configuration. Restart the router to activate changed settings.
 
-`Routing:Nodes:<id>:BaseUrl` takes an HTTP or HTTPS URL. `Routing:Models:<id>` accepts `BackendModel`, `Nodes` and optional `Capabilities`. `Routing:Groups:<alias>` accepts exactly one of `Models` for explicit membership and `CapabilityTags` to select models that have all the listed tags. Each list uses comma-separated values. An override replaces the entire list, and an empty value clears it. Node and model IDs and aliases are case-insensitive. Backend model names and capability tags retain their original case.
+`Routing:Nodes:<id>:BaseUrl` takes an absolute HTTP or HTTPS server URL without credentials or a fragment. Tokueue appends `/v1/chat/completions` to its path. `Routing:Models:<id>` accepts `BackendModel`, `Nodes` and optional `Capabilities`. `Routing:Groups:<alias>` accepts exactly one of `Models` for explicit membership and `CapabilityTags` to select models that have all the listed tags. Each list uses comma-separated values. An override replaces the entire list, and an empty value clears it. Node and model IDs and aliases are case-insensitive. Backend model names and capability tags retain their original case.
+
+Synchronous dispatch selects an eligible `X-SpecificModel` in the group when available. Otherwise, it takes the first eligible model in the configured list, or by model ID for a capability group, and uses that model's first node. A request with no eligible model returns `model_not_eligible` at admission. `X-ExpectedLatency` and `prompt_cache_key` are recorded for later milestones. Health checks, backend failover, and model residency management arrive in milestone 3.
 
 For example, set `Routing__Nodes__local__BaseUrl` in the environment to change the default node's server address. The following persisted override disables the default alias, including when a runtime setting enables it.
 
@@ -60,9 +107,19 @@ dotnet ef migrations add MigrationName --project src/Tokueue.Data.Postgres --sta
 
 ## Container
 
-CI builds and tests pull requests. A passing build on `main` publishes `ghcr.io/asmnh/tokueue` with `latest` and `sha-<full-commit>` tags. The container listens on port 8080. Set `ConnectionStrings__Postgres` to a connection string with a database hostname reachable from the container. For a fresh database, set `Bootstrap__ApiKey` or mount a readable secret and point `Bootstrap__ApiKeyFile` at its path inside the container.
+CI builds and tests pull requests. A passing build on `main` publishes `ghcr.io/asmnh/tokueue` with `latest` and `sha-<full-commit>` tags. To smoke-test the current checkout, build a local image as shown below. The container listens on port 8080.
+
+Use PostgreSQL and llama.cpp hostnames reachable from the container, such as service names on a shared Docker network or LAN hostnames. Start llama.cpp with the same fixed model and alias as in the local example, and bind it to an interface reachable from the container. For a fresh database, supply the bootstrap key or mount a readable secret and point `Bootstrap__ApiKeyFile` at its path inside the container. Replace the example hostnames and credentials before running the commands.
 
 ```sh
-docker run --rm -p 8080:8080 \
-  -e ConnectionStrings__Postgres -e Bootstrap__ApiKey ghcr.io/asmnh/tokueue:latest
+export ConnectionStrings__Postgres='Host=postgres.lan;Database=tokueue;Username=tokueue;Password=YOUR_PASSWORD'
+export Bootstrap__ApiKey='YOUR_HIGH_ENTROPY_BEARER_TOKEN'
+export Routing__Nodes__local__BaseUrl='http://llama.lan:8081'
+export Routing__Models__local__BackendModel='tokueue-smoke'
+docker build -t tokueue:dev .
+docker run --rm -p 127.0.0.1:8080:8080 \
+  -e ConnectionStrings__Postgres -e Bootstrap__ApiKey \
+  -e Routing__Nodes__local__BaseUrl -e Routing__Models__local__BackendModel tokueue:dev
 ```
+
+Use the same OpenAI client command in [Run a local completion](#run-a-local-completion).

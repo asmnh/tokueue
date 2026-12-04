@@ -2,6 +2,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Tokueue.Api;
 using Tokueue.Data.Postgres;
+using Tokueue.InferenceClient;
+using Tokueue.LlamaCppInference;
+using Tokueue.Scheduler;
 
 var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("Postgres");
@@ -17,6 +20,10 @@ builder.Services.AddSingleton(services => new SynchronousAbandonment(
     instanceId,
     services.GetRequiredService<ILogger<SynchronousAbandonment>>()));
 builder.Services.AddHostedService(services => services.GetRequiredService<SynchronousAbandonment>());
+builder.Services.AddSingleton(new SynchronousScheduler(instanceId));
+builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
+    .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+builder.Services.AddHostedService<SynchronousDispatch>();
 
 var app = builder.Build();
 var routing = await DatabaseStartup.InitializeAsync(
@@ -37,8 +44,8 @@ app.Use((context, next) =>
 
 app.MapPost("/v1/chat/completions",
     (HttpContext context, IDbContextFactory<TokueueDbContext> database, ILogger<AdmissionEndpoint> logger,
-        SynchronousAbandonment abandonment) =>
-        AdmissionEndpoint.HandleAsync(context, database, logger, instanceId, routing, abandonment, app.Lifetime.ApplicationStopping));
+        SynchronousAbandonment abandonment, SynchronousScheduler scheduler) =>
+        AdmissionEndpoint.HandleAsync(context, database, logger, instanceId, routing, abandonment, scheduler, app.Lifetime.ApplicationStopping));
 
 await app.RunAsync();
 

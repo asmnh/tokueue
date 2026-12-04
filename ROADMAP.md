@@ -2,7 +2,7 @@
 
 The first usable release should let an OpenAI client submit a chat completion to a model group, wait while Tokueue finds eligible hardware, and receive the backend result. A caller that opts into asynchronous execution should be able to disconnect after acceptance and receive the result by callback, even across a router restart.
 
-The .NET solution, container image and CI are in place. Milestone 1 implements request admission, PostgreSQL migrations at startup, and durable recovery. Milestone 2 is next and will complete one non-streaming chat completion through a configured model alias and one llama.cpp machine. Keep that path working while adding routing choices and delivery modes.
+The .NET solution, container image and CI are in place. Milestone 1 implements request admission, PostgreSQL migrations at startup, and durable recovery. Milestone 2 adds non-streaming synchronous completions through a configured model alias and one llama.cpp slot. Keep that path working while adding routing choices and delivery modes. [Current contract and setup](README.md#chat-completions-contract)
 
 ## Submission contract
 
@@ -13,12 +13,12 @@ Start with `POST /v1/chat/completions`. Preserve the supported OpenAI request fi
 | `Authorization: Bearer …` | Authenticate every inference request against PostgreSQL. All valid keys see the same models and scheduling policy. Keep key format open. |
 | Body `model` | Public group identifier. A group can name concrete models explicitly or select models by capability tags. For example, a configured `vision` group can select any model tagged `vision`. Resolve group membership before considering preferences. |
 | `X-SpecificModel` | Prefer this concrete model when eligible and accessible. Allow fallback within the requested group. |
-| `X-ExpectedLatency` | Accept exactly five classes in descending urgency: `immediate`, `conversation`, `reactive_job`, `background`, and `batch`. Default to `conversation` when omitted. These classes guide scheduling and do not promise a deadline. |
-| `X-Oneshot` | Boolean, default false. When true, skip cache affinity, discard any follow-up routing association, and request no KV retention where the adapter supports it. The model may stay loaded for other requests. |
-| Body `prompt_cache_key` | Use the standard OpenAI field for a client-supplied affinity hint. Scope it to the caller and compatible model, and treat a miss as a normal request. `X-Oneshot` takes precedence. Omit `X-CacheId` for this contract. |
+| `X-ExpectedLatency` | Accept exactly five classes in descending urgency, `immediate`, `conversation`, `reactive_job`, `background`, and `batch`. Default to `conversation` when omitted. Milestone 3 uses these classes for scheduling priority. |
+| `X-Oneshot` | Boolean, default false. When true, discard the affinity hint and request that the adapter skip KV cache reuse and avoid retaining KV where supported. The model may stay loaded for other requests. Milestone 2 sends llama.cpp `cache_prompt: false` to skip reuse. |
+| Body `prompt_cache_key` | Record the standard OpenAI cache hint. Milestone 3 uses it for affinity scoped to the caller and compatible model, and treats a miss as a normal request. `X-Oneshot` takes precedence. Omit `X-CacheId` for this contract. |
 | `X-Capabilities` | Comma-separated required tags such as `vision,tool_use`. Trim and deduplicate. A candidate must satisfy **all** tags and the capabilities implied by the supported payload features. |
 | `X-SourceSystem` | Record the supplied source ID, falling back to `User-Agent` when absent or blank. Record an unknown source if both are absent. Use it for attribution only. |
-| `X-Async`, `X-CallbackUrl` | Default to synchronous execution. With `X-Async: true`, require a valid callback destination and return `201 Created` with `{"submission_id":"…"}` only after the submission and destination commit. Reject invalid combinations before creating work. |
+| `X-Async`, `X-CallbackUrl` | Default to synchronous execution. With `X-Async: true`, require a valid callback destination and return `201 Created` with `{"submission_id":"…"}` only after the submission and destination commit. Reject invalid combinations before creating work. Milestone 4 adds execution, destination policy and delivery. |
 
 OpenAI defines `prompt_cache_key` as a cache optimization hint. It fits the scheduling use case. An opaque, router-issued handle that restores a particular backend KV slot would be a separate feature with its own lifetime and ownership rules. Each request still carries the context required for a cold run. [OpenAI Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
 
@@ -36,11 +36,11 @@ Load node, model and alias defaults from configuration files. Define precedence 
 
 ### 2. Complete one synchronous request on llama.cpp
 
-Define the smallest backend contract needed in `InferenceClient` and implement it in `LlamaCppInference`. Introduce the singleton scheduler with one eligible pair and one available slot. Persist the submission, wake the scheduler after commit, record a dispatch attempt, call the backend, persist its outcome, then signal the HTTP waiter. Keep the HTTP handler cancellation-aware without holding a database transaction or connection while waiting. Register the waiter before work becomes dispatchable, or recheck durable completion after registration.
+The `InferenceClient` contract and `LlamaCppInference` adapter exchange non-streaming OpenAI Chat Completions. The singleton scheduler selects a configured eligible model and node and runs one synchronous dispatch at a time in admission order. It registers the waiter before the submission commit, wakes after commit, and commits the attempt before calling the backend. The HTTP handler releases its database context before waiting. The scheduler commits the result before signaling the waiter, and retries transient database writes using the same attempt and result.
 
-On client disconnect, release the waiter, cancel queued synchronous work, and propagate cancellation to an active backend call when supported. A disconnect can leave a submission durably queued until PostgreSQL recovers. Before claiming synchronous work, confirm that its waiter is live and coordinate the claim with disconnect handling. A late result must not reopen an abandoned submission. Once an asynchronous submission commits, the accepting HTTP connection has no role in its lifetime.
+On disconnect, Tokueue releases the waiter, propagates cancellation to any active backend call, and schedules durable abandonment. During a PostgreSQL outage, a disconnected request can remain queued in storage until abandonment commits. The dispatcher checks the live waiter before claiming queued work, and late results cannot reopen the abandoned submission. A restart interrupts any unfinished synchronous attempts and abandons their submissions before accepting traffic. Asynchronous admissions remain queued durably for milestone 4.
 
-**Acceptance.** A standard Chat Completions client receives one response through Tokueue from a real llama.cpp server. In CI, a deterministic backend double exercises immediate completion, backend failure and disconnects before and during dispatch. A restart during an active synchronous call leaves no orphaned waiter or runnable submission. Capture queue wait and inference duration on this first path.
+**Acceptance.** Run the [local completion smoke test](README.md#run-a-local-completion) to receive a real llama.cpp response through Tokueue with a standard Chat Completions client. The automated integration suite uses a deterministic backend and real PostgreSQL to exercise immediate completion, backend failure, disconnects before and during dispatch, and restart during an active call. Dispatch logs record queue wait and inference duration.
 
 ### 3. Schedule across machines and manage model residency
 

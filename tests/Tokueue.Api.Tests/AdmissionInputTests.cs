@@ -197,6 +197,35 @@ public sealed class AdmissionInputTests
             """).RequiredCapabilities.Should().Equal(Capability.Vision);
     }
 
+    [Fact]
+    public void Inline_images_and_supported_generation_fields_can_execute_synchronously()
+    {
+        using var body = JsonDocument.Parse("""
+            {"model":"default","temperature":0.2,"max_completion_tokens":64,"stream_options":null,
+             "messages":[{"role":"user","content":[
+                {"type":"text","text":"Describe this"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}
+             ]}]}
+            """);
+        AdmissionInput.ValidateForExecution(body.RootElement);
+    }
+
+    [Theory]
+    [InlineData("data:image/;base64,AAAA")]
+    [InlineData("data:image/png;base64,")]
+    [InlineData("data:image/png,AAAA")]
+    public void Non_inline_image_inputs_cannot_execute(string url)
+    {
+        using var body = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            model = "default",
+            messages = new[] { new { role = "user", content = new[] { new { type = "image_url", image_url = new { url } } } } }
+        }));
+        var error = Assert.Throws<AdmissionException>(() => AdmissionInput.ValidateForExecution(body.RootElement));
+        error.Code.Should().Be("unsupported_option");
+        error.Parameter.Should().Be("messages");
+    }
+
     private static AdmissionInput Parse(string body, params (string Name, string Value)[] input)
     {
         using var document = JsonDocument.Parse(body);

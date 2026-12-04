@@ -1,0 +1,190 @@
+using System.Text;
+using System.Text.Json;
+using Tokueue.InferenceClient;
+
+namespace Tokueue.LlamaCppInference;
+
+public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
+{
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly JsonDocumentOptions JsonOptions = new() { AllowDuplicateProperties = false };
+
+    public async Task<InferenceResponse> CompleteChatAsync(InferenceRequest request, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string payload;
+        try
+        {
+            using var body = JsonDocument.Parse(request.Body, JsonOptions);
+            if (body.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return InvalidStoredRequest();
+            }
+            payload = BuildPayload(request, body.RootElement);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return InvalidStoredRequest();
+        }
+
+        var endpoint = new UriBuilder(request.BaseUrl)
+        {
+            Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions"
+        }.Uri;
+        using var outgoing = new HttpRequestMessage(HttpMethod.Post, endpoint)
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json")
+        };
+
+        try
+        {
+            using var response = await client.SendAsync(outgoing, cancellationToken);
+            var bytes = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            return ReadResponse((int)response.StatusCode, bytes);
+        }
+        catch (HttpRequestException)
+        {
+            return InferenceResponse.Error(502, "backend_unavailable", "Could not reach the inference backend.");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return InferenceResponse.Error(504, "backend_timeout", "The inference backend timed out.");
+        }
+    }
+
+    private static string BuildPayload(InferenceRequest request, JsonElement body)
+    {
+        var payload = new Dictionary<string, object>
+        {
+            ["model"] = request.Model,
+            ["stream"] = false
+        };
+        foreach (var property in body.EnumerateObject())
+        {
+            if (OpenAiChatOptions.IsForwarded(property.Name))
+            {
+                payload.Add(property.Name, property.Value);
+            }
+        }
+
+        if (NonNullProperty(body, "max_completion_tokens", out var limit) ||
+            NonNullProperty(body, "max_tokens", out limit))
+        {
+            payload.Add("max_tokens", limit);
+        }
+        if (request.OneShot)
+        {
+            payload.Add("cache_prompt", false);
+        }
+        return JsonSerializer.Serialize(payload);
+    }
+
+    private static bool NonNullProperty(JsonElement body, string name, out JsonElement property) =>
+        body.TryGetProperty(name, out property) && property.ValueKind != JsonValueKind.Null;
+
+    private static InferenceResponse ReadResponse(int statusCode, byte[] bytes)
+    {
+        try
+        {
+            var json = StrictUtf8.GetString(bytes);
+            using var body = JsonDocument.Parse(json, JsonOptions);
+            var validEnvelope = statusCode is >= 200 and < 300
+                ? IsCompletion(body.RootElement)
+                : statusCode is >= 400 and < 600 && IsError(body.RootElement);
+            return validEnvelope && HasStorableText(body.RootElement)
+                ? new InferenceResponse(statusCode, json)
+                : InvalidBackendResponse();
+        }
+        catch (Exception error) when (error is JsonException or DecoderFallbackException or InvalidOperationException)
+        {
+            return InvalidBackendResponse();
+        }
+    }
+
+    private static bool IsCompletion(JsonElement body) =>
+        body.ValueKind == JsonValueKind.Object &&
+        ReadString(body, "object") == "chat.completion" &&
+        ReadString(body, "id") is { Length: > 0 } && ReadString(body, "model") is { Length: > 0 } &&
+        body.TryGetProperty("created", out var created) && created.ValueKind == JsonValueKind.Number &&
+        created.TryGetInt64(out var createdAt) && createdAt >= 0 &&
+        body.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array &&
+        choices.GetArrayLength() > 0 && choices.EnumerateArray().All(IsChoice);
+
+    private static bool IsChoice(JsonElement choice)
+    {
+        if (choice.ValueKind != JsonValueKind.Object ||
+            !choice.TryGetProperty("index", out var index) || index.ValueKind != JsonValueKind.Number ||
+            !index.TryGetInt32(out var position) || position < 0 ||
+            !choice.TryGetProperty("message", out var message) || message.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        var reason = ReadString(choice, "finish_reason");
+        return reason is "stop" or "length" or "tool_calls" or "content_filter" &&
+            IsAssistantMessage(message, reason);
+    }
+
+    private static bool IsAssistantMessage(JsonElement message, string finishReason)
+    {
+        if (ReadString(message, "role") != "assistant")
+        {
+            return false;
+        }
+
+        message.TryGetProperty("content", out var content);
+        message.TryGetProperty("refusal", out var refusal);
+        message.TryGetProperty("tool_calls", out var calls);
+        var validToolArray = calls.ValueKind == JsonValueKind.Array && calls.EnumerateArray().All(IsFunctionCall);
+        if (!IsOptionalText(content) || !IsOptionalText(refusal) ||
+            (calls.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null) && !validToolArray))
+        {
+            return false;
+        }
+
+        var hasToolCalls = validToolArray && calls.GetArrayLength() > 0;
+        return finishReason == "tool_calls"
+            ? hasToolCalls
+            : content.ValueKind == JsonValueKind.String || refusal.ValueKind == JsonValueKind.String ||
+              hasToolCalls || finishReason == "content_filter";
+    }
+
+    private static bool IsOptionalText(JsonElement value) =>
+        value.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.String;
+
+    private static bool IsFunctionCall(JsonElement call) =>
+        call.ValueKind == JsonValueKind.Object &&
+        ReadString(call, "type") == "function" && ReadString(call, "id") is { Length: > 0 } &&
+        call.TryGetProperty("function", out var function) && function.ValueKind == JsonValueKind.Object &&
+        ReadString(function, "name") is { Length: > 0 } && ReadString(function, "arguments") is not null;
+
+    private static bool IsError(JsonElement body) =>
+        body.ValueKind == JsonValueKind.Object &&
+        body.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object &&
+        ReadString(error, "message") is not null && ReadString(error, "type") is not null;
+
+    private static string? ReadString(JsonElement body, string property) =>
+        body.TryGetProperty(property, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    // PostgreSQL jsonb rejects NUL and invalid surrogate pairs in decoded JSON strings.
+    // JsonDocument delays unescaping until text is read.
+    private static bool HasStorableText(JsonElement element) =>
+        element.ValueKind switch
+        {
+            JsonValueKind.Object => element.EnumerateObject().All(property =>
+                !property.Name.Contains('\0') && HasStorableText(property.Value)),
+            JsonValueKind.Array => element.EnumerateArray().All(HasStorableText),
+            JsonValueKind.String => !element.GetString()!.Contains('\0'),
+            _ => true
+        };
+
+    private static InferenceResponse InvalidStoredRequest() =>
+        InferenceResponse.Error(500, "invalid_stored_request", "The stored inference request could not be dispatched.");
+
+    private static InferenceResponse InvalidBackendResponse() =>
+        InferenceResponse.Error(502, "invalid_backend_response", "The inference backend returned an invalid response.");
+}

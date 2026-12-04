@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Tokueue.Core;
+using Tokueue.InferenceClient;
 
 namespace Tokueue.Api;
 
@@ -79,6 +80,42 @@ public sealed record AdmissionInput(
             capabilities.Distinct().ToArray(),
             source.Length == 0 ? "unknown" : source,
             ReadCallback(headers));
+    }
+
+    public static void ValidateForExecution(JsonElement body)
+    {
+        foreach (var option in body.EnumerateObject())
+        {
+            if (option.Value.ValueKind != JsonValueKind.Null && !OpenAiChatOptions.IsSupported(option.Name))
+            {
+                throw Unsupported(option.Name);
+            }
+        }
+
+        foreach (var message in body.GetProperty("messages").EnumerateArray())
+        {
+            if (!message.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array)
+            {
+                continue;
+            }
+
+            foreach (var part in content.EnumerateArray())
+            {
+                if (StringValue(part, "type") == "image_url")
+                {
+                    var url = StringValue(part.GetProperty("image_url"), "url")!;
+                    const string prefix = "data:image/";
+                    const string separator = ";base64,";
+                    var split = url.IndexOf(separator, StringComparison.Ordinal);
+                    if (!url.StartsWith(prefix, StringComparison.Ordinal) ||
+                        split <= prefix.Length || split + separator.Length == url.Length)
+                    {
+                        throw new AdmissionException(
+                            "unsupported_option", "Synchronous image inputs must use inline base64 image data.", "messages");
+                    }
+                }
+            }
+        }
     }
 
     private static string? ReadCallback(IHeaderDictionary headers)

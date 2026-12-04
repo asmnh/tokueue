@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using Tokueue.Core;
+using Tokueue.Scheduler;
 
 namespace Tokueue.Api;
 
@@ -54,6 +55,27 @@ public sealed record RoutingConfiguration(
             .ToFrozenDictionary(group => group.Key, group => ReadGroup(group, models), StringComparer.OrdinalIgnoreCase);
 
         return new RoutingConfiguration(nodes, models, groups);
+    }
+
+    public DispatchTarget? Resolve(AdmissionInput input)
+    {
+        var group = Groups[input.ModelGroup];
+        IEnumerable<string> members = group.Models.Count > 0
+            ? group.Models
+            : Models.Keys.Order(StringComparer.OrdinalIgnoreCase);
+        var eligible = members.Where(id =>
+            group.CapabilityTags.All(Models[id].Capabilities.Contains) &&
+            input.RequiredCapabilities.All(Models[id].Capabilities.Contains));
+        var selected = eligible.FirstOrDefault(id => id.Equals(input.SpecificModel, StringComparison.OrdinalIgnoreCase))
+            ?? eligible.FirstOrDefault();
+        if (selected is null)
+        {
+            return null;
+        }
+
+        var model = Models[selected];
+        var node = model.Nodes[0];
+        return new DispatchTarget(node, selected, Nodes[node].BaseUrl, model.BackendModel);
     }
 
     private static Dictionary<string, string?> ReadSettings(IConfigurationSection routing)

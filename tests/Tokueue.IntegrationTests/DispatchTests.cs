@@ -1,0 +1,777 @@
+using System.Collections.Concurrent;
+using System.Data.Common;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using AwesomeAssertions;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Tokueue.Core;
+using Tokueue.Data.Postgres;
+using Tokueue.InferenceClient;
+using Tokueue.Scheduler;
+using Xunit;
+
+namespace Tokueue.IntegrationTests;
+
+public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>, IAsyncLifetime
+{
+    private const string Key = "dispatch-test-key";
+    private const string Body = """
+        {"model":"default","messages":[{"role":"user","content":"Hello"}],"max_tokens":12,"temperature":0.2}
+        """;
+    private const string Completion = """
+        {"id":"fake-completion","object":"chat.completion","created":42,"model":"backend-model",
+         "choices":[{"index":0,"message":{"role":"assistant","content":"Hello back"},"finish_reason":"stop"}],
+         "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+        """;
+    private static CancellationToken TestCancellation => TestContext.Current.CancellationToken;
+    private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(8);
+    private string connectionString = null!;
+
+    public async ValueTask InitializeAsync() => connectionString = await postgres.CreateDatabaseAsync(TestCancellation);
+    public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+    [Fact]
+    public async Task Immediate_completion_preserves_the_OpenAI_payload_and_is_committed_before_the_HTTP_reply()
+    {
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+        using var response = await Complete(client, cancellationToken: TestCancellation);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        var body = await response.Content.ReadAsStringAsync(TestCancellation);
+        using var expected = JsonDocument.Parse(Completion);
+        using var actual = JsonDocument.Parse(body);
+        JsonElement.DeepEquals(expected.RootElement, actual.RootElement).Should().BeTrue();
+        var requestId = Guid.Parse(response.Headers.GetValues("X-Request-Id").Single());
+
+        var call = await backend.NextAsync();
+        call.Authorization.Should().BeEmpty();
+        using var sent = JsonDocument.Parse(call.Body);
+        sent.RootElement.GetProperty("model").GetString().Should().Be("backend-model");
+        sent.RootElement.GetProperty("max_tokens").GetInt32().Should().Be(12);
+        sent.RootElement.GetProperty("temperature").GetDouble().Should().Be(0.2);
+
+        (await Scalar<long>(
+            """
+            SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+            WHERE s."RequestId" = @id AND s."Status" = 'Succeeded' AND a."Status" = 'Succeeded'
+                AND a."ExecutingInstanceId" = s."AcceptingInstanceId" AND a."ModelId" = 'local' AND a."NodeId" = 'local'
+                AND a."StartedAt" >= s."AcceptedAt" AND a."CompletedAt" = s."CompletedAt"
+                AND a."InferenceDuration" >= interval '0 seconds' AND a."ResponseStatusCode" = 200 AND s."NextAttemptAt" IS NULL
+                AND s."Outcome" = @outcome::jsonb AND a."Outcome" = s."Outcome"
+            """, requestId, Completion)).Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Backend_error_is_persisted_and_does_not_hold_the_slot()
+    {
+        const string backendError = """{"error":{"message":"Unsupported grammar","type":"invalid_request_error","code":"grammar_error","param":"response_format"}}""";
+        var requests = 0;
+        await using var backend = await FakeBackend.StartAsync(_ =>
+            Task.FromResult(Interlocked.Increment(ref requests) == 1 ? (422, backendError) : (200, Completion)));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+        using var failed = await Complete(client, cancellationToken: TestCancellation);
+        failed.StatusCode.Should().Be(HttpStatusCode.UnprocessableEntity);
+        (await failed.Content.ReadAsStringAsync(TestCancellation)).Should().Be(backendError);
+        (await Scalar<long>(
+            """
+            SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+            WHERE s."Status" = 'Failed' AND a."Status" = 'Failed' AND a."ResponseStatusCode" = 422 AND s."Outcome" = @outcome::jsonb AND a."Outcome" = s."Outcome"
+            """, outcome: backendError)).Should().Be(1);
+        using var recovered = await Complete(client, cancellationToken: TestCancellation);
+        recovered.StatusCode.Should().Be(HttpStatusCode.OK);
+        backend.CallCount.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task Invalid_JSONB_number_is_saved_as_a_gateway_error_and_releases_the_slot_without_redispatching()
+    {
+        var requests = 0;
+        var oversizedNumber = Completion[..^1] + ",\"extra_stats\":{\"ratio\":1e200000}}";
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult(
+            Interlocked.Increment(ref requests) == 1 ? (200, oversizedNumber) : (200, Completion)));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+
+        using var invalid = await Complete(client, cancellationToken: TestCancellation);
+        invalid.StatusCode.Should().Be(HttpStatusCode.BadGateway);
+        (await ReadErrorCode(invalid)).Should().Be("invalid_backend_response");
+        (await Scalar<long>(
+            """
+            SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+            WHERE s."Status" = 'Failed' AND a."Status" = 'Failed' AND a."ResponseStatusCode" = 502
+                AND s."Outcome"->'error'->>'code' = 'invalid_backend_response' AND a."Outcome" = s."Outcome"
+            """)).Should().Be(1);
+
+        using var valid = await Complete(client, cancellationToken: TestCancellation);
+        valid.StatusCode.Should().Be(HttpStatusCode.OK);
+        backend.CallCount.Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"grammar":"unsafe backend option"}""", "unsupported_option")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"file:///tmp/image.png"}}]}]}""", "unsupported_option")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://images.example/file"}}]}]}""", "unsupported_option")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}""", "model_not_eligible")]
+    public async Task Unsafe_options_and_ineligible_requests_never_create_synchronous_work(string body, string code)
+    {
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+
+        using var rejected = await Complete(client, cancellationToken: TestCancellation, body: body);
+        rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await ReadErrorCode(rejected)).Should().Be(code);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" """)).Should().Be(0);
+        backend.CallCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Queued_disconnect_during_an_outage_never_dispatches_after_the_slot_and_database_recover()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var backend = await FakeBackend.StartAsync(async _ =>
+        {
+            await release.Task.WaitAsync(Deadline, TestCancellation);
+            return (200, Completion);
+        });
+        using var logs = new DispatchLogs();
+        await using var api = Start(backend).WithWebHostBuilder(builder => builder.ConfigureLogging(logging => logging.AddProvider(logs)));
+        using var client = api.CreateClient();
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+        var first = Complete(client, "first", cancellationToken: TestCancellation);
+        await backend.NextAsync();
+        try
+        {
+            var cancelled = Complete(client, "cancelled", cancellationToken: disconnect.Token);
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'cancelled' AND "Status" = 'Queued' """, 1);
+            var second = Complete(client, "second", cancellationToken: TestCancellation);
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'second' AND "Status" = 'Queued' """, 1);
+            var third = Complete(client, "third", cancellationToken: TestCancellation);
+            using var durable = await Complete(client, "async", asynchronous: true, cancellationToken: TestCancellation);
+            durable.StatusCode.Should().Be(HttpStatusCode.Created);
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Synchronous' AND "Status" = 'Queued' """, 3);
+            backend.CallCount.Should().Be(1);
+            await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
+            try
+            {
+                await disconnect.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelled);
+                await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains("Unable to abandon"))));
+                release.TrySetResult();
+                await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains("Dispatch storage failed"))));
+                backend.CallCount.Should().Be(1);
+            }
+            finally
+            {
+                await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
+            }
+
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'cancelled' AND "Status" = 'Abandoned' """, 1);
+            using var firstResponse = await first;
+            using var secondResponse = await second;
+            using var thirdResponse = await third;
+            firstResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+            secondResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+            thirdResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+            backend.CallCount.Should().Be(3);
+            (await Scalar<bool>(
+                """
+                SELECT
+                    (SELECT a."StartedAt" FROM "DispatchAttempts" a JOIN "Submissions" s ON a."SubmissionId" = s."Id"
+                        WHERE s."SourceSystem" = 'second')
+                    <
+                    (SELECT a."StartedAt" FROM "DispatchAttempts" a JOIN "Submissions" s ON a."SubmissionId" = s."Id"
+                        WHERE s."SourceSystem" = 'third')
+                """)).Should().BeTrue();
+            (await Scalar<long>(
+                """
+                SELECT COUNT(*) FROM "DispatchAttempts" a JOIN "Submissions" s ON a."SubmissionId" = s."Id"
+                WHERE s."SourceSystem" IN ('cancelled', 'async')
+                """)).Should().Be(0);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task Disconnect_cancels_the_upstream_request_and_durable_abandonment_wins_over_a_late_result()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var backend = await FakeBackend.StartAsync(async _ =>
+        {
+            await release.Task.WaitAsync(Deadline, TestCancellation);
+            return (200, Completion);
+        });
+        await using var api = Start(backend);
+        api.UseKestrel();
+        using var client = api.CreateClient();
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+        var pending = Complete(client, cancellationToken: disconnect.Token);
+        var call = await backend.NextAsync();
+        try
+        {
+            await disconnect.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            await WaitForCancellation(call.Aborted);
+            await Observe("""
+                SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+                WHERE s."Status" = 'Abandoned' AND a."Status" = 'Interrupted'
+                """, 1);
+            release.TrySetResult();
+            using var next = await Complete(client, cancellationToken: TestCancellation);
+            next.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await Scalar<long>(
+                """
+                SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+                WHERE s."Status" = 'Abandoned' AND a."Status" = 'Interrupted' AND s."Outcome" IS NULL AND a."Outcome" IS NULL
+                """)).Should().Be(1);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task Result_waits_for_PostgreSQL_to_recover_without_redispatching()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var backend = await FakeBackend.StartAsync(async _ =>
+        {
+            await release.Task.WaitAsync(Deadline, TestCancellation);
+            return (200, Completion);
+        });
+        using var logs = new DispatchLogs();
+        await using var api = Start(backend).WithWebHostBuilder(builder => builder.ConfigureLogging(logging => logging.AddProvider(logs)));
+        using var client = api.CreateClient();
+        var pending = Complete(client, cancellationToken: TestCancellation);
+        await backend.NextAsync();
+
+        await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
+        try
+        {
+            release.TrySetResult();
+            await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains("Dispatch storage failed"))));
+            pending.IsCompleted.Should().BeFalse();
+            backend.CallCount.Should().Be(1);
+        }
+        finally
+        {
+            await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
+        }
+        using var response = await pending;
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        backend.CallCount.Should().Be(1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Succeeded' """)).Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(DispatchStatus.Started)]
+    [InlineData(DispatchStatus.Succeeded)]
+    public async Task Lost_commit_acknowledgment_rechecks_the_same_attempt_without_redispatching(DispatchStatus status)
+    {
+        var interceptor = new LoseDispatchCommitAcknowledgment(status);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend, interceptor);
+        using var client = api.CreateClient();
+        using var response = await Complete(client, cancellationToken: TestCancellation);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        interceptor.Triggered.Should().BeTrue();
+        backend.CallCount.Should().Be(1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Succeeded' """)).Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(DispatchStatus.Started)]
+    [InlineData(DispatchStatus.Succeeded)]
+    public async Task Disconnect_during_a_database_write_releases_the_client_and_abandons_without_committing_a_late_result(
+        DispatchStatus? inProgress)
+    {
+        var paused = new PauseSave(inProgress);
+        var capture = new CaptureRequestCancellation();
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend, paused).WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IStartupFilter>(capture)));
+        api.UseKestrel();
+        using var client = api.CreateClient();
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+
+        var pending = Complete(client, cancellationToken: disconnect.Token);
+        await paused.Started.Task.WaitAsync(Deadline, TestCancellation);
+        try
+        {
+            if (inProgress is null)
+            {
+                (await Scalar<bool>(
+                    "SELECT pg_try_advisory_xact_lock(hashtextextended(@id::uuid::text, 0))",
+                    paused.AdmissionId!.Value)).Should().BeFalse();
+            }
+
+            await disconnect.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            await WaitForCancellation(await capture.Token.Task.WaitAsync(Deadline, TestCancellation));
+        }
+        finally
+        {
+            paused.Resume.TrySetResult();
+        }
+
+        await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' AND "Outcome" IS NULL """, 1);
+        var reachedBackend = inProgress == DispatchStatus.Succeeded;
+        backend.CallCount.Should().Be(reachedBackend ? 1 : 0);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(reachedBackend ? 1 : 0);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Interrupted' """)).Should().Be(reachedBackend ? 1 : 0);
+    }
+
+    [Fact]
+    public async Task Abandonment_waiting_on_the_claim_lock_interrupts_the_just_committed_attempt()
+    {
+        var beforeCommit = new PauseClaimCommit();
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend, beforeCommit);
+        using var client = api.CreateClient();
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+
+        var pending = Complete(client, cancellationToken: disconnect.Token);
+        await beforeCommit.Started.Task.WaitAsync(Deadline, TestCancellation);
+        try
+        {
+            await disconnect.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            await Observe("""
+                SELECT COUNT(*) FROM pg_stat_activity
+                WHERE datname = current_database() AND wait_event_type = 'Lock'
+                    AND query LIKE '%UPDATE "Submissions" AS s%' AND query LIKE '%FROM unnest%'
+                """, 1);
+        }
+        finally
+        {
+            beforeCommit.Resume.TrySetResult();
+        }
+
+        await Observe("""
+            SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON s."Id" = a."SubmissionId"
+            WHERE s."Status" = 'Abandoned' AND a."Status" = 'Interrupted' AND s."CompletedAt" = a."CompletedAt"
+            """, 1);
+        backend.CallCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Abandonment_waits_for_an_unresolved_admission_transaction_before_reconciling_a_late_insert()
+    {
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+        var id = Guid.NewGuid();
+        var instanceId = api.Services.GetRequiredService<SynchronousScheduler>().InstanceId;
+        await using var committing = new NpgsqlConnection(connectionString);
+        await committing.OpenAsync(TestCancellation);
+        await using var transaction = await committing.BeginTransactionAsync(TestCancellation);
+        await using (var pauseAdmission = new NpgsqlCommand(
+            "SELECT pg_advisory_xact_lock(hashtextextended(@id::uuid::text, 0))", committing, transaction))
+        {
+            pauseAdmission.Parameters.AddWithValue("id", id);
+            await pauseAdmission.ExecuteNonQueryAsync(TestCancellation);
+        }
+
+        await using var store = await api.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>()
+            .CreateDbContextAsync(TestCancellation);
+        var recover = SubmissionStore.AbandonDisconnectedAsync(store, instanceId, [(id, DateTimeOffset.UtcNow)], TestCancellation);
+        await Observe("""
+            SELECT COUNT(*) FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%pg_advisory_xact_lock%'
+            """, 1);
+
+        await using (var admit = new NpgsqlCommand(
+            """
+            INSERT INTO "Submissions" (
+                "Id", "RequestId", "AcceptingInstanceId", "ApiKeyId", "Mode", "Status", "ModelGroup", "ExpectedLatency",
+                "OneShot", "RequiredCapabilities", "SourceSystem", "RequestBody", "AcceptedAt", "NextAttemptAt"
+            )
+            SELECT @id, gen_random_uuid(), @instance, "Id", 'Synchronous', 'Queued', 'default', 'Conversation',
+                false, ARRAY[]::text[], 'late-commit', @body, now(), now()
+            FROM "ApiKeys"
+            """, committing, transaction))
+        {
+            admit.Parameters.AddWithValue("id", id);
+            admit.Parameters.AddWithValue("instance", instanceId);
+            admit.Parameters.AddWithValue("body", Body);
+            await admit.ExecuteNonQueryAsync(TestCancellation);
+        }
+        await transaction.CommitAsync(TestCancellation);
+        await recover.WaitAsync(Deadline, TestCancellation);
+
+        (await Scalar<long>(
+            """
+            SELECT COUNT(*) FROM "Submissions" WHERE "Id" = @id AND "Status" = 'Abandoned' AND "NextAttemptAt" IS NULL
+            """, id)).Should().Be(1);
+        backend.CallCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task An_admission_with_a_lost_acknowledgment_is_abandoned_without_calling_the_backend()
+    {
+        var lostAcknowledgment = new LoseAdmissionAcknowledgment();
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend, lostAcknowledgment);
+        using var client = api.CreateClient();
+
+        using var response = await Complete(client, cancellationToken: TestCancellation);
+        response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+        await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' """, 1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(0);
+        backend.CallCount.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task Unexpected_adapter_exception_is_a_durable_gateway_error()
+    {
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend).WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IInferenceClient>(new CrashingAdapter())));
+        using var client = api.CreateClient();
+        using var response = await Complete(client, cancellationToken: TestCancellation);
+        response.StatusCode.Should().Be(HttpStatusCode.BadGateway);
+        (await ReadErrorCode(response)).Should().Be("backend_unavailable");
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Failed' AND "ResponseStatusCode" = 502 """))
+            .Should().Be(1);
+    }
+
+    [Fact]
+    public async Task A_result_returned_by_an_adapter_that_ignores_cancellation_does_not_finish_the_cancelled_submission()
+    {
+        var adapter = new UncooperativeAdapter();
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend).WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IInferenceClient>(adapter)));
+        using var client = api.CreateClient();
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+        var pending = Complete(client, cancellationToken: disconnect.Token);
+
+        try
+        {
+            await adapter.Started.Task.WaitAsync(Deadline, TestCancellation);
+            await disconnect.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            await Observe("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Interrupted' """, 1);
+        }
+        finally
+        {
+            adapter.Release.TrySetResult();
+        }
+
+        using var next = await Complete(client, cancellationToken: TestCancellation);
+        next.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' AND "Outcome" IS NULL """))
+            .Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Restart_during_active_inference_interrupts_the_attempt_without_redispatching()
+    {
+        await using var backend = await FakeBackend.StartAsync(async call =>
+        {
+            await WaitForCancellation(call.Aborted);
+            return (200, Completion);
+        });
+
+        await using (var api = Start(backend))
+        {
+            api.UseKestrel();
+            using var client = api.CreateClient();
+            var pending = Complete(client, cancellationToken: TestCancellation);
+            var call = await backend.NextAsync();
+            await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
+            try
+            {
+                api.Services.GetRequiredService<IHostApplicationLifetime>().StopApplication();
+                using var response = await pending;
+                response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+                await WaitForCancellation(call.Aborted);
+                await api.DisposeAsync().AsTask().WaitAsync(Deadline, TestCancellation);
+            }
+            finally
+            {
+                await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
+            }
+        }
+
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Started' """)).Should().Be(1);
+        await using var restarted = Start(backend);
+        using var restartedClient = restarted.CreateClient();
+        (await Scalar<long>(
+            """
+            SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+            WHERE s."Status" = 'Abandoned' AND a."Status" = 'Interrupted'
+            """)).Should().Be(1);
+        backend.CallCount.Should().Be(1);
+    }
+
+    private WebApplicationFactory<Program> Start(FakeBackend backend, IInterceptor? interceptor = null) =>
+        new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
+        {
+            // The deferred host can start before WebApplicationFactory configures the bound port.
+            builder.UseUrls("http://127.0.0.1:0");
+            builder.UseSetting("ConnectionStrings:Postgres", connectionString);
+            builder.UseSetting("Bootstrap:ApiKey", Key);
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["Routing:Nodes:local:BaseUrl"] = backend.Address,
+                    ["Routing:Models:local:BackendModel"] = "backend-model"
+                }));
+
+            if (interceptor is not null)
+            {
+                builder.ConfigureServices(services =>
+                    services.ConfigureDbContext<TokueueDbContext>(options => options.AddInterceptors(interceptor)));
+            }
+        });
+
+    private static async Task<HttpResponseMessage> Complete(
+        HttpClient client, string source = "integration", bool asynchronous = false,
+        CancellationToken cancellationToken = default, string body = Body)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, TestCancellation);
+        deadline.CancelAfter(Deadline);
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/v1/chat/completions")
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json")
+        };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Key);
+        request.Headers.Add("X-SourceSystem", source);
+        if (asynchronous)
+        {
+            request.Headers.Add("X-Async", "true");
+            request.Headers.Add("X-CallbackUrl", "https://callbacks.example");
+        }
+        return await client.SendAsync(request, deadline.Token);
+    }
+
+    private static async Task<string?> ReadErrorCode(HttpResponseMessage response)
+    {
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestCancellation));
+        return body.RootElement.GetProperty("error").GetProperty("code").GetString();
+    }
+
+    private async Task<T> Scalar<T>(string sql, Guid? id = null, string? outcome = null)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(TestCancellation);
+        await using var command = new NpgsqlCommand(sql, connection);
+        if (id.HasValue)
+        {
+            command.Parameters.AddWithValue("id", id.Value);
+        }
+        if (outcome is not null)
+        {
+            command.Parameters.AddWithValue("outcome", outcome);
+        }
+        return (T)(await command.ExecuteScalarAsync(TestCancellation))!;
+    }
+
+    private Task Observe(string sql, long expected) => Observe(async () => await Scalar<long>(sql) == expected);
+
+    private static async Task Observe(Func<Task<bool>> condition)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+        timeout.CancelAfter(Deadline);
+        while (!await condition())
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
+        }
+    }
+
+    private static async Task WaitForCancellation(CancellationToken token)
+    {
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = token.Register(() => cancelled.TrySetResult());
+        await cancelled.Task.WaitAsync(Deadline, TestCancellation);
+    }
+
+    private sealed class CaptureRequestCancellation : IStartupFilter
+    {
+        public TaskCompletionSource<CancellationToken> Token { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use((context, inner) =>
+            {
+                Token.TrySetResult(context.RequestAborted);
+                return inner(context);
+            });
+            next(app);
+        };
+    }
+
+    private sealed class PauseSave(DispatchStatus? stage) : SaveChangesInterceptor
+    {
+        public Guid? AdmissionId { get; private set; }
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData, InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            var tracker = eventData.Context!.ChangeTracker;
+            var admission = tracker.Entries<Submission>().SingleOrDefault(entry => entry.State == EntityState.Added);
+            var match = stage is null
+                ? admission is not null
+                : tracker.Entries<DispatchAttempt>().Any(entry => entry.Entity.Status == stage);
+            if (match)
+            {
+                AdmissionId = admission?.Entity.Id;
+                Started.TrySetResult();
+                await Resume.Task.WaitAsync(Deadline, cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class PauseClaimCommit : DbTransactionInterceptor
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult> TransactionCommittingAsync(
+            DbTransaction transaction, TransactionEventData eventData, InterceptionResult result,
+            CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<DispatchAttempt>().Any(entry => entry.Entity.Status == DispatchStatus.Started))
+            {
+                Started.TrySetResult();
+                await Resume.Task.WaitAsync(Deadline, cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class LoseAdmissionAcknowledgment : DbTransactionInterceptor
+    {
+        public override Task TransactionCommittedAsync(
+            DbTransaction transaction, TransactionEndEventData eventData, CancellationToken cancellationToken = default)
+        {
+            if (eventData.Context!.ChangeTracker.Entries<Submission>().Any())
+            {
+                throw new NpgsqlException("Lost admission acknowledgment.");
+            }
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class CrashingAdapter : IInferenceClient
+    {
+        public Task<InferenceResponse> CompleteChatAsync(InferenceRequest request, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("Unexpected adapter failure.");
+    }
+
+    private sealed class UncooperativeAdapter : IInferenceClient
+    {
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async Task<InferenceResponse> CompleteChatAsync(InferenceRequest request, CancellationToken cancellationToken)
+        {
+            Started.TrySetResult();
+            await Release.Task.WaitAsync(Deadline, TestCancellation);
+            return new InferenceResponse(200, Completion);
+        }
+    }
+
+    private sealed class LoseDispatchCommitAcknowledgment(DispatchStatus status) : DbTransactionInterceptor
+    {
+        public bool Triggered { get; private set; }
+
+        public override Task TransactionCommittedAsync(
+            DbTransaction transaction, TransactionEndEventData eventData, CancellationToken cancellationToken = default)
+        {
+            if (!Triggered && eventData.Context!.ChangeTracker.Entries<DispatchAttempt>().Any(attempt => attempt.Entity.Status == status))
+            {
+                Triggered = true;
+                throw new NpgsqlException("Lost dispatch commit acknowledgment.");
+            }
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed record BackendCall(string Body, string Authorization, CancellationToken Aborted);
+
+    private sealed class FakeBackend : IAsyncDisposable
+    {
+        private readonly WebApplication app;
+        private readonly Channel<BackendCall> calls = Channel.CreateUnbounded<BackendCall>();
+        private int callCount;
+
+        private FakeBackend(WebApplication app, Func<BackendCall, Task<(int Status, string Body)>> reply)
+        {
+            this.app = app;
+            app.MapPost("/v1/chat/completions", async (HttpContext context) =>
+            {
+                using var reader = new StreamReader(context.Request.Body);
+                var call = new BackendCall(await reader.ReadToEndAsync(context.RequestAborted),
+                    context.Request.Headers.Authorization.ToString(), context.RequestAborted);
+                Interlocked.Increment(ref callCount);
+                calls.Writer.TryWrite(call);
+                var (status, body) = await reply(call);
+                context.Response.StatusCode = status;
+                context.Response.ContentType = "application/json";
+                await context.Response.WriteAsync(body, context.RequestAborted);
+            });
+        }
+
+        public string Address => app.Urls.Single();
+        public int CallCount => Volatile.Read(ref callCount);
+
+        public async Task<BackendCall> NextAsync() =>
+            await calls.Reader.ReadAsync(TestCancellation).AsTask().WaitAsync(Deadline, TestCancellation);
+
+        public static async Task<FakeBackend> StartAsync(Func<BackendCall, Task<(int Status, string Body)>> reply)
+        {
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseUrls("http://127.0.0.1:0");
+            var app = builder.Build();
+            var server = new FakeBackend(app, reply);
+            await app.StartAsync(TestCancellation);
+            return server;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await app.StopAsync(TestCancellation);
+            await app.DisposeAsync();
+        }
+    }
+
+    private sealed class DispatchLogs : ILoggerProvider, ILogger
+    {
+        public ConcurrentQueue<string> Messages { get; } = new();
+
+        public ILogger CreateLogger(string categoryName) => this;
+        public void Dispose() { }
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            Messages.Enqueue(formatter(state, exception));
+    }
+}
