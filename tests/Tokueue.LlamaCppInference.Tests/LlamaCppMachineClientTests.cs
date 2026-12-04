@@ -16,7 +16,7 @@ public sealed class LlamaCppMachineClientTests
         {"model_alias":"alpha","is_sleeping":false,"endpoint_slots":true,"total_slots":2,
          "default_generation_settings":{"n_ctx":1024}}
         """;
-    private const string FixedInventory = """{"data":[{"id":"alpha","aliases":["a"]}]}""";
+    private const string FixedInventory = """{"data":[{"id":"alpha","aliases":["alpha","a"]}]}""";
     private const string RouterProps = """{"role":"router","max_instances":2,"models_autoload":false}""";
     private const string ChildProps = """{"is_sleeping":false,"endpoint_slots":true,"total_slots":1}""";
     private const string IdleSlots = """[{"id":0,"is_processing":false,"n_ctx":768}]""";
@@ -100,6 +100,20 @@ public sealed class LlamaCppMachineClientTests
     }
 
     [Theory]
+    [InlineData("""{"role":"instance","model_alias":"alpha","is_sleeping":true}""", MachineResidency.Sleeping)]
+    [InlineData("""{"role":"instance","model_alias":"alpha"}""", MachineResidency.Unknown)]
+    public async Task An_explicit_instance_role_identifies_a_fixed_machine(string props, MachineResidency expected)
+    {
+        using var wire = new Wire(Get("/props", props), Get("/models", FixedInventory));
+
+        var observed = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+
+        observed.Mode.Should().Be(MachineMode.Fixed);
+        observed.Models.Should().ContainSingle().Subject.Residency.Should().Be(expected);
+        wire.Verify();
+    }
+
+    [Theory]
     [InlineData("", 501)]
     [InlineData("[]", 200)]
     [InlineData("""[{"id":0,"is_processing":false},{"id":0,"is_processing":false}]""", 200)]
@@ -172,6 +186,9 @@ public sealed class LlamaCppMachineClientTests
     [InlineData("", 503, MachineAvailability.Unavailable)]
     [InlineData("""{"data":[{"id":"alpha","status":{"value":"loaded"}},{"id":"alpha"}]}""", 200, MachineAvailability.Unsupported)]
     [InlineData("""{"data":[{"id":"alpha","aliases":["beta"]},{"id":"beta"}]}""", 200, MachineAvailability.Unsupported)]
+    [InlineData("""{"data":[{"id":"alpha","aliases":"beta"}]}""", 200, MachineAvailability.Unsupported)]
+    [InlineData("""{"data":[{"id":"alpha","aliases":[3]}]}""", 200, MachineAvailability.Unsupported)]
+    [InlineData("""{"data":[{"id":"\ud800"}]}""", 200, MachineAvailability.Unsupported)]
     public async Task A_router_with_unreliable_inventory_exposes_no_models(string catalog, int status, MachineAvailability availability)
     {
         using var wire = new Wire(Get("/props", RouterProps), Get("/models", catalog, status));
@@ -340,6 +357,21 @@ public sealed class LlamaCppMachineClientTests
         var result = await wire.Client.UnloadModelAsync(BaseUrl, "a", Cancellation);
 
         result.Should().Be(MachineOperationResult.Rejected);
+        wire.Verify();
+    }
+
+    [Theory]
+    [InlineData("unloaded", MachineOperationResult.Accepted)]
+    [InlineData("loading", MachineOperationResult.Rejected)]
+    [InlineData("downloading", MachineOperationResult.Rejected)]
+    public async Task Unload_of_a_cold_or_transitional_model_never_posts_a_control_request(
+        string status, MachineOperationResult expected)
+    {
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", Catalog(status)));
+
+        var result = await wire.Client.UnloadModelAsync(BaseUrl, "alpha", Cancellation);
+
+        result.Should().Be(expected);
         wire.Verify();
     }
 
