@@ -134,6 +134,51 @@ public sealed class StartupConfigurationTests
     }
 
     [Theory]
+    [InlineData("preferred", "preferred")]
+    [InlineData("m", "preferred")]
+    [InlineData("external", "preferred")]
+    [InlineData(null, "preferred")]
+    public void Group_membership_and_capabilities_take_precedence_over_the_specific_model(
+        string? specific, string expected)
+    {
+        var configuration = Defaults();
+        configuration["Routing:Nodes:second:BaseUrl"] = "http://second.example";
+        configuration["Routing:Models:m:Capabilities"] = "vision";
+        configuration["Routing:Models:preferred:BackendModel"] = "served";
+        configuration["Routing:Models:preferred:Capabilities"] = "vision,tool_use";
+        configuration["Routing:Models:preferred:Nodes"] = "second,local";
+        configuration["Routing:Models:external:BackendModel"] = "other";
+        configuration["Routing:Models:external:Capabilities"] = "vision,tool_use";
+        configuration["Routing:Models:external:Nodes"] = "local";
+        configuration["Routing:Groups:default:Models"] = "m,preferred";
+        var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), []);
+
+        var target = routing.Resolve(new AdmissionInput(
+            "DEFAULT", specific, LatencyClass.Conversation, false, null, [Capability.ToolUse], "unknown", null));
+
+        target!.ModelId.Should().Be(expected);
+        target.BaseUrl.Should().Be(new Uri("http://second.example"));
+        target.BackendModel.Should().Be("served");
+    }
+
+    [Fact]
+    public void Capability_groups_select_models_with_all_group_and_request_tags_and_honor_eligible_preferences()
+    {
+        var configuration = Defaults();
+        configuration["Routing:Models:m:Capabilities"] = "vision,tool_use";
+        configuration["Routing:Models:alt:Capabilities"] = "vision,tool_use";
+        configuration["Routing:Models:alt:BackendModel"] = "alt-served";
+        configuration["Routing:Models:alt:Nodes"] = "local";
+        configuration["Routing:Groups:tool:CapabilityTags"] = "tool_use";
+        var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), []);
+        var input = new AdmissionInput(
+            "tool", null, LatencyClass.Conversation, false, null, [Capability.Vision], "unknown", null);
+        routing.Resolve(input)!.ModelId.Should().Be("alt");
+        routing.Resolve(input with { SpecificModel = "M" })!.ModelId.Should().Be("m");
+        routing.Resolve(input with { RequiredCapabilities = [Capability.Parse("audio")] }).Should().BeNull();
+    }
+
+    [Theory]
     [InlineData("ConnectionStrings:Postgres", "some-other-database")]
     [InlineData("Bootstrap:ApiKey", "new-key")]
     [InlineData("Routing:Groups:default:Typo", "ignored")]

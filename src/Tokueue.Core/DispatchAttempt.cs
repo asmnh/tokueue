@@ -18,5 +18,7 @@ public sealed class DispatchAttempt
     public DispatchStatus Status { get; set; }
     public DateTimeOffset StartedAt { get; init; }
     public DateTimeOffset? CompletedAt { get; set; }
+    public TimeSpan? InferenceDuration { get; set; }
+    public int? ResponseStatusCode { get; set; }
     public string? Outcome { get; set; }
 }

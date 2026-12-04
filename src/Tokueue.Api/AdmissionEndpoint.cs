@@ -2,9 +2,9 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
-using Npgsql;
 using Tokueue.Core;
 using Tokueue.Data.Postgres;
+using Tokueue.Scheduler;
 
 namespace Tokueue.Api;
 
@@ -17,16 +17,20 @@ internal sealed class AdmissionEndpoint
         Guid instanceId,
         RoutingConfiguration routing,
         SynchronousAbandonment abandonment,
+        SynchronousScheduler scheduler,
         CancellationToken stoppingToken)
     {
+        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, stoppingToken);
         try
         {
-            var (submissionId, mode) = await AdmitAsync(context, factory, logger, instanceId, routing);
-            if (mode == SubmissionMode.Asynchronous)
+            var (submissionId, waiter) = await AdmitAsync(context, factory, logger, instanceId, routing,
+                scheduler, abandonment, waiting.Token);
+            if (waiter is null)
             {
                 return Results.Json(new { submission_id = submissionId }, statusCode: StatusCodes.Status201Created);
             }
-            return await WaitAsync(context.RequestAborted, stoppingToken, submissionId, abandonment);
+            scheduler.SignalCommitted(waiter);
+            return await WaitAsync(context.RequestAborted, submissionId, waiter, scheduler, abandonment);
         }
         catch (AdmissionException error)
         {
@@ -36,7 +40,7 @@ internal sealed class AdmissionEndpoint
             }
             return Error(error.StatusCode, error.Code, error.Message, error.Parameter);
         }
-        catch (Exception error) when (error is DbUpdateException or NpgsqlException or TimeoutException)
+        catch (Exception error) when (DispatchStore.IsStorageFailure(error))
         {
             logger.LogError("Admission storage failed for request {RequestId} on router instance {RouterInstanceId} ({ErrorType})",
                 context.TraceIdentifier, instanceId, error.GetType().Name);
@@ -44,12 +48,15 @@ internal sealed class AdmissionEndpoint
         }
     }
 
-    private static async Task<(Guid Id, SubmissionMode Mode)> AdmitAsync(
+    private static async Task<(Guid Id, SynchronousWaiter? Waiter)> AdmitAsync(
         HttpContext context,
         IDbContextFactory<TokueueDbContext> factory,
         ILogger<AdmissionEndpoint> logger,
         Guid instanceId,
-        RoutingConfiguration routing)
+        RoutingConfiguration routing,
+        SynchronousScheduler scheduler,
+        SynchronousAbandonment abandonment,
+        CancellationToken waiterCancellation)
     {
         var started = Stopwatch.GetTimestamp();
         var requestAborted = context.RequestAborted;
@@ -106,19 +113,38 @@ internal sealed class AdmissionEndpoint
             NextAttemptAt = now,
             Callback = callback
         };
-        database.Submissions.Add(submission);
+        SynchronousWaiter? waiter = null;
+        if (callback is null)
+        {
+            var target = routing.Resolve(input) ?? throw new AdmissionException(
+                "model_not_eligible", "The model group has no model with all required capabilities.", "model");
+            waiter = scheduler.Register(submissionId, target, waiterCancellation);
+        }
 
-        // Finish the commit so cancellation cannot obscure whether admission created durable work.
-        await database.SaveChangesAsync(CancellationToken.None);
+        try
+        {
+            // Once persistence starts, wait for the acknowledgment before reconciling a disconnect.
+            await SubmissionStore.PersistAdmissionAsync(database, submission, CancellationToken.None);
 
-        logger.LogInformation(
-            "Admitted {Mode} {Endpoint} request {RequestId} as submission {SubmissionId} on {RouterInstanceId} for {ModelGroup} " +
-            "with capabilities {RequiredCapabilities} and {PayloadBytes} bytes in {AdmissionMilliseconds} ms",
-            submission.Mode, context.Request.Path, submission.RequestId, submission.Id, instanceId, submission.ModelGroup,
-            string.Join(',', submission.RequiredCapabilities), Encoding.UTF8.GetByteCount(submission.RequestBody),
-            Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+            logger.LogInformation(
+                "Admitted {Mode} {Endpoint} request {RequestId} as submission {SubmissionId} on {RouterInstanceId} for {ModelGroup} " +
+                "with capabilities {RequiredCapabilities} and {PayloadBytes} bytes in {AdmissionMilliseconds} ms",
+                submission.Mode, context.Request.Path, submission.RequestId, submission.Id, instanceId, submission.ModelGroup,
+                string.Join(',', submission.RequiredCapabilities), Encoding.UTF8.GetByteCount(submission.RequestBody),
+                Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        }
+        catch
+        {
+            if (waiter is not null)
+            {
+                scheduler.Unregister(submissionId);
+                // The connection can fail after PostgreSQL commits but before the API receives the acknowledgment.
+                abandonment.Enqueue(submissionId);
+            }
+            throw;
+        }
 
-        return (submissionId, submission.Mode);
+        return (submissionId, waiter);
     }
 
     private static async Task<(AdmissionInput Input, string RequestBody)> ReadInputAsync(
@@ -128,7 +154,13 @@ internal sealed class AdmissionEndpoint
         {
             using var body = await JsonDocument.ParseAsync(request.Body,
                 new JsonDocumentOptions { AllowDuplicateProperties = false }, cancellationToken);
-            return (AdmissionInput.Parse(body.RootElement, request.Headers), body.RootElement.GetRawText());
+            var requestBody = body.RootElement.GetRawText();
+            var input = AdmissionInput.Parse(body.RootElement, request.Headers);
+            if (input.CallbackUrl is null)
+            {
+                AdmissionInput.ValidateForExecution(body.RootElement);
+            }
+            return (input, requestBody);
         }
         catch (BadHttpRequestException error)
         {
@@ -142,16 +174,25 @@ internal sealed class AdmissionEndpoint
     }
 
     private static async Task<IResult> WaitAsync(
-        CancellationToken requestAborted, CancellationToken stoppingToken,
-        Guid submissionId, SynchronousAbandonment abandonment)
+        CancellationToken requestAborted, Guid submissionId, SynchronousWaiter waiter,
+        SynchronousScheduler scheduler, SynchronousAbandonment abandonment)
     {
-        using var waiting = CancellationTokenSource.CreateLinkedTokenSource(requestAborted, stoppingToken);
-        await Task.Delay(Timeout.InfiniteTimeSpan, waiting.Token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-
-        abandonment.Enqueue(submissionId);
-        return requestAborted.IsCancellationRequested
-            ? Results.Empty
-            : Error(StatusCodes.Status503ServiceUnavailable, "router_stopping", "The router is shutting down.");
+        try
+        {
+            var result = await waiter.Response.WaitAsync(waiter.Cancellation);
+            return Results.Content(result.Body, "application/json", Encoding.UTF8, result.StatusCode);
+        }
+        catch (OperationCanceledException) when (waiter.Cancellation.IsCancellationRequested)
+        {
+            abandonment.Enqueue(submissionId);
+            return requestAborted.IsCancellationRequested
+                ? Results.Empty
+                : Error(StatusCodes.Status503ServiceUnavailable, "router_stopping", "The router is shutting down.");
+        }
+        finally
+        {
+            scheduler.Unregister(submissionId);
+        }
     }
 
     private static AdmissionException Unauthorized() =>

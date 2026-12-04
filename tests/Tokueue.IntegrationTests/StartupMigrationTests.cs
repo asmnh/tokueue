@@ -22,6 +22,7 @@ public class StartupMigrationTests
             await using var api = new WebApplicationFactory<Program>().WithWebHostBuilder(
                 builder =>
                 {
+                    builder.UseUrls("http://127.0.0.1:0");
                     builder.UseSetting("ConnectionStrings:Postgres", connectionString);
                     builder.UseSetting("Bootstrap:ApiKey", "migration-integration-key");
                 });
@@ -40,6 +41,7 @@ public class StartupMigrationTests
 
             migrations.Should().ContainSingle(id => id.EndsWith("_InitialBaseline"));
             migrations.Should().ContainSingle(id => id.EndsWith("_Admission"));
+            migrations.Should().ContainSingle(id => id.EndsWith("_SynchronousDispatch"));
             migrations.Should().OnlyHaveUniqueItems();
         }
     }
