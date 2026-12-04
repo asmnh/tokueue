@@ -1,0 +1,458 @@
+using System.Collections.Frozen;
+using Microsoft.Extensions.Logging;
+using Tokueue.InferenceClient;
+
+namespace Tokueue.Scheduler;
+
+public sealed record ResidencyNodePolicy(Uri BaseUrl, int? MemoryBudgetMiB, IReadOnlyDictionary<string, int?> EstimatedMemoryMiB);
+
+public sealed record ResidencyOptions(TimeSpan PreparationTimeout, TimeSpan PollInterval, TimeSpan LoadSampleMaxAge);
+
+public enum ResidencyStatus
+{
+    Ready,
+    Deferred,
+    Failed
+}
+
+public sealed record ResidencyResult(
+    ResidencyStatus Status, IDisposable? Lease = null, int? ContextTokens = null, bool DisableAutoLoad = false);
+
+public sealed class ModelResidency(
+    IInferenceMachineClient machine,
+    IReadOnlyList<ResidencyNodePolicy> policies,
+    ResidencyOptions options,
+    TimeProvider clock,
+    ILogger<ModelResidency> logger)
+{
+    private readonly FrozenDictionary<string, Node> nodes = policies.GroupBy(policy => AddressKey(policy.BaseUrl))
+        .ToFrozenDictionary(group => group.Key, group => new Node(
+            group.Select(policy => policy.MemoryBudgetMiB).Min(),
+            group.SelectMany(policy => policy.EstimatedMemoryMiB)
+                .GroupBy(model => model.Key, StringComparer.Ordinal)
+                .ToFrozenDictionary(model => model.Key, model => model.Max(entry => entry.Value), StringComparer.Ordinal)));
+
+    public async Task<ResidencyResult> AcquireAsync(
+        DispatchTarget target, CancellationToken callerCancellation, CancellationToken stoppingToken)
+    {
+        callerCancellation.ThrowIfCancellationRequested();
+        stoppingToken.ThrowIfCancellationRequested();
+        if (!nodes.TryGetValue(AddressKey(target.BaseUrl), out var node))
+        {
+            return new(ResidencyStatus.Failed);
+        }
+
+        var (flight, start, pin) = node.Join(target.BackendModel);
+        if (start)
+        {
+            _ = RunPreparationAsync(node, target, flight, stoppingToken);
+        }
+
+        try
+        {
+            var result = await flight.Task.WaitAsync(callerCancellation);
+            callerCancellation.ThrowIfCancellationRequested();
+            if (result.Status == ResidencyStatus.Ready)
+            {
+                return new(result.Status, pin, result.ContextTokens, result.DisableAutoLoad);
+            }
+
+            pin.Dispose();
+            return new(result.Status);
+        }
+        catch
+        {
+            pin.Dispose();
+            throw;
+        }
+    }
+
+    public TimeSpan? RecentLoadTime(DispatchTarget target) =>
+        nodes.TryGetValue(AddressKey(target.BaseUrl), out var node)
+            ? node.RecentLoadTime(target.BackendModel, clock, options.LoadSampleMaxAge)
+            : null;
+
+    private async Task RunPreparationAsync(
+        Node node, DispatchTarget target, TaskCompletionSource<Preparation> flight, CancellationToken stoppingToken)
+    {
+        using var limit = new CancellationTokenSource(options.PreparationTimeout, clock);
+        using var preparation = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, stoppingToken);
+        var token = preparation.Token;
+        var result = Preparation.Deferred;
+        var entered = false;
+        try
+        {
+            await node.Management.WaitAsync(token);
+            entered = true;
+            if (node.HasInterest(target.BackendModel))
+            {
+                result = await PrepareAsync(node, target, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (entered && !stoppingToken.IsCancellationRequested)
+            {
+                logger.LogWarning("Model preparation timed out for node {NodeId} model {ModelId}",
+                    target.NodeId, target.ModelId);
+                if (node.PendingChange is { Kind: ChangeKind.Load, QuarantinedAt: null })
+                {
+                    result = Preparation.Failed;
+                }
+            }
+        }
+        catch (Exception error)
+        {
+            logger.LogWarning("Model preparation failed for node {NodeId} model {ModelId} ({ErrorType})",
+                target.NodeId, target.ModelId, error.GetType().Name);
+            result = Preparation.Failed;
+        }
+        finally
+        {
+            if (entered && node.PendingChange is { QuarantinedAt: null } unresolved)
+            {
+                node.PendingChange = unresolved with { QuarantinedAt = clock.GetTimestamp() };
+            }
+            node.Finish(target.BackendModel, flight, result);
+            if (entered)
+            {
+                node.Management.Release();
+            }
+        }
+    }
+
+    private async Task<Preparation> PrepareAsync(Node node, DispatchTarget target, CancellationToken token)
+    {
+        var observation = await machine.ObserveAsync(target.BaseUrl, token);
+        while (node.HasInterest(target.BackendModel))
+        {
+            ReconcilePendingChange(node, observation);
+            var model = FindModel(observation, target.BackendModel);
+            if (model is null || node.PendingChange is { Kind: ChangeKind.Unload } unloading && model.Id == unloading.ModelId)
+            {
+                return Preparation.Deferred;
+            }
+            if (IsReady(model))
+            {
+                return ReadyToLease(model, observation.Mode);
+            }
+            if (observation.Mode != MachineMode.Router)
+            {
+                return Preparation.Deferred;
+            }
+            if (model.Residency == MachineResidency.Loading)
+            {
+                return await WaitForLoadAsync(node, target, model.Id, null, token);
+            }
+            if (node.PendingChange is not null || model.Residency is not (MachineResidency.Registered or MachineResidency.Failed))
+            {
+                return Preparation.Deferred;
+            }
+
+            var plan = PlanEvictions(node, observation, model);
+            if (plan.Status != ResidencyStatus.Ready)
+            {
+                return new(plan.Status);
+            }
+            if (plan.Evict.Count == 0)
+            {
+                return node.HasInterest(target.BackendModel)
+                    ? await LoadAsync(node, target, model, token)
+                    : Preparation.Deferred;
+            }
+
+            var victim = plan.Evict[0];
+            if (!node.HasInterest(target.BackendModel) || node.IsPinned(victim) ||
+                await EvictAsync(node, target, victim.Id, token) is not { } latest)
+            {
+                return Preparation.Deferred;
+            }
+            observation = latest;
+        }
+        return Preparation.Deferred;
+    }
+
+    private async Task<Preparation> LoadAsync(Node node, DispatchTarget target, MachineModel model, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var started = clock.GetTimestamp();
+        node.PendingChange = new(model.Id, ChangeKind.Load, model.Residency);
+        var result = await machine.LoadModelAsync(target.BaseUrl, model.Id, token);
+        logger.LogInformation("Model load request for node {NodeId} model {ModelId} returned {ManagementStatus}",
+            target.NodeId, target.ModelId, result);
+        if (result is MachineOperationResult.Unsupported or MachineOperationResult.Rejected)
+        {
+            node.PendingChange = null;
+        }
+        return result switch
+        {
+            MachineOperationResult.Accepted => await WaitForLoadAsync(node, target, model.Id, started, token),
+            MachineOperationResult.Unavailable => Preparation.Deferred,
+            _ => Preparation.Failed
+        };
+    }
+
+    private async Task<MachineObservation?> EvictAsync(Node node, DispatchTarget target, string model, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var started = clock.GetTimestamp();
+        node.PendingChange = new(model, ChangeKind.Unload, MachineResidency.Unknown);
+        var result = await machine.UnloadModelAsync(target.BaseUrl, model, token);
+        logger.LogInformation("Model unload request on node {NodeId} backend model {BackendModel} returned {ManagementStatus}",
+            target.NodeId, model, result);
+        if (result != MachineOperationResult.Accepted)
+        {
+            if (result != MachineOperationResult.Unavailable)
+            {
+                node.PendingChange = null;
+            }
+            return null;
+        }
+
+        while (true)
+        {
+            var observation = await machine.ObserveAsync(target.BaseUrl, token);
+            if (observation.Availability == MachineAvailability.Ready &&
+                (FindModel(observation, model) is not { } occupant || !OccupiesInstance(occupant)))
+            {
+                node.PendingChange = null;
+                logger.LogInformation("Model unload verified on node {NodeId} backend model {BackendModel} in {UnloadMilliseconds} ms",
+                    target.NodeId, model, clock.GetElapsedTime(started).TotalMilliseconds);
+                return observation;
+            }
+            await Task.Delay(options.PollInterval, clock, token);
+        }
+    }
+
+    private async Task<Preparation> WaitForLoadAsync(
+        Node node, DispatchTarget target, string model, long? started, CancellationToken token)
+    {
+        while (true)
+        {
+            var observed = await machine.ObserveAsync(target.BaseUrl, token);
+            var ready = FindModel(observed, model);
+            if (ready is not null && IsReady(ready))
+            {
+                if (started is long start)
+                {
+                    node.PendingChange = null;
+                    var elapsed = clock.GetElapsedTime(start);
+                    node.RecordLoadTime(ready, clock.GetTimestamp(), elapsed);
+                    logger.LogInformation("Model load verified on node {NodeId} model {ModelId} in {LoadMilliseconds} ms",
+                        target.NodeId, target.ModelId, elapsed.TotalMilliseconds);
+                }
+                return ReadyToLease(ready, observed.Mode);
+            }
+            if (ready?.Residency == MachineResidency.Failed)
+            {
+                if (started is not null)
+                {
+                    node.PendingChange = null;
+                }
+                logger.LogWarning("Model load failed on node {NodeId} model {ModelId}", target.NodeId, target.ModelId);
+                return Preparation.Failed;
+            }
+            await Task.Delay(options.PollInterval, clock, token);
+        }
+    }
+
+    private void ReconcilePendingChange(Node node, MachineObservation observation)
+    {
+        if (node.PendingChange is not { } pending || observation.Availability != MachineAvailability.Ready)
+        {
+            return;
+        }
+
+        var model = FindModel(observation, pending.ModelId);
+        var confirmed = pending.Kind == ChangeKind.Load
+            ? model?.Residency is MachineResidency.Loaded or MachineResidency.Loading or MachineResidency.Sleeping ||
+                (model?.Residency == MachineResidency.Failed && pending.InitialResidency != MachineResidency.Failed)
+            : model is null || !OccupiesInstance(model);
+        if (confirmed || (pending.QuarantinedAt is long stamp && clock.GetElapsedTime(stamp) >= options.PreparationTimeout))
+        {
+            node.PendingChange = null;
+        }
+    }
+
+    private static EvictionPlan PlanEvictions(Node node, MachineObservation observed, MachineModel model)
+    {
+        if (observed.MaxResidentModels is not int limit || (limit == 0 && node.MemoryBudgetMiB is null))
+        {
+            return new(ResidencyStatus.Deferred, []);
+        }
+
+        var occupying = observed.Models.Where(OccupiesInstance).ToArray();
+        var instancesToRelease = limit == 0 ? 0 : Math.Max(0, occupying.Length + 1 - limit);
+        long memoryToRelease = 0;
+        if (node.MemoryBudgetMiB is int memoryBudget)
+        {
+            var requestedMemory = node.Estimate(model);
+            if (requestedMemory is null || requestedMemory > memoryBudget)
+            {
+                return new(ResidencyStatus.Failed, []);
+            }
+            var occupied = occupying.Select(node.Estimate).ToArray();
+            if (occupied.Any(memory => memory is null))
+            {
+                return new(ResidencyStatus.Deferred, []);
+            }
+            memoryToRelease = Math.Max(0, occupied.Sum(memory => (long)memory!.Value) + requestedMemory.Value - memoryBudget);
+        }
+
+        var victims = occupying.Where(victim => IsIdle(victim) && node.IsKnown(victim) && !node.IsPinned(victim))
+            .OrderByDescending(node.Estimate)
+            .ThenBy(victim => victim.Id, StringComparer.Ordinal);
+        var evict = new List<MachineModel>();
+        foreach (var victim in victims)
+        {
+            if (instancesToRelease <= 0 && memoryToRelease <= 0)
+            {
+                break;
+            }
+            evict.Add(victim);
+            instancesToRelease--;
+            memoryToRelease -= node.Estimate(victim) ?? 0;
+        }
+        return instancesToRelease <= 0 && memoryToRelease <= 0
+            ? new(ResidencyStatus.Ready, evict)
+            : new(ResidencyStatus.Deferred, []);
+    }
+
+    private static MachineModel? FindModel(MachineObservation observation, string name) =>
+        observation.Availability == MachineAvailability.Ready
+            ? observation.Models.FirstOrDefault(model => model.Id == name || model.Aliases.Contains(name, StringComparer.Ordinal))
+            : null;
+
+    private static bool IsReady(MachineModel model) =>
+        model.Residency is MachineResidency.Loaded or MachineResidency.Sleeping;
+
+    private static Preparation ReadyToLease(MachineModel model, MachineMode mode) =>
+        model.Residency == MachineResidency.Loaded && model.TotalSlots is int total && model.BusySlots is int busy && busy >= total
+            ? Preparation.Deferred
+            : new(ResidencyStatus.Ready, model.ContextTokens, mode == MachineMode.Router);
+
+    private static bool IsIdle(MachineModel model) =>
+        model.Residency == MachineResidency.Sleeping ||
+        (model.Residency == MachineResidency.Loaded && model.BusySlots == 0 && model.TotalSlots > 0);
+
+    private static bool OccupiesInstance(MachineModel model) =>
+        model.Residency is MachineResidency.Loaded or MachineResidency.Loading or MachineResidency.Sleeping or MachineResidency.Unknown;
+
+    private static string AddressKey(Uri address) =>
+        address.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
+
+    private sealed record EvictionPlan(ResidencyStatus Status, IReadOnlyList<MachineModel> Evict);
+
+    private enum ChangeKind { Load, Unload }
+
+    private sealed record PendingModelChange(
+        string ModelId, ChangeKind Kind, MachineResidency InitialResidency, long? QuarantinedAt = null);
+
+    private readonly record struct Preparation(ResidencyStatus Status, int? ContextTokens = null, bool DisableAutoLoad = false)
+    {
+        public static Preparation Deferred => new(ResidencyStatus.Deferred);
+        public static Preparation Failed => new(ResidencyStatus.Failed);
+    }
+
+    private sealed class Node(int? memoryBudgetMiB, FrozenDictionary<string, int?> estimates)
+    {
+        private readonly object gate = new();
+        private readonly Dictionary<string, int> pins = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, TaskCompletionSource<Preparation>> flights = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (long Timestamp, TimeSpan Duration)> samples = new(StringComparer.Ordinal);
+
+        public int? MemoryBudgetMiB { get; } = memoryBudgetMiB;
+        public SemaphoreSlim Management { get; } = new(1, 1);
+        public PendingModelChange? PendingChange { get; set; }
+
+        public (TaskCompletionSource<Preparation> Flight, bool Start, IDisposable Pin) Join(string name)
+        {
+            lock (gate)
+            {
+                pins[name] = pins.GetValueOrDefault(name) + 1;
+                var start = !flights.TryGetValue(name, out var flight);
+                if (start)
+                {
+                    flight = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    flights.Add(name, flight);
+                }
+                return (flight!, start, new Pin(() => Release(name)));
+            }
+        }
+
+        public void Finish(string name, TaskCompletionSource<Preparation> flight, Preparation result)
+        {
+            lock (gate)
+            {
+                flights.Remove(name);
+                flight.SetResult(result);
+            }
+        }
+
+        public bool HasInterest(string name)
+        {
+            lock (gate)
+            {
+                return pins.ContainsKey(name);
+            }
+        }
+
+        public bool IsPinned(MachineModel model)
+        {
+            lock (gate)
+            {
+                return pins.ContainsKey(model.Id) || model.Aliases.Any(pins.ContainsKey);
+            }
+        }
+
+        public bool IsKnown(MachineModel model) =>
+            estimates.ContainsKey(model.Id) || model.Aliases.Any(estimates.ContainsKey);
+
+        public int? Estimate(MachineModel model) =>
+            model.Aliases.Select(alias => estimates.GetValueOrDefault(alias))
+                .Append(estimates.GetValueOrDefault(model.Id)).Max();
+
+        public void RecordLoadTime(MachineModel model, long timestamp, TimeSpan duration)
+        {
+            lock (gate)
+            {
+                foreach (var name in model.Aliases.Append(model.Id).Where(estimates.ContainsKey))
+                {
+                    samples[name] = (timestamp, duration);
+                }
+            }
+        }
+
+        public TimeSpan? RecentLoadTime(string name, TimeProvider clock, TimeSpan maximumAge)
+        {
+            lock (gate)
+            {
+                return samples.TryGetValue(name, out var sample) && clock.GetElapsedTime(sample.Timestamp) <= maximumAge
+                    ? sample.Duration
+                    : null;
+            }
+        }
+
+        private void Release(string name)
+        {
+            lock (gate)
+            {
+                if (pins[name] == 1)
+                {
+                    pins.Remove(name);
+                }
+                else
+                {
+                    pins[name]--;
+                }
+            }
+        }
+    }
+
+    private sealed class Pin(Action release) : IDisposable
+    {
+        private Action? release = release;
+
+        public void Dispose() => Interlocked.Exchange(ref release, null)?.Invoke();
+    }
+}
