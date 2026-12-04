@@ -4,7 +4,7 @@ using Tokueue.InferenceClient;
 
 namespace Tokueue.LlamaCppInference;
 
-public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
+public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly JsonDocumentOptions JsonOptions = new() { AllowDuplicateProperties = false };
@@ -13,32 +13,11 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        string payload;
-        try
-        {
-            using var body = JsonDocument.Parse(request.Body, JsonOptions);
-            if (body.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return InvalidStoredRequest();
-            }
-            payload = BuildPayload(request, body.RootElement);
-        }
-        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        using var outgoing = CreateChatRequest(request, streaming: false, out _);
+        if (outgoing is null)
         {
             return InvalidStoredRequest();
         }
-
-        var query = request.BaseUrl.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
-            .Where(pair => !Uri.UnescapeDataString(pair.Split('=', 2)[0]).Equals("autoload", StringComparison.OrdinalIgnoreCase));
-        var endpoint = new UriBuilder(request.BaseUrl)
-        {
-            Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions",
-            Query = string.Join('&', query.Append("autoload=0"))
-        }.Uri;
-        using var outgoing = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = new StringContent(payload, Encoding.UTF8, "application/json")
-        };
 
         try
         {
@@ -57,12 +36,47 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
         }
     }
 
-    private static string BuildPayload(InferenceRequest request, JsonElement body)
+    private static HttpRequestMessage? CreateChatRequest(InferenceRequest request, bool streaming, out int? choiceCount)
+    {
+        choiceCount = null;
+        string payload;
+        try
+        {
+            using var body = JsonDocument.Parse(request.Body, JsonOptions);
+            if (body.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+            if (streaming)
+            {
+                choiceCount = ReadExpectedChoices(body.RootElement);
+            }
+            payload = BuildPayload(request, body.RootElement, streaming);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+
+        var query = request.BaseUrl.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
+            .Where(pair => !Uri.UnescapeDataString(pair.Split('=', 2)[0]).Equals("autoload", StringComparison.OrdinalIgnoreCase));
+        var endpoint = new UriBuilder(request.BaseUrl)
+        {
+            Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions",
+            Query = string.Join('&', query.Append("autoload=0"))
+        }.Uri;
+        return new HttpRequestMessage(HttpMethod.Post, endpoint)
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json")
+        };
+    }
+
+    private static string BuildPayload(InferenceRequest request, JsonElement body, bool streaming)
     {
         var payload = new Dictionary<string, object>
         {
             ["model"] = request.Model,
-            ["stream"] = false
+            ["stream"] = streaming
         };
         foreach (var property in body.EnumerateObject())
         {
@@ -76,6 +90,12 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
             NonNullProperty(body, "max_tokens", out limit))
         {
             payload.Add("max_tokens", limit);
+        }
+        if (streaming && body.TryGetProperty("stream_options", out var options) &&
+            options.ValueKind == JsonValueKind.Object && options.TryGetProperty("include_usage", out var includeUsage) &&
+            includeUsage.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            payload.Add("stream_options", new { include_usage = includeUsage.GetBoolean() });
         }
         if (request.OneShot)
         {
