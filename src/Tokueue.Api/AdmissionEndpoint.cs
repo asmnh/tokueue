@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using Microsoft.EntityFrameworkCore;
 using Tokueue.Core;
 using Tokueue.Data.Postgres;
 using Tokueue.Scheduler;
@@ -26,17 +25,13 @@ internal sealed class AdmissionEndpoint
         }
         catch (AdmissionException error)
         {
-            if (error.StatusCode == StatusCodes.Status401Unauthorized)
-            {
-                context.Response.Headers.WWWAuthenticate = "Bearer";
-            }
-            return Error(error.StatusCode, error.Code, error.Message, error.Parameter);
+            return OpenAiError.FromAdmission(context, error);
         }
         catch (Exception error) when (DispatchStore.IsStorageFailure(error))
         {
             dispatch.Logger.LogError("Admission storage failed for request {RequestId} on router instance {RouterInstanceId} ({ErrorType})",
                 context.TraceIdentifier, dispatch.InstanceId, error.GetType().Name);
-            return Error(StatusCodes.Status503ServiceUnavailable, "storage_unavailable", "Submission storage is unavailable.");
+            return OpenAiError.Create(StatusCodes.Status503ServiceUnavailable, "storage_unavailable", "Submission storage is unavailable.");
         }
     }
 
@@ -45,13 +40,10 @@ internal sealed class AdmissionEndpoint
     {
         var started = Stopwatch.GetTimestamp();
         var requestAborted = context.RequestAborted;
-        var verifier = BootstrapCredential.RequestVerifier(context.Request.Headers) ?? throw Unauthorized();
+        var verifier = ApiKeyAuthentication.RequireVerifier(context.Request.Headers);
 
         await using var database = await dispatch.Database.CreateDbContextAsync(requestAborted);
-        var keyId = await database.ApiKeys
-            .Where(key => key.Verifier == verifier && key.RevokedAt == null)
-            .Select(key => (Guid?)key.Id)
-            .SingleOrDefaultAsync(requestAborted) ?? throw Unauthorized();
+        var keyId = await ApiKeyAuthentication.RequireActiveKeyAsync(database, verifier, requestAborted);
 
         if (!context.Request.HasJsonContentType())
         {
@@ -182,25 +174,11 @@ internal sealed class AdmissionEndpoint
             dispatch.Abandonment.Enqueue(submissionId);
             return requestAborted.IsCancellationRequested
                 ? Results.Empty
-                : Error(StatusCodes.Status503ServiceUnavailable, "router_stopping", "The router is shutting down.");
+                : OpenAiError.Create(StatusCodes.Status503ServiceUnavailable, "router_stopping", "The router is shutting down.");
         }
         finally
         {
             dispatch.Scheduler.Unregister(submissionId);
         }
-    }
-
-    private static AdmissionException Unauthorized() =>
-        new("invalid_api_key", "A valid bearer API key is required.", statusCode: StatusCodes.Status401Unauthorized);
-
-    private static IResult Error(int statusCode, string code, string message, string? parameter = null)
-    {
-        var type = statusCode switch
-        {
-            StatusCodes.Status401Unauthorized => "authentication_error",
-            >= StatusCodes.Status500InternalServerError => "server_error",
-            _ => "invalid_request_error"
-        };
-        return Results.Json(new { error = new { message, type, param = parameter, code } }, statusCode: statusCode);
     }
 }

@@ -70,7 +70,7 @@ Handle the crash window between recording dispatch intent and receiving a backen
 
 ### 5. Finish compatibility, telemetry and retention
 
-Add synchronous Chat Completions streaming with OpenAI-compatible SSE chunks, first-token timing, cancellation and terminal framing. Before the stream opens, use the normal HTTP error envelope. Define how a backend failure terminates an already-open stream. Keep asynchronous callbacks as one complete response and reject `stream: true` with async mode. Add authenticated `GET /v1/models` for public aliases. Scope additional OpenAI endpoints separately against real client needs.
+Add synchronous Chat Completions streaming with OpenAI-compatible SSE chunks, first-token timing, cancellation and terminal framing. Before the stream opens, use the normal HTTP error envelope. Define how a backend failure terminates an already-open stream. Keep asynchronous callbacks as one complete response and reject `stream: true` with async mode. Authenticated `GET /v1/models` lists public routing aliases. Scope additional OpenAI endpoints separately against real client needs.
 
 Build telemetry into each milestone. Correlate request, submission, router instance, dispatch attempt and callback delivery IDs. Record what was sent using endpoint, requested alias, resolved node and model, capabilities, payload size, token counts when available and outcome. Measure admission, queue wait, scheduling, model loading/unloading, inference, time to first token, total caller latency and callback attempts separately. Keep request bodies required for execution under the submission's retention policy. Exclude credentials and raw prompt or response text from routine telemetry.
 

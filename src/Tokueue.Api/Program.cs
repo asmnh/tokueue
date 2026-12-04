@@ -85,6 +85,7 @@ app.Use((context, next) =>
 });
 
 app.MapPost("/v1/chat/completions", AdmissionEndpoint.HandleAsync);
+app.MapGet("/v1/models", ModelsEndpoint.ListAsync);
 
 await app.RunAsync();
 
