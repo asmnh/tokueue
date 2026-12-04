@@ -116,9 +116,13 @@ internal sealed class AdmissionEndpoint
         SynchronousWaiter? waiter = null;
         if (callback is null)
         {
-            var target = routing.Resolve(input) ?? throw new AdmissionException(
-                "model_not_eligible", "The model group has no model with all required capabilities.", "model");
-            waiter = scheduler.Register(submissionId, target, waiterCancellation);
+            var targets = routing.EnumerateTargets(input.ModelGroup, input.RequiredCapabilities);
+            if (targets.Count == 0)
+            {
+                throw new AdmissionException(
+                    "model_not_eligible", "The model group has no model with all required capabilities.", "model");
+            }
+            waiter = scheduler.Register(submissionId, targets, waiterCancellation);
         }
 
         try

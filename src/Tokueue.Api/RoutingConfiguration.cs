@@ -57,25 +57,23 @@ public sealed record RoutingConfiguration(
         return new RoutingConfiguration(nodes, models, groups);
     }
 
-    public DispatchTarget? Resolve(AdmissionInput input)
+    public IReadOnlyList<DispatchTarget> EnumerateTargets(string modelGroup, IReadOnlyList<Capability> requiredCapabilities)
     {
-        var group = Groups[input.ModelGroup];
-        IEnumerable<string> members = group.Models.Count > 0
-            ? group.Models
-            : Models.Keys.Order(StringComparer.OrdinalIgnoreCase);
-        var eligible = members.Where(id =>
-            group.CapabilityTags.All(Models[id].Capabilities.Contains) &&
-            input.RequiredCapabilities.All(Models[id].Capabilities.Contains));
-        var selected = eligible.FirstOrDefault(id => id.Equals(input.SpecificModel, StringComparison.OrdinalIgnoreCase))
-            ?? eligible.FirstOrDefault();
-        if (selected is null)
+        if (!Groups.TryGetValue(modelGroup, out var group))
         {
-            return null;
+            return [];
         }
 
-        var model = Models[selected];
-        var node = model.Nodes[0];
-        return new DispatchTarget(node, selected, Nodes[node].BaseUrl, model.BackendModel);
+        IEnumerable<string> members = group.Models.Count > 0 ? group.Models : Models.Keys;
+        var eligible = members.Where(id =>
+            group.CapabilityTags.All(Models[id].Capabilities.Contains) &&
+            requiredCapabilities.All(Models[id].Capabilities.Contains));
+
+        return Array.AsReadOnly(eligible.SelectMany(id =>
+        {
+            var model = Models[id];
+            return model.Nodes.Select(nodeId => new DispatchTarget(nodeId, id, Nodes[nodeId].BaseUrl, model.BackendModel));
+        }).ToArray());
     }
 
     private static Dictionary<string, string?> ReadSettings(IConfigurationSection routing)

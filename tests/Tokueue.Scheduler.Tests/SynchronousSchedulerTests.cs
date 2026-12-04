@@ -15,7 +15,7 @@ public sealed class SynchronousSchedulerTests
         var scheduler = new SynchronousScheduler(instanceId);
         using var lifetime = new CancellationTokenSource();
         var id = Guid.NewGuid();
-        var waiter = scheduler.Register(id, Target, lifetime.Token);
+        var waiter = scheduler.Register(id, [Target], lifetime.Token);
 
         scheduler.InstanceId.Should().Be(instanceId);
         scheduler.GetLive(id).Should().BeNull();
@@ -25,7 +25,7 @@ public sealed class SynchronousSchedulerTests
         await scheduler.WaitForWorkAsync(TestContext.Current.CancellationToken);
         scheduler.GetLive(id).Should().BeSameAs(waiter);
         scheduler.LiveSubmissionIds().Should().Equal(id);
-        waiter.Target.Should().Be(Target);
+        waiter.Targets.Should().Equal(Target);
         var completion = new InferenceResponse(200, "{}");
         waiter.Complete(completion);
         (await waiter.Response).Should().Be(completion);
@@ -38,12 +38,33 @@ public sealed class SynchronousSchedulerTests
     }
 
     [Fact]
+    public async Task Publishing_observations_wakes_the_scheduler_and_captures_an_immutable_case_insensitive_snapshot()
+    {
+        var scheduler = new SynchronousScheduler(Guid.NewGuid());
+        var observations = new DispatchObservations(scheduler);
+        observations.Snapshot.Should().BeEmpty();
+
+        var waiting = scheduler.WaitForWorkAsync(TestContext.Current.CancellationToken);
+        var incoming = new Dictionary<DispatchPair, DispatchObservation>
+        {
+            [Target.Pair] = new(AvailableSlots: 0)
+        };
+        observations.Publish(incoming);
+        incoming.Clear();
+
+        await waiting;
+        observations.Snapshot[new DispatchPair("NODE", "MODEL")].AvailableSlots.Should().Be(0);
+        observations.Publish(incoming);
+        observations.Snapshot.Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task Wakeups_coalesce_and_duplicate_waiters_do_not_replace_the_original()
     {
         var scheduler = new SynchronousScheduler(Guid.NewGuid());
         var id = Guid.NewGuid();
-        var waiter = scheduler.Register(id, Target, CancellationToken.None);
-        Assert.Throws<InvalidOperationException>(() => scheduler.Register(id, Target, CancellationToken.None));
+        var waiter = scheduler.Register(id, [Target], CancellationToken.None);
+        Assert.Throws<InvalidOperationException>(() => scheduler.Register(id, [Target], CancellationToken.None));
 
         scheduler.SignalCommitted(waiter);
         scheduler.SignalCommitted(waiter);

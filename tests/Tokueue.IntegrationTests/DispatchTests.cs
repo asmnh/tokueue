@@ -211,6 +211,146 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     }
 
     [Fact]
+    public async Task A_newer_immediate_waiter_runs_before_a_recent_batch_waiter_when_the_slot_frees()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var backend = await FakeBackend.StartAsync(async _ =>
+        {
+            await release.Task.WaitAsync(Deadline, TestCancellation);
+            return (200, Completion);
+        });
+        var queries = new SubmissionReadQueries();
+        await using var api = Start(backend, queries);
+        using var client = api.CreateClient();
+
+        var active = Complete(client, "active", cancellationToken: TestCancellation);
+        await backend.NextAsync();
+        try
+        {
+            var batch = Complete(client, "batch", cancellationToken: TestCancellation, expectedLatency: "batch");
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'batch' AND "Status" = 'Queued' """, 1);
+            var immediate = Complete(client, "immediate", cancellationToken: TestCancellation, expectedLatency: "immediate");
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, 2);
+
+            backend.CallCount.Should().Be(1);
+            release.TrySetResult();
+            using var activeResponse = await active;
+            using var batchResponse = await batch;
+            using var immediateResponse = await immediate;
+            activeResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+            batchResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+            immediateResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+            (await Scalar<bool>(
+                """
+                SELECT
+                    (SELECT a."StartedAt" FROM "DispatchAttempts" a JOIN "Submissions" s ON a."SubmissionId" = s."Id"
+                        WHERE s."SourceSystem" = 'immediate')
+                    <
+                    (SELECT a."StartedAt" FROM "DispatchAttempts" a JOIN "Submissions" s ON a."SubmissionId" = s."Id"
+                        WHERE s."SourceSystem" = 'batch')
+                """)).Should().BeTrue();
+
+            var queueReads = queries.Commands.Where(sql => sql.Contains("'Queued'", StringComparison.Ordinal));
+            queueReads.Should().NotBeEmpty().And.OnlyContain(sql =>
+                !sql.Contains("RequestBody", StringComparison.Ordinal) &&
+                !sql.Contains("Outcome", StringComparison.Ordinal) &&
+                !sql.Contains("SourceSystem", StringComparison.Ordinal));
+            var payloadReads = queries.Commands.Where(sql => sql.Contains("RequestBody", StringComparison.Ordinal));
+            payloadReads.Should().HaveCount(3).And.OnlyContain(sql => sql.Contains("'Dispatching'", StringComparison.Ordinal));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
+    public async Task Dispatch_uses_observations_published_after_admission_and_keeps_affinity_scoped_to_the_caller()
+    {
+        const string otherKey = "another-dispatch-key";
+        var hits = 0;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var primary = await FakeBackend.StartAsync(async _ =>
+        {
+            if (Interlocked.Increment(ref hits) == 1)
+            {
+                await release.Task.WaitAsync(Deadline, TestCancellation);
+            }
+            return (200, Completion);
+        });
+        await using var secondary = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        using var logs = new DispatchLogs();
+        await using var api = Start(primary).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs))
+                .ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["Routing:Nodes:secondary:BaseUrl"] = secondary.Address,
+                    ["Routing:Models:local:Nodes"] = "local,secondary"
+                })));
+        using var client = api.CreateClient();
+        var observations = api.Services.GetRequiredService<DispatchObservations>();
+        var active = Complete(client, "active", cancellationToken: TestCancellation);
+        await primary.NextAsync();
+
+        try
+        {
+            var body = Body[..^1] + ",\"prompt_cache_key\":\"shared-prefill\"}";
+            var queued = Complete(client, "queued", cancellationToken: TestCancellation, body: body);
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'queued' AND "Status" = 'Queued' """, 1);
+
+            observations.Publish(new Dictionary<DispatchPair, DispatchObservation>
+            {
+                [new DispatchPair("LOCAL", "LOCAL")] = new(AvailableSlots: 0),
+                [new DispatchPair("SECONDARY", "LOCAL")] = new(AvailableSlots: 1)
+            });
+            release.TrySetResult();
+            using var activeResponse = await active;
+            using var queuedResponse = await queued;
+            activeResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+            queuedResponse.StatusCode.Should().Be(HttpStatusCode.OK);
+            primary.CallCount.Should().Be(1);
+            secondary.CallCount.Should().Be(1);
+
+            observations.Publish(new Dictionary<DispatchPair, DispatchObservation>());
+            using var followUp = await Complete(client, "different-source", cancellationToken: TestCancellation, body: body);
+            followUp.StatusCode.Should().Be(HttpStatusCode.OK);
+            secondary.CallCount.Should().Be(2);
+
+            await Scalar<Guid>(
+                """
+                INSERT INTO "ApiKeys" ("Id", "Verifier", "CreatedAt")
+                    VALUES (gen_random_uuid(), upper(encode(sha256(convert_to('another-dispatch-key','UTF8')), 'hex')), now())
+                RETURNING "Id"
+                """);
+            using var other = await Complete(client, "other-caller", cancellationToken: TestCancellation, body: body, key: otherKey);
+            other.StatusCode.Should().Be(HttpStatusCode.OK);
+            primary.CallCount.Should().Be(2);
+            secondary.CallCount.Should().Be(2);
+
+            using var oneshot = await Complete(client, "oneshot", cancellationToken: TestCancellation, body: body, oneShot: true);
+            oneshot.StatusCode.Should().Be(HttpStatusCode.OK);
+            primary.CallCount.Should().Be(3);
+            secondary.CallCount.Should().Be(2);
+            (await Scalar<long>(
+                """
+                SELECT COUNT(*) FROM "DispatchAttempts" a JOIN "Submissions" s ON a."SubmissionId" = s."Id"
+                WHERE a."NodeId" = 'secondary' AND a."ModelId" = 'local' AND s."SourceSystem" IN ('queued', 'different-source')
+                """)).Should().Be(2);
+
+            var explained = logs.Fields.Single(fields => fields.Any(field => field.Key == "CacheHit" && field.Value is true));
+            explained.Select(field => field.Key).Should().Contain(
+                ["RoutingScore", "QueueAgeSeconds", "UrgencyBoost", "PreferredModel", "CacheHit",
+                 "IsResident", "LoadCost", "AvailableSlots", "MemoryPressure"]);
+            explained.Should().NotContain(field => Equals(field.Value, "shared-prefill") || Equals(field.Value, "different-source"));
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [Fact]
     public async Task Disconnect_cancels_the_upstream_request_and_durable_abandonment_wins_over_a_late_result()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -340,6 +480,47 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         backend.CallCount.Should().Be(reachedBackend ? 1 : 0);
         (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(reachedBackend ? 1 : 0);
         (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Interrupted' """)).Should().Be(reachedBackend ? 1 : 0);
+    }
+
+    [Fact]
+    public async Task Disconnect_during_the_selected_payload_read_interrupts_the_claim_without_calling_the_backend()
+    {
+        var paused = new PausePayloadRead();
+        var capture = new CaptureRequestCancellation();
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend, paused).WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IStartupFilter>(capture)));
+        api.UseKestrel();
+        using var client = api.CreateClient();
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+
+        var pending = Complete(client, "payload-disconnect", cancellationToken: disconnect.Token);
+        try
+        {
+            await paused.Started.Task.WaitAsync(Deadline, TestCancellation);
+            (await Scalar<long>(
+                """
+                SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON s."Id" = a."SubmissionId"
+                WHERE s."SourceSystem" = 'payload-disconnect' AND s."Status" = 'Dispatching' AND a."Status" = 'Started'
+                """)).Should().Be(1);
+
+            await disconnect.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            await WaitForCancellation(await capture.Token.Task.WaitAsync(Deadline, TestCancellation));
+            await Observe("""
+                SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON s."Id" = a."SubmissionId"
+                WHERE s."SourceSystem" = 'payload-disconnect' AND s."Status" = 'Abandoned' AND a."Status" = 'Interrupted'
+                """, 1);
+            backend.CallCount.Should().Be(0);
+        }
+        finally
+        {
+            paused.Resume.TrySetResult();
+        }
+
+        using var next = await Complete(client, "after-payload-disconnect", cancellationToken: TestCancellation);
+        next.StatusCode.Should().Be(HttpStatusCode.OK);
+        backend.CallCount.Should().Be(1);
     }
 
     [Fact]
@@ -549,7 +730,8 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
 
     private static async Task<HttpResponseMessage> Complete(
         HttpClient client, string source = "integration", bool asynchronous = false,
-        CancellationToken cancellationToken = default, string body = Body)
+        CancellationToken cancellationToken = default, string body = Body, string? expectedLatency = null,
+        string key = Key, bool oneShot = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, TestCancellation);
         deadline.CancelAfter(Deadline);
@@ -557,8 +739,16 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         {
             Content = new StringContent(body, Encoding.UTF8, "application/json")
         };
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", Key);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         request.Headers.Add("X-SourceSystem", source);
+        if (expectedLatency is not null)
+        {
+            request.Headers.Add("X-ExpectedLatency", expectedLatency);
+        }
+        if (oneShot)
+        {
+            request.Headers.Add("X-Oneshot", "true");
+        }
         if (asynchronous)
         {
             request.Headers.Add("X-Async", "true");
@@ -640,6 +830,27 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
             if (match)
             {
                 AdmissionId = admission?.Entity.Id;
+                Started.TrySetResult();
+                await Resume.Task.WaitAsync(Deadline, cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class PausePayloadRead : DbCommandInterceptor
+    {
+        private int paused;
+
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("SELECT s.\"RequestBody\"", StringComparison.Ordinal) &&
+                Interlocked.Exchange(ref paused, 1) == 0)
+            {
                 Started.TrySetResult();
                 await Resume.Task.WaitAsync(Deadline, cancellationToken);
             }
@@ -761,9 +972,27 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         }
     }
 
+    private sealed class SubmissionReadQueries : DbCommandInterceptor
+    {
+        public ConcurrentQueue<string> Commands { get; } = new();
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("SELECT", StringComparison.Ordinal) &&
+                command.CommandText.Contains("FROM \"Submissions\" AS s", StringComparison.Ordinal))
+            {
+                Commands.Enqueue(command.CommandText);
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
     private sealed class DispatchLogs : ILoggerProvider, ILogger
     {
         public ConcurrentQueue<string> Messages { get; } = new();
+        public ConcurrentQueue<IReadOnlyList<KeyValuePair<string, object?>>> Fields { get; } = new();
 
         public ILogger CreateLogger(string categoryName) => this;
         public void Dispose() { }
@@ -771,7 +1000,14 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
         public bool IsEnabled(LogLevel logLevel) => true;
 
         public void Log<TState>(
-            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+            LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
             Messages.Enqueue(formatter(state, exception));
+            if (state is IReadOnlyList<KeyValuePair<string, object?>> fields &&
+                fields.Any(field => field.Key == "RoutingScore"))
+            {
+                Fields.Enqueue(fields.ToArray());
+            }
+        }
     }
 }
