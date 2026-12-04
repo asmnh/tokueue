@@ -4,15 +4,18 @@ using Tokueue.InferenceClient;
 
 namespace Tokueue.Scheduler;
 
-public sealed record DispatchTarget(string NodeId, string ModelId, Uri BaseUrl, string BackendModel);
+public sealed record DispatchTarget(string NodeId, string ModelId, Uri BaseUrl, string BackendModel)
+{
+    public DispatchPair Pair => new(NodeId, ModelId);
+}
 
-public sealed class SynchronousWaiter(CancellationToken cancellation, DispatchTarget target)
+public sealed class SynchronousWaiter(CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets)
 {
     private readonly TaskCompletionSource<InferenceResponse> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int committed;
 
     public CancellationToken Cancellation { get; } = cancellation;
-    public DispatchTarget Target { get; } = target;
+    public IReadOnlyList<DispatchTarget> Targets { get; } = targets;
     public Task<InferenceResponse> Response => completion.Task;
     public bool IsLive => Volatile.Read(ref committed) != 0 && !Cancellation.IsCancellationRequested;
 
@@ -32,9 +35,9 @@ public sealed class SynchronousScheduler(Guid instanceId)
 
     public Guid InstanceId { get; } = instanceId;
 
-    public SynchronousWaiter Register(Guid id, DispatchTarget target, CancellationToken cancellation)
+    public SynchronousWaiter Register(Guid id, IReadOnlyList<DispatchTarget> targets, CancellationToken cancellation)
     {
-        var waiter = new SynchronousWaiter(cancellation, target);
+        var waiter = new SynchronousWaiter(cancellation, targets);
         if (!waiters.TryAdd(id, waiter))
         {
             throw new InvalidOperationException("The submission already has a synchronous waiter.");
@@ -45,8 +48,10 @@ public sealed class SynchronousScheduler(Guid instanceId)
     public void SignalCommitted(SynchronousWaiter waiter)
     {
         waiter.MarkCommitted();
-        wake.Writer.TryWrite(true);
+        Wake();
     }
+
+    public void Wake() => wake.Writer.TryWrite(true);
 
     public void Unregister(Guid id) => waiters.TryRemove(id, out _);
 

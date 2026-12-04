@@ -17,13 +17,20 @@ public static class DispatchStore
         error is DbUpdateException or NpgsqlException or TimeoutException ||
         error is InvalidOperationException { InnerException: NpgsqlException or TimeoutException };
 
-    public static Task<Submission?> ReadNextAsync(
+    public static Task<QueuedSubmission[]> ReadQueuedAsync(
         TokueueDbContext database, Guid instanceId, Guid[] liveIds, CancellationToken cancellationToken) =>
         OwnedSynchronousSubmissions(database, instanceId).AsNoTracking()
             .Where(submission => submission.Status == ExecutionStatus.Queued && liveIds.Contains(submission.Id))
-            .OrderBy(submission => submission.AcceptedAt)
-            .ThenBy(submission => submission.Id)
-            .FirstOrDefaultAsync(cancellationToken);
+            .Select(submission => new QueuedSubmission(submission.Id, submission.RequestId, submission.ApiKeyId,
+                submission.AcceptedAt, submission.ExpectedLatency, submission.SpecificModel, submission.PromptCacheKey, submission.OneShot))
+            .ToArrayAsync(cancellationToken);
+
+    public static Task<string?> ReadPayloadAsync(
+        TokueueDbContext database, Guid instanceId, Guid submissionId, CancellationToken cancellationToken) =>
+        OwnedSynchronousSubmissions(database, instanceId).AsNoTracking()
+            .Where(submission => submission.Id == submissionId && submission.Status == ExecutionStatus.Dispatching)
+            .Select(submission => submission.RequestBody)
+            .SingleOrDefaultAsync(cancellationToken);
 
     public static async Task<DispatchAttempt?> ClaimAsync(
         TokueueDbContext database,

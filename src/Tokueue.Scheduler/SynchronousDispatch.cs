@@ -12,9 +12,12 @@ public sealed class SynchronousDispatch(
     SynchronousScheduler scheduler,
     IDbContextFactory<TokueueDbContext> factory,
     IInferenceClient inference,
+    DispatchObservations observations,
+    TimeProvider clock,
     ILogger<SynchronousDispatch> logger) : BackgroundService
 {
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(1);
+    private readonly CacheAffinity affinity = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -35,26 +38,36 @@ public sealed class SynchronousDispatch(
                 return;
             }
 
-            var submission = await WithDatabaseRetryAsync(
-                (database, cancellation) => DispatchStore.ReadNextAsync(database, scheduler.InstanceId, live, cancellation),
+            var submissions = await WithDatabaseRetryAsync(
+                (database, cancellation) => DispatchStore.ReadQueuedAsync(database, scheduler.InstanceId, live, cancellation),
                 stoppingToken);
-            if (submission is null)
+            var requests = new List<DispatchRequest>(submissions.Length);
+            foreach (var submission in submissions)
+            {
+                if (scheduler.GetLive(submission.Id) is { } queuedWaiter)
+                {
+                    requests.Add(new DispatchRequest(submission, queuedWaiter.Targets));
+                }
+            }
+
+            var best = DispatchRanking.Rank(requests, observations.Snapshot, affinity, clock.GetUtcNow()).FirstOrDefault();
+            if (best is null)
             {
                 return;
             }
 
-            var waiter = scheduler.GetLive(submission.Id);
-            if (waiter is not null)
+            if (scheduler.GetLive(best.Submission.Id) is { } selectedWaiter)
             {
-                await DispatchAsync(submission, waiter, stoppingToken);
+                await DispatchAsync(best, selectedWaiter, stoppingToken);
             }
         }
     }
 
-    private async Task DispatchAsync(Submission submission, SynchronousWaiter waiter, CancellationToken stoppingToken)
+    private async Task DispatchAsync(RankedDispatch selected, SynchronousWaiter waiter, CancellationToken stoppingToken)
     {
         var attemptId = Guid.NewGuid();
-        var target = waiter.Target;
+        var submission = selected.Submission;
+        var target = selected.Target;
         var attempt = await WithDatabaseRetryAsync((database, cancellation) =>
             DispatchStore.ClaimAsync(database, new DispatchAttempt
             {
@@ -72,13 +85,31 @@ public sealed class SynchronousDispatch(
             return;
         }
 
+        var body = await WithDatabaseRetryAsync((database, cancellation) =>
+            waiter.Cancellation.IsCancellationRequested
+                ? Task.FromResult<string?>(null)
+                : DispatchStore.ReadPayloadAsync(database, scheduler.InstanceId, submission.Id, cancellation), stoppingToken);
+        if (body is null || waiter.Cancellation.IsCancellationRequested)
+        {
+            return;
+        }
+
+        var score = selected.Score;
+        logger.LogInformation(
+            "Ranked submission {SubmissionId} on router instance {RouterInstanceId} for node {NodeId} and model {ModelId}: " +
+            "score {RoutingScore}, age {QueueAgeSeconds}s, urgency {UrgencyBoost}, preferred model {PreferredModel}, cache hit {CacheHit}, " +
+            "resident {IsResident}, load cost {LoadCost}, available slots {AvailableSlots}, memory pressure {MemoryPressure}",
+            submission.Id, scheduler.InstanceId, target.NodeId, target.ModelId, score.Total, score.QueueAgeSeconds, score.UrgencyBoost,
+            score.PreferredModel, score.CacheHit, score.IsResident, score.LoadCost, score.AvailableSlots, score.MemoryPressure);
+
+        affinity.Forget(target.Pair);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(waiter.Cancellation, stoppingToken);
         var started = Stopwatch.GetTimestamp();
         InferenceResponse response;
         try
         {
             response = await inference.CompleteChatAsync(
-                new InferenceRequest(target.BaseUrl, target.BackendModel, submission.RequestBody, submission.OneShot), lifetime.Token);
+                new InferenceRequest(target.BaseUrl, target.BackendModel, body, submission.OneShot), lifetime.Token);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
@@ -104,6 +135,10 @@ public sealed class SynchronousDispatch(
 
         if (completion == DispatchCompletion.Committed)
         {
+            if (response.IsSuccess)
+            {
+                affinity.Record(submission, target.Pair);
+            }
             logger.LogInformation(
                 "Dispatch attempt {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
                 "used node {NodeId} and model {ModelId} with status {ResponseStatusCode}, queue wait {QueueMilliseconds} ms and inference {InferenceMilliseconds} ms",

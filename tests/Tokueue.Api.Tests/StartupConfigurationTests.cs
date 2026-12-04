@@ -133,49 +133,48 @@ public sealed class StartupConfigurationTests
         routing.Models["m"].Capabilities.Should().BeEmpty();
     }
 
-    [Theory]
-    [InlineData("preferred", "preferred")]
-    [InlineData("m", "preferred")]
-    [InlineData("external", "preferred")]
-    [InlineData(null, "preferred")]
-    public void Group_membership_and_capabilities_take_precedence_over_the_specific_model(
-        string? specific, string expected)
+    [Fact]
+    public void Explicit_group_enumerates_every_node_of_each_member_with_all_required_capabilities()
     {
         var configuration = Defaults();
         configuration["Routing:Nodes:second:BaseUrl"] = "http://second.example";
-        configuration["Routing:Models:m:Capabilities"] = "vision";
+        configuration["Routing:Nodes:third:BaseUrl"] = "http://third.example";
+        configuration["Routing:Models:m:Capabilities"] = "vision,tool_use";
+        configuration["Routing:Models:m:Nodes"] = "local,SECOND";
         configuration["Routing:Models:preferred:BackendModel"] = "served";
         configuration["Routing:Models:preferred:Capabilities"] = "vision,tool_use";
-        configuration["Routing:Models:preferred:Nodes"] = "second,local";
+        configuration["Routing:Models:preferred:Nodes"] = "third,local";
+        configuration["Routing:Models:text:BackendModel"] = "text";
+        configuration["Routing:Models:text:Capabilities"] = "tool_use";
+        configuration["Routing:Models:text:Nodes"] = "local";
         configuration["Routing:Models:external:BackendModel"] = "other";
         configuration["Routing:Models:external:Capabilities"] = "vision,tool_use";
         configuration["Routing:Models:external:Nodes"] = "local";
-        configuration["Routing:Groups:default:Models"] = "m,preferred";
+        configuration["Routing:Groups:default:Models"] = "m,preferred,text";
         var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), []);
 
-        var target = routing.Resolve(new AdmissionInput(
-            "DEFAULT", specific, LatencyClass.Conversation, false, null, [Capability.ToolUse], "unknown", null));
+        var targets = routing.EnumerateTargets("DEFAULT", [Capability.Vision, Capability.ToolUse]);
 
-        target!.ModelId.Should().Be(expected);
-        target.BaseUrl.Should().Be(new Uri("http://second.example"));
-        target.BackendModel.Should().Be("served");
+        targets.Select(target => (target.NodeId, target.ModelId, target.BackendModel)).Should().BeEquivalentTo(
+            [("local", "m", "file-model"), ("SECOND", "m", "file-model"),
+             ("third", "preferred", "served"), ("local", "preferred", "served")]);
+        targets.Single(target => target.NodeId == "third").BaseUrl.Should().Be(new Uri("http://third.example"));
     }
 
     [Fact]
-    public void Capability_groups_select_models_with_all_group_and_request_tags_and_honor_eligible_preferences()
+    public void Capability_groups_enumerate_models_with_all_group_and_request_tags()
     {
         var configuration = Defaults();
         configuration["Routing:Models:m:Capabilities"] = "vision,tool_use";
-        configuration["Routing:Models:alt:Capabilities"] = "vision,tool_use";
+        configuration["Routing:Models:alt:Capabilities"] = "vision";
         configuration["Routing:Models:alt:BackendModel"] = "alt-served";
         configuration["Routing:Models:alt:Nodes"] = "local";
         configuration["Routing:Groups:tool:CapabilityTags"] = "tool_use";
         var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), []);
-        var input = new AdmissionInput(
-            "tool", null, LatencyClass.Conversation, false, null, [Capability.Vision], "unknown", null);
-        routing.Resolve(input)!.ModelId.Should().Be("alt");
-        routing.Resolve(input with { SpecificModel = "M" })!.ModelId.Should().Be("m");
-        routing.Resolve(input with { RequiredCapabilities = [Capability.Parse("audio")] }).Should().BeNull();
+
+        routing.EnumerateTargets("tool", [Capability.Vision]).Select(target => target.ModelId).Should().Equal("m");
+        routing.EnumerateTargets("tool", [Capability.Parse("audio")]).Should().BeEmpty();
+        routing.EnumerateTargets("missing", []).Should().BeEmpty();
     }
 
     [Theory]

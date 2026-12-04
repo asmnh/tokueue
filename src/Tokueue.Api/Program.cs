@@ -21,6 +21,8 @@ builder.Services.AddSingleton(services => new SynchronousAbandonment(
     services.GetRequiredService<ILogger<SynchronousAbandonment>>()));
 builder.Services.AddHostedService(services => services.GetRequiredService<SynchronousAbandonment>());
 builder.Services.AddSingleton(new SynchronousScheduler(instanceId));
+builder.Services.AddSingleton<DispatchObservations>();
+builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 builder.Services.AddHostedService<SynchronousDispatch>();
