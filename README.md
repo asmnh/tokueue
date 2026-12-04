@@ -1,6 +1,6 @@
 # Tokueue
 
-Tokueue is a scaffold for an OpenAI-compatible LLM proxy that routes requests to heterogeneous inference machines in a homelab. It targets a single running instance, with ephemeral state in memory and durable state in PostgreSQL. The API currently starts the host and applies database migrations. Proxy endpoints and scheduling behavior are still to come.
+Tokueue is an OpenAI-compatible LLM proxy in development for heterogeneous inference machines in a homelab. Milestone 1 admits chat completion requests and recovers durable work on startup. Tokueue runs as a single instance, with ephemeral state in memory and durable state in PostgreSQL.
 
 The [development roadmap](ROADMAP.md) covers the submission contract, scheduler, callback delivery and acceptance tests.
 
@@ -17,16 +17,39 @@ The [development roadmap](ROADMAP.md) covers the submission contract, scheduler,
 
 ## Develop
 
-Install the .NET SDK specified in `global.json` and start a Docker-compatible engine. From the repository root, run `dotnet test Tokueue.slnx`. Each source project has a matching xUnit v3 unit test project. The integration suite starts PostgreSQL with Testcontainers and exercises API startup twice against the same database.
+Install the .NET SDK specified in `global.json` and start a Docker-compatible engine. From the repository root, run `dotnet test Tokueue.slnx`. Each source project has a matching xUnit v3 unit test project. The integration suite uses PostgreSQL Testcontainers to exercise migrations, admission, client disconnects, and durable recovery across restarts.
 
 To run the API, use an existing PostgreSQL database and a role with schema migration privileges. Set the connection string in `src/Tokueue.Api/appsettings.Development.json` for local development or supply it through the environment. Keep passwords outside version control.
 
 ```sh
 export ConnectionStrings__Postgres='Host=localhost;Database=tokueue;Username=tokueue;Password=YOUR_PASSWORD'
+export Bootstrap__ApiKey='YOUR_HIGH_ENTROPY_BEARER_TOKEN'
 dotnet run --project src/Tokueue.Api
 ```
 
-ASP.NET loads `appsettings.json`, then environment-specific settings, environment variables and command-line overrides in increasing priority. Future mutable settings can use database overrides. The initial migration establishes EF migration history on startup and leaves the application schema empty.
+On first initialization, supply one high-entropy bearer token in `Bootstrap__ApiKey` or the path to a mounted secret in `Bootstrap__ApiKeyFile`. Tokueue stores its SHA-256 verifier and records that initialization took place. Keep the token for clients. Later starts can omit both bootstrap settings. Setting `"RevokedAt"` on the key row in `"ApiKeys"` makes that key unusable, and startup will never reseed it. Startup applies pending migrations before accepting traffic.
+
+### Admission
+
+Send `POST /v1/chat/completions` with `Authorization: Bearer …`, an application/json body, a configured `model` alias, and a nonempty `messages` array. The default configuration includes the alias `default`. Admission accepts text messages, image URL parts in user messages, and function tools and tool calls. It adds `vision` or `tool_use` to the required capabilities when the payload uses those features. Generation settings such as `temperature` and `response_format` are stored with the original JSON for validation and execution by a backend in a later milestone. The [submission contract](ROADMAP.md#submission-contract) describes the routing and attribution headers supported at admission.
+
+- With `X-Async: true`, provide an absolute HTTP or HTTPS `X-CallbackUrl` without credentials or a fragment. After committing the request and its destination together, the API returns `201 Created` with `{"submission_id":"…"}`. Asynchronous work survives restart. Callback execution and destination policy arrive in a later milestone.
+- Synchronous admissions remain queued and wait on the connection. A client disconnect abandons its queued submission, and startup abandons outstanding synchronous work from a previous instance. Inference execution begins in milestone 2.
+- Streaming, audio, legacy function calling, and web search return `unsupported_option`. Invalid requests use the OpenAI error envelope. The API adds a new `X-Request-Id` to every response and records it alongside the submission ID and accepting router instance ID.
+
+### Routing configuration
+
+Tokueue validates the effective routing configuration on startup. File defaults come first, followed by ASP.NET runtime configuration (environment variables and command-line overrides), then persisted values from `"RoutingOverrides"`. The PostgreSQL connection and bootstrap settings come directly from ASP.NET configuration. Restart the router to activate changed settings.
+
+`Routing:Nodes:<id>:BaseUrl` takes an HTTP or HTTPS URL. `Routing:Models:<id>` accepts `BackendModel`, `Nodes` and optional `Capabilities`. `Routing:Groups:<alias>` accepts exactly one of `Models` for explicit membership and `CapabilityTags` to select models that have all the listed tags. Each list uses comma-separated values. An override replaces the entire list, and an empty value clears it. Node and model IDs and aliases are case-insensitive. Backend model names and capability tags retain their original case.
+
+For example, set `Routing__Nodes__local__BaseUrl` in the environment to change the default node's server address. The following persisted override disables the default alias, including when a runtime setting enables it.
+
+```sql
+INSERT INTO "RoutingOverrides" ("Key", "Value")
+VALUES ('Routing:Groups:default:Enabled', 'false')
+ON CONFLICT ("Key") DO UPDATE SET "Value" = EXCLUDED."Value";
+```
 
 When the model changes, generate the migration from the repository root.
 
@@ -37,8 +60,9 @@ dotnet ef migrations add MigrationName --project src/Tokueue.Data.Postgres --sta
 
 ## Container
 
-CI builds and tests pull requests. A passing build on `main` publishes `ghcr.io/asmnh/tokueue` with `latest` and `sha-<full-commit>` tags. The container listens on port 8080. Set `ConnectionStrings__Postgres` to a connection string with a database hostname reachable from the container.
+CI builds and tests pull requests. A passing build on `main` publishes `ghcr.io/asmnh/tokueue` with `latest` and `sha-<full-commit>` tags. The container listens on port 8080. Set `ConnectionStrings__Postgres` to a connection string with a database hostname reachable from the container. For a fresh database, set `Bootstrap__ApiKey` or mount a readable secret and point `Bootstrap__ApiKeyFile` at its path inside the container.
 
 ```sh
-docker run --rm -p 8080:8080 -e ConnectionStrings__Postgres ghcr.io/asmnh/tokueue:latest
+docker run --rm -p 8080:8080 \
+  -e ConnectionStrings__Postgres -e Bootstrap__ApiKey ghcr.io/asmnh/tokueue:latest
 ```

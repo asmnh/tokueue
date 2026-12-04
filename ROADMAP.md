@@ -2,7 +2,7 @@
 
 The first usable release should let an OpenAI client submit a chat completion to a model group, wait while Tokueue finds eligible hardware, and receive the backend result. A caller that opts into asynchronous execution should be able to disconnect after acceptance and receive the result by callback, even across a router restart.
 
-The .NET solution, PostgreSQL migration at startup, container image and CI already exist. The milestones below are planned work. Start with one non-streaming chat completion, one configured model alias and one llama.cpp machine. Keep that path working while adding routing choices and delivery modes.
+The .NET solution, container image and CI are in place. Milestone 1 implements request admission, PostgreSQL migrations at startup, and durable recovery. Milestone 2 is next and will complete one non-streaming chat completion through a configured model alias and one llama.cpp machine. Keep that path working while adding routing choices and delivery modes.
 
 ## Submission contract
 
