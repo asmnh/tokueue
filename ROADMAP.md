@@ -2,7 +2,7 @@
 
 The first usable release should let an OpenAI client submit a chat completion to a model group, wait while Tokueue finds eligible hardware, and receive the backend result. A caller that opts into asynchronous execution should be able to disconnect after acceptance and receive the result by callback, even across a router restart.
 
-Milestones 1 through 3 are implemented. Milestone 4 now runs asynchronous completions in the shared fleet scheduler and records their outcomes for delivery. Callback delivery across restarts follows separately. [Current contract and setup](README.md#chat-completions-contract)
+Milestones 1 through 4 are implemented. The shared fleet scheduler runs asynchronous completions, and the callback worker delivers stored outcomes across restarts. [Current contract and setup](README.md#chat-completions-contract)
 
 ## Submission contract
 
@@ -62,7 +62,7 @@ Target a documented llama.cpp server build and operating mode for integration. I
 
 Validate callback destinations at admission and delivery. Support configured homelab recipients and prevent arbitrary forwarding into management or metadata services. Define allowed schemes and destinations, connection timeouts and redirect handling. Keep the inbound API credential out of outbound calls.
 
-Commit the terminal inference outcome and pending delivery together. A delivery worker reads due rows from PostgreSQL, POSTs the stored OpenAI success or error body, includes stable submission and delivery IDs, and records the outcome. Treat a successful HTTP acknowledgment as delivered. Retry transient failures with bounded backoff and retain a terminal delivery failure after the configured limit. Delivery is at least once. A receiver can deduplicate by delivery ID if its acknowledgment is lost.
+Commit the terminal inference outcome and pending delivery together. A delivery worker reads due rows from PostgreSQL, POSTs the stored OpenAI success or error body, includes stable submission and delivery IDs, and records the outcome. Treat a successful HTTP acknowledgment as delivered. Retry transient failures with bounded backoff and retain a terminal delivery failure after the configured limit. A lost acknowledgment can repeat a POST within the configured attempt limit. The receiver can deduplicate by delivery ID.
 
 Handle the crash window between recording dispatch intent and receiving a backend reply. Reconcile an interrupted async attempt when the backend supports it. If execution is uncertain and cannot be reconciled, persist an explicit interrupted outcome and deliver that error by default. Retry inference only when the earlier attempt is known not to have run or an explicit retry policy permits duplicate computation. Retrying callback delivery always reuses the stored outcome.
 
@@ -80,7 +80,7 @@ Add a periodic, batched purge of fulfilled submissions and stored asynchronous r
 
 ## Delivery order and future work
 
-Milestone 4 is next, followed by streaming, telemetry and retention work in milestone 5. Apply the repository's TDD and full unit coverage requirements throughout, with PostgreSQL Testcontainers for persistence and restart tests. Keep real-model smoke tests separate from routine PR CI so contributors can run the suite without inference hardware.
+Milestone 5 adds streaming, telemetry and retention. Apply the repository's TDD and full unit coverage requirements throughout, with PostgreSQL Testcontainers for persistence and restart tests. Keep real-model smoke tests separate from routine PR CI so contributors can run the suite without inference hardware.
 
 Future operational endpoints and a dashboard can expose queue age, node health and residency, dispatch history and callback backlog from the same recorded state. Their API and UI design are deferred.
 

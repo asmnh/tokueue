@@ -132,6 +132,11 @@ public sealed class CallbackDestinationPolicy
                 values.Add(setting.Path, ReadScalar(setting));
                 continue;
             }
+            if (KeyEquals(setting.Key, "Delivery"))
+            {
+                // CallbackDeliveryOptions validates this section independently of the destination policy.
+                continue;
+            }
             if (!KeyEquals(setting.Key, "Destinations"))
             {
                 throw Invalid(root, "use known callback settings");

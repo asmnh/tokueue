@@ -12,9 +12,12 @@ var bootstrapVerifier = BootstrapCredential.ReadVerifier(builder.Configuration);
 var instanceId = Guid.NewGuid();
 RoutingConfiguration? activeRouting = null;
 CallbackDestinationPolicy? activeCallbacks = null;
+CallbackDeliveryOptions? activeDelivery = null;
 builder.Services.AddSingleton(_ => activeRouting ?? throw new InvalidOperationException("Routing startup has not completed."));
 builder.Services.AddSingleton(_ => activeCallbacks ?? throw new InvalidOperationException("Callback startup has not completed."));
+builder.Services.AddSingleton(_ => activeDelivery ?? throw new InvalidOperationException("Callback startup has not completed."));
 builder.Services.AddSingleton<CallbackTransport>();
+builder.Services.AddSingleton<ICallbackDeliveryStore, CallbackStore>();
 builder.Services.AddSingleton(services =>
     new ModelDownloadOptions(services.GetRequiredService<RoutingConfiguration>().AllowModelDownloads));
 // Admission logs storage failures without exception details, which may contain the stored payload.
@@ -54,9 +57,16 @@ builder.Services.AddSingleton(services =>
 builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddSingleton<IAsynchronousRouting, AsynchronousRouting>();
 builder.Services.AddHostedService<FleetDispatch>();
+builder.Services.AddSingleton<Func<DueCallback, CancellationToken, Task<CallbackSendResult>>>(services =>
+{
+    var transport = services.GetRequiredService<CallbackTransport>();
+    return (callback, cancellationToken) => transport.SendAsync(
+        callback.Destination, callback.SubmissionId, callback.Id, callback.Body, cancellationToken);
+});
+builder.Services.AddHostedService<CallbackDeliveryWorker>();
 
 var app = builder.Build();
-(activeRouting, activeCallbacks) = await DatabaseStartup.InitializeAsync(
+(activeRouting, activeCallbacks, activeDelivery) = await DatabaseStartup.InitializeAsync(
     app.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>(),
     builder.Configuration.GetSection("Routing"), builder.Configuration.GetSection("Callbacks"),
     bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);

@@ -855,6 +855,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             {
                 services.Remove(services.Single(service => service.ImplementationType == typeof(FleetDispatch)));
                 services.Remove(services.Single(service => service.ImplementationType == typeof(Tokueue.Api.FleetObserver)));
+                services.Remove(services.Single(service => service.ImplementationType == typeof(Tokueue.Api.CallbackDeliveryWorker)));
             });
             builder.UseUrls("http://127.0.0.1:0");
             builder.UseSetting("ConnectionStrings:Postgres", connectionString);
