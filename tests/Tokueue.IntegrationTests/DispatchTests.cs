@@ -483,6 +483,47 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
     }
 
     [Fact]
+    public async Task Disconnect_during_the_selected_payload_read_interrupts_the_claim_without_calling_the_backend()
+    {
+        var paused = new PausePayloadRead();
+        var capture = new CaptureRequestCancellation();
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend, paused).WithWebHostBuilder(builder =>
+            builder.ConfigureServices(services => services.AddSingleton<IStartupFilter>(capture)));
+        api.UseKestrel();
+        using var client = api.CreateClient();
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+
+        var pending = Complete(client, "payload-disconnect", cancellationToken: disconnect.Token);
+        try
+        {
+            await paused.Started.Task.WaitAsync(Deadline, TestCancellation);
+            (await Scalar<long>(
+                """
+                SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON s."Id" = a."SubmissionId"
+                WHERE s."SourceSystem" = 'payload-disconnect' AND s."Status" = 'Dispatching' AND a."Status" = 'Started'
+                """)).Should().Be(1);
+
+            await disconnect.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+            await WaitForCancellation(await capture.Token.Task.WaitAsync(Deadline, TestCancellation));
+            await Observe("""
+                SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON s."Id" = a."SubmissionId"
+                WHERE s."SourceSystem" = 'payload-disconnect' AND s."Status" = 'Abandoned' AND a."Status" = 'Interrupted'
+                """, 1);
+            backend.CallCount.Should().Be(0);
+        }
+        finally
+        {
+            paused.Resume.TrySetResult();
+        }
+
+        using var next = await Complete(client, "after-payload-disconnect", cancellationToken: TestCancellation);
+        next.StatusCode.Should().Be(HttpStatusCode.OK);
+        backend.CallCount.Should().Be(1);
+    }
+
+    [Fact]
     public async Task Abandonment_waiting_on_the_claim_lock_interrupts_the_just_committed_attempt()
     {
         var beforeCommit = new PauseClaimCommit();
@@ -789,6 +830,27 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
             if (match)
             {
                 AdmissionId = admission?.Entity.Id;
+                Started.TrySetResult();
+                await Resume.Task.WaitAsync(Deadline, cancellationToken);
+            }
+            return result;
+        }
+    }
+
+    private sealed class PausePayloadRead : DbCommandInterceptor
+    {
+        private int paused;
+
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command, CommandEventData eventData, InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.StartsWith("SELECT s.\"RequestBody\"", StringComparison.Ordinal) &&
+                Interlocked.Exchange(ref paused, 1) == 0)
+            {
                 Started.TrySetResult();
                 await Resume.Task.WaitAsync(Deadline, cancellationToken);
             }
