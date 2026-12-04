@@ -7,7 +7,7 @@ namespace Tokueue.Api;
 
 internal static class DatabaseStartup
 {
-    public static async Task<(RoutingConfiguration Routing, CallbackDestinationPolicy Callbacks)> InitializeAsync(
+    public static async Task<(RoutingConfiguration Routing, CallbackDestinationPolicy Callbacks, CallbackDeliveryOptions Delivery)> InitializeAsync(
         IDbContextFactory<TokueueDbContext> factory,
         IConfigurationSection routingSettings,
         IConfigurationSection callbackSettings,
@@ -24,11 +24,15 @@ internal static class DatabaseStartup
         static bool IsCallback(KeyValuePair<string, string> option) =>
             option.Key.StartsWith("Callbacks:", StringComparison.OrdinalIgnoreCase);
         var routing = RoutingConfiguration.Load(routingSettings, overrides.Where(option => !IsCallback(option)));
-        var callbacks = CallbackDestinationPolicy.Load(callbackSettings, overrides.Where(IsCallback));
+        static bool IsDelivery(KeyValuePair<string, string> option) =>
+            option.Key.StartsWith("Callbacks:Delivery:", StringComparison.OrdinalIgnoreCase);
+        var callbacks = CallbackDestinationPolicy.Load(callbackSettings, overrides.Where(option => IsCallback(option) && !IsDelivery(option)));
+        var delivery = CallbackDeliveryOptions.Load(callbackSettings.GetSection("Delivery"), overrides.Where(IsDelivery));
 
         await using var transaction = await database.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken);
-        // A previous executor's claim or outcome commit may still be in flight when this host starts.
-        await database.Database.ExecuteSqlRawAsync("""LOCK TABLE "Submissions" IN SHARE ROW EXCLUSIVE MODE""", cancellationToken);
+        // Wait for previous dispatch and delivery writes using the same table order as outcome commits.
+        await database.Database.ExecuteSqlRawAsync(
+            """LOCK TABLE "Submissions", "CallbackDeliveries" IN SHARE ROW EXCLUSIVE MODE""", cancellationToken);
         var now = DateTimeOffset.UtcNow;
         if (!await database.DatabaseInitializations.AnyAsync(cancellationToken))
         {
@@ -57,10 +61,11 @@ internal static class DatabaseStartup
                 .SetProperty(attempt => attempt.CompletedAt, now), cancellationToken);
 
         var abandoned = await SubmissionStore.AbandonAsync(outstanding, now, cancellationToken);
+        var recovered = await CallbackStore.RecoverInterruptedAsync(database, now, delivery.MaxAttempts, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         logger.LogInformation(
-            "Router instance {RouterInstanceId} abandoned {AbandonedCount} synchronous submissions and interrupted {InterruptedCount} asynchronous submissions at startup",
-            instanceId, abandoned, interrupted);
-        return (routing, callbacks);
+            "Router instance {RouterInstanceId} abandoned {AbandonedCount} synchronous submissions, interrupted {InterruptedCount} asynchronous submissions, and recovered {RecoveredCount} callbacks at startup",
+            instanceId, abandoned, interrupted, recovered);
+        return (routing, callbacks, delivery);
     }
 }

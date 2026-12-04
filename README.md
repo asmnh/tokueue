@@ -1,6 +1,6 @@
 # Tokueue
 
-Tokueue is an OpenAI-compatible LLM proxy for homelab inference machines. It runs non-streaming Chat Completions across llama.cpp machines and manages model residency on compatible routers. Tokueue runs as a single instance, with in-memory HTTP waiters and durable state in PostgreSQL.
+Tokueue is an OpenAI-compatible LLM proxy for homelab inference machines. It runs non-streaming Chat Completions across llama.cpp machines, manages model residency on compatible routers, and delivers asynchronous results to configured callback recipients. Tokueue runs as a single instance, with in-memory HTTP waiters and durable state in PostgreSQL.
 
 The [development roadmap](ROADMAP.md) covers the submission contract, scheduler, callback delivery and acceptance tests.
 
@@ -17,7 +17,7 @@ The [development roadmap](ROADMAP.md) covers the submission contract, scheduler,
 
 ## Develop
 
-Install the .NET SDK specified in `global.json` and start a Docker-compatible engine. From the repository root, run `dotnet test Tokueue.slnx`. Each source project has a matching xUnit v3 unit test project. The integration suite uses PostgreSQL Testcontainers and a deterministic inference backend to exercise startup, admission, dispatch, failure, disconnects, and restart recovery.
+Install the .NET SDK specified in `global.json` and start a Docker-compatible engine. From the repository root, run `dotnet test Tokueue.slnx`. Each source project has a matching xUnit v3 unit test project. The integration suite uses PostgreSQL Testcontainers and a deterministic inference backend to exercise startup, admission, dispatch, failure, disconnects, callback delivery, and restart recovery.
 
 ## Run a local completion
 
@@ -80,7 +80,7 @@ Streaming, remote image URLs, and unsupported non-null options return `unsupport
 
 - New submissions, fleet updates, released capacity and a periodic tick wake scheduling. Each pass ranks queued asynchronous work alongside synchronous work with a live waiter. Urgency gives recent requests a head start, and waiting longer raises priority. Equal scores follow admission order and stable IDs. Tokueue commits each dispatch attempt before contacting llama.cpp and releases its capacity when inference ends. Dispatch logs include queue wait and inference duration alongside the request, submission, router instance and attempt IDs.
 - For a synchronous request, disconnecting releases the waiter and propagates cancellation to any active backend HTTP call. PostgreSQL records the abandonment when available. A late outcome cannot reopen an abandoned submission. During a transient storage failure, Tokueue retries the database operation with the same attempt and result. The backend call runs once for that attempt.
-- With `X-Async: true` and an approved `X-CallbackUrl`, the API commits the submission and callback destination and returns `201 Created` with `{"submission_id":"…"}`. The client can leave after acceptance. Tokueue atomically stores either the result or an OpenAI-shaped error and makes the original callback delivery pending. Sending the callback is a separate step.
+- With `X-Async: true` and an approved `X-CallbackUrl`, the API commits the submission and callback destination and returns `201 Created` with `{"submission_id":"…"}`. The client can leave after acceptance. Tokueue atomically stores either the result or an OpenAI-shaped error and makes the original callback delivery pending. The callback worker sends that stored outcome.
 - On startup, queued asynchronous submissions resume. Earlier synchronous waiters are abandoned, and unfinished synchronous attempts are interrupted. The llama.cpp adapter cannot look up an unfinished inference after a restart. By default Tokueue records `execution_interrupted` for an ambiguous asynchronous attempt and makes its callback pending. It preserves any already-stored outcome and can retry a dispatch known to have deferred before inference.
 
 ## Callback destinations
@@ -95,6 +95,24 @@ export Callbacks__Destinations__home__Addresses='192.168.10.20/32'
 `Callbacks:Destinations:<id>:Addresses` is a comma-separated list of IPv4 or IPv6 CIDRs. Use an address and prefix length, such as `192.168.10.0/24` or `fd31::/64`. The prefix authorizes the whole subnet, even when the supplied address contains host bits. A bare IP is shorthand for a single-address prefix (`/32` or `/128`). A literal-IP URL must be within an allowed network. For a hostname, the transport resolves it on each delivery attempt, connects directly to an approved result, and keeps the configured hostname for HTTP and HTTPS certificate validation. This applies to single-address prefixes too. IPv4-mapped DNS results are evaluated as IPv4. Use narrow networks and configure only recipients authorized to receive full inference results. Broad prefixes, including an explicit `/0`, authorize DNS results throughout the listed networks.
 
 The same policy is checked before each callback POST, including for previously queued destinations. Disable a recipient with `Callbacks:Destinations:<id>:Enabled=false`. Configuration follows file defaults, environment or command-line settings, then values in `"RoutingOverrides"`. Restart Tokueue to activate changes. `Callbacks:TimeoutMs` defaults to 10000 and accepts 1–60000 milliseconds to resolve the hostname, connect, upload the POST, and receive response headers. Callback POSTs carry the stored result and stable `X-Tokueue-Submission-Id` and `X-Tokueue-Delivery-Id` headers. The transport returns redirect status to the delivery worker and disables proxies, cookies and inbound authorization and trace forwarding. Tokueue omits callback URLs and payloads from application logs.
+
+### Callback delivery
+
+The worker POSTs the stored success payload or OpenAI error envelope as `application/json`. A `2xx` response acknowledges receipt. A connection failure, timeout, `408`, `429`, or `5xx` schedules another attempt. Other responses, including redirects, and destinations denied by policy end the delivery. Delays double from `InitialBackoffMs` after the first failed attempt and stop increasing at `MaxBackoffMs`. PostgreSQL stores the next due time and the worker polls for due rows. A slow destination occupies one worker slot while other configured URLs can use the remaining slots.
+
+Provide the following settings under `Callbacks:Delivery` using the same configuration precedence as callback destinations.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `MaxAttempts` | 8 | Total claims per delivery, including an attempt interrupted by shutdown. |
+| `MaxConcurrentReceivers` | 4 | Maximum concurrent attempts, with one active attempt per configured URL. |
+| `PollIntervalMs` | 250 | Poll interval for due deliveries and storage retries. |
+| `InitialBackoffMs` | 1000 | Delay after the first transient failure. |
+| `MaxBackoffMs` | 60000 | Maximum retry delay. |
+
+Use `X-Tokueue-Delivery-Id` as the receiver's deduplication key and acknowledge repeated deliveries after recording the result durably. A lost acknowledgment can repeat a POST with the same IDs and body. If Tokueue receives an acknowledgment while PostgreSQL is unavailable, the running process retries the completion write with that acknowledgment. After a restart, a delivery whose acknowledgment was never committed is retried when attempts remain. An interrupted final attempt becomes exhausted because the receiver may already have accepted it. Callback attempts only use the stored inference result.
+
+`"CallbackDeliveries"` retains the last failure, attempt count, last attempt time, next due time and terminal completion time. Each attempt is logged with its submission and delivery IDs and result. Operators can use those IDs to inspect retries even after a later attempt succeeds.
 
 ## Routing configuration
 

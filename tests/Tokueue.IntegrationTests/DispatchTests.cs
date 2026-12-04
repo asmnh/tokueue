@@ -1422,11 +1422,14 @@ public sealed class DispatchTests(AdmissionPostgres postgres) : IClassFixture<Ad
                     ["Callbacks:Destinations:integration:Addresses"] = "127.0.0.1"
                 }));
 
-            if (interceptor is not null)
+            builder.ConfigureServices(services =>
             {
-                builder.ConfigureServices(services =>
-                    services.ConfigureDbContext<TokueueDbContext>(options => options.AddInterceptors(interceptor)));
-            }
+                services.Remove(services.Single(service => service.ImplementationType == typeof(Tokueue.Api.CallbackDeliveryWorker)));
+                if (interceptor is not null)
+                {
+                    services.ConfigureDbContext<TokueueDbContext>(options => options.AddInterceptors(interceptor));
+                }
+            });
         });
 
     private static async Task<HttpResponseMessage> Complete(

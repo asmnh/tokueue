@@ -393,6 +393,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             {
                 services.AddSingleton<IInferenceMachineClient>(backend);
                 services.AddSingleton<IInferenceClient>(backend);
+                services.Remove(services.Single(service => service.ImplementationType == typeof(Tokueue.Api.CallbackDeliveryWorker)));
                 if (manualObservations)
                 {
                     services.Remove(services.Single(service => service.ImplementationType == typeof(Tokueue.Api.FleetObserver)));
