@@ -33,6 +33,27 @@ public sealed class StartupConfigurationTests
         routing.Groups["vision"].CapabilityTags.Should().Equal(Capability.Vision, Capability.Parse("OCR:v2"));
     }
 
+    [Theory]
+    [InlineData(null, null, false)]
+    [InlineData("true", null, true)]
+    [InlineData("true", "false", false)]
+    [InlineData("false", "true", true)]
+    public void Downloads_are_off_by_default_and_follow_runtime_and_persisted_precedence(
+        string? runtime, string? persisted, bool enabled)
+    {
+        var configuration = Defaults();
+        if (runtime is not null)
+        {
+            configuration["Routing:Downloads:Enabled"] = runtime;
+        }
+        KeyValuePair<string, string>[] overrides = persisted is null ? [] :
+            [new("ROUTING:DOWNLOADS:ENABLED", persisted)];
+
+        var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), overrides);
+
+        routing.AllowModelDownloads.Should().Be(enabled);
+    }
+
     [Fact]
     public void Configuration_layers_match_routing_identifiers_without_regard_to_key_casing()
     {
@@ -57,6 +78,10 @@ public sealed class StartupConfigurationTests
 
     [Theory]
     [InlineData("""{"Routing":"invalid"}""", "Routing")]
+    [InlineData("""{"Routing":{"Downloads":"true"}}""", "Routing:Downloads")]
+    [InlineData("""{"Routing":{"Downloads":{"Enabled":"maybe"}}}""", "Routing:Downloads:Enabled")]
+    [InlineData("""{"Routing":{"Downloads":{"Enabled":{"nested":"true"}}}}""", "Routing:Downloads:Enabled")]
+    [InlineData("""{"Routing":{"Downloads":{"Typo":true}}}""", "Routing:Downloads:Typo")]
     [InlineData("""{"Routing":{"Nodez":{}}}""", "Routing:Nodez")]
     [InlineData("""{"Routing":{"Nodes":{"local":"invalid"}}}""", "Routing:Nodes:local")]
     [InlineData("""{"Routing":{"Nodes":{"extra":{}}}}""", "Routing:Nodes:extra")]
@@ -94,17 +119,28 @@ public sealed class StartupConfigurationTests
     public void File_environment_and_database_use_the_same_case_insensitive_fields_and_precedence()
     {
         WithRoutingFile("""
-            {"routing":{"nodes":{"local":{"BaseUrl":"http://file.example"}},"groups":{"staged":{"Enabled":false}}}}
+            {"routing":{"nodes":{"local":{"BaseUrl":"http://file.example"}},"groups":{"staged":{"Enabled":false}},
+                "downloads":{"Enabled":false},"observation":{"PollIntervalMs":2500}}}
             """, configuration =>
         {
             var runtime = RoutingConfiguration.Load(configuration.GetSection("Routing"), []);
             runtime.Nodes["local"].BaseUrl.Should().Be(new Uri("http://runtime.example"));
             runtime.Groups.Should().NotContainKey("staged");
+            runtime.AllowModelDownloads.Should().BeTrue();
+            runtime.Observation.PollInterval.Should().Be(TimeSpan.FromMilliseconds(3000));
 
             var persisted = RoutingConfiguration.Load(configuration.GetSection("Routing"),
-                new Dictionary<string, string> { ["ROUTING:NODES:LOCAL:BASEURL"] = "http://persisted.example" });
+                new Dictionary<string, string>
+                {
+                    ["ROUTING:NODES:LOCAL:BASEURL"] = "http://persisted.example",
+                    ["ROUTING:DOWNLOADS:ENABLED"] = "false",
+                    ["ROUTING:OBSERVATION:POLLINTERVALMS"] = "500"
+                });
             persisted.Nodes["local"].BaseUrl.Should().Be(new Uri("http://persisted.example"));
-        }, ("Routing__Nodes__LOCAL__BASEURL", "http://runtime.example"));
+            persisted.AllowModelDownloads.Should().BeFalse();
+            persisted.Observation.PollInterval.Should().Be(TimeSpan.FromMilliseconds(500));
+        }, ("Routing__Nodes__LOCAL__BASEURL", "http://runtime.example"),
+            ("ROUTING__DOWNLOADS__ENABLED", "true"), ("ROUTING__OBSERVATION__POLLINTERVALMS", "3000"));
     }
 
     [Fact]

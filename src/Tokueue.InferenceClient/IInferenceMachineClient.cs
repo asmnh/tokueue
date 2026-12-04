@@ -22,7 +22,8 @@ public sealed record MachineModel(
     MachineResidency Residency,
     int? TotalSlots = null,
     int? BusySlots = null,
-    int? ContextTokens = null);
+    int? ContextTokens = null,
+    bool ColdStartAllowed = false);
 
 public enum MachineMode
 {
@@ -56,5 +57,6 @@ public enum MachineOperationResult
     Unavailable,
     Unsupported,
     Rejected,
-    Accepted
+    Accepted,
+    DownloadPolicyDenied
 }

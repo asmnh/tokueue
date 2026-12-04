@@ -31,7 +31,6 @@ public sealed class FleetObserverTests
         projected[Pair].ContextTokens.Should().Be(128);
         projected[Pair].MemoryPressure.Should().Be(0.95);
         projected[Pair].EstimatedLoadTime.Should().Be(TimeSpan.Zero);
-        projected[Pair].DisableAutoLoad.Should().BeTrue();
         projected[Pair].ValidUntil.Should().Be(Now.AddSeconds(3));
     }
 
@@ -66,20 +65,21 @@ public sealed class FleetObserverTests
         result.CanDispatch.Should().Be(serving);
         result.IsResident.Should().Be(resident);
         result.AvailableSlots.Should().Be(serving ? Node.MaxSlots : 0);
-        result.DisableAutoLoad.Should().BeFalse();
     }
 
     [Theory]
-    [InlineData(MachineResidency.Registered, true)]
-    [InlineData(MachineResidency.Loading, true)]
-    [InlineData(MachineResidency.Failed, true)]
-    [InlineData(MachineResidency.Unknown, false)]
-    [InlineData(MachineResidency.Downloading, false)]
-    public void Router_cold_candidates_get_one_provisional_slot_for_residency_preparation(
-        MachineResidency state, bool preparable)
+    [InlineData(MachineResidency.Registered, true, true)]
+    [InlineData(MachineResidency.Registered, false, false)]
+    [InlineData(MachineResidency.Loading, false, true)]
+    [InlineData(MachineResidency.Failed, true, true)]
+    [InlineData(MachineResidency.Failed, false, false)]
+    [InlineData(MachineResidency.Unknown, false, false)]
+    [InlineData(MachineResidency.Downloading, false, false)]
+    public void Router_cold_candidates_get_a_provisional_slot_only_if_preparation_is_allowed(
+        MachineResidency state, bool allowed, bool preparable)
     {
         var result = Project(Node, [Model("primary", "backend")],
-            Ready(MachineMode.Router, new MachineModel("backend", [], state)))[Pair];
+            Ready(MachineMode.Router, new MachineModel("backend", [], state, ColdStartAllowed: allowed)))[Pair];
 
         result.CanDispatch.Should().Be(preparable);
         result.AvailableSlots.Should().Be(preparable ? 1 : 0);

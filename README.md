@@ -132,7 +132,7 @@ Dedicate the router's inference traffic and model controls to Tokueue and keep e
 
 ```sh
 llama-server --models-preset ./models.ini --models-max 1 --no-models-autoload \
-  --models-memory-margin 0 --slots --parallel 1 --host 127.0.0.1 --port 8081
+  --models-memory-margin 0 --offline --slots --parallel 1 --host 127.0.0.1 --port 8081
 ```
 
 Use the PostgreSQL and bootstrap settings from [Run a local completion](#run-a-local-completion). This example uses a 1 GiB budget and two 512 MiB model estimates. Set the estimates and budget for your machine and models.
@@ -150,7 +150,13 @@ dotnet run --project src/Tokueue.Api -- --urls http://127.0.0.1:8080
 
 Run the OpenAI client example with `model="default"` and then with `model="second"` to exercise a model swap. Tokueue commits each dispatch attempt before a model control call. It uses the instance limit and configured estimates to plan loading, confirms idle slots or sleeping status before unloading, and holds a lease until inference ends. Missing busy counts block eviction of awake models. With a memory budget, unknown occupied memory defers cold loading until a new observation can establish capacity.
 
-`Routing:Residency` accepts `PreparationTimeoutMs` (60000), `PollIntervalMs` (250), and `LoadSampleMaxAgeMs` (1800000). A control result with uncertain effect blocks new cold loads for up to another preparation window, pending a fresh inventory observation. A verified model-load failure returns `502 model_preparation_failed`. Capacity contention leaves the submission queued and records the attempt as deferred.
+`Routing:Residency` accepts `PreparationTimeoutMs` (60000), `PollIntervalMs` (250), and `LoadSampleMaxAgeMs` (1800000). A control result with uncertain effect blocks new cold loads for up to another preparation window, pending a fresh inventory observation. A verified model-load failure returns `502 model_preparation_failed`. Capacity contention or a policy denial during preparation defers the attempt and lets another eligible pair serve the request. A cold model already blocked by the download policy stays out of dispatch selection and cannot trigger an eviction.
+
+Router inventories can include a child preset and template for each model. The machine client caps each buffered catalog, properties, slot, or control reply at 32 MiB before parsing JSON, including chunked replies. An oversized reply makes the probe unavailable.
+
+`Routing:Downloads:Enabled` defaults to `false`. Start a managed router serving GGUFs already on disk with `--offline` so its effective child presets advertise offline mode. For example, `llama-server --host 127.0.0.1 --port 8081 --models-dir /srv/ggufs --models-max 1 --no-models-autoload --models-memory-margin 0 --offline --slots`. Leave Docker Hub model configuration out of the router command, presets, inherited `LLAMA_ARG_DOCKER_REPO`, and llama.cpp system config. On this build the Docker Hub resolver can contact the network before the offline download check. If the machine itself must have no network egress for model downloads, enforce that at the llama.cpp host or container.
+
+Setting `Routing__Downloads__Enabled=true` or persisting `Routing:Downloads:Enabled=true` allows an explicit Tokueue load of an already registered model whose llama.cpp preset can fetch files. Chat requests disable llama.cpp autoload in either mode. Inventory may still report downloads started externally. Tokueue has no endpoint for adding models to the llama.cpp catalog or starting its standalone downloads. [Pinned llama.cpp model loading source](https://github.com/ggml-org/llama.cpp/blob/1579b0254/common/arg.cpp)
 
 ## Container
 

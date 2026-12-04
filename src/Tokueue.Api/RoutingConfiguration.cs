@@ -18,6 +18,8 @@ public sealed record RoutingConfiguration(
     IReadOnlyDictionary<string, ModelGroup> Groups,
     ProbeSettings Observation)
 {
+    public bool AllowModelDownloads { get; init; }
+
     private static readonly FrozenDictionary<string, FrozenSet<string>> Fields =
         new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
         {
@@ -28,10 +30,15 @@ public sealed record RoutingConfiguration(
             }.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
             ["Groups"] = new[] { "Enabled", "Models", "CapabilityTags" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
         }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
-    private static readonly FrozenSet<string> ObservationFields =
-        new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
-    private static readonly FrozenSet<string> ResidencyFields =
-        new[] { "PreparationTimeoutMs", "PollIntervalMs", "LoadSampleMaxAgeMs" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
+    private static readonly FrozenDictionary<string, FrozenSet<string>> ScalarSections =
+        new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Observation"] = new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes" }
+                .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            ["Residency"] = new[] { "PreparationTimeoutMs", "PollIntervalMs", "LoadSampleMaxAgeMs" }
+                .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            ["Downloads"] = new[] { "Enabled" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
+        }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
     private static readonly ResidencyOptions ResidencyDefaults =
         new(TimeSpan.FromSeconds(60), TimeSpan.FromMilliseconds(250), TimeSpan.FromMinutes(30));
 
@@ -66,7 +73,8 @@ public sealed record RoutingConfiguration(
 
         return new RoutingConfiguration(nodes, models, groups, ReadObservation(routing.GetSection("Observation")))
         {
-            Residency = ReadResidency(routing.GetSection("Residency"))
+            Residency = ReadResidency(routing.GetSection("Residency")),
+            AllowModelDownloads = ReadBoolean(routing.GetSection("Downloads:Enabled"), defaultValue: false)
         };
     }
 
@@ -99,14 +107,9 @@ public sealed record RoutingConfiguration(
 
     private static bool IsOverridePath(string[] path) =>
         path.Length >= 3 && path[0].Equals("Routing", StringComparison.OrdinalIgnoreCase) &&
-        (path.Length == 3 && FlatFields(path[1])?.Contains(path[2]) == true
+        (path.Length == 3 && ScalarSections.TryGetValue(path[1], out var scalarFields) && scalarFields.Contains(path[2])
          || path.Length == 4 && AdmissionValidation.IsIdentifier(path[2]) &&
             Fields.TryGetValue(path[1], out var fields) && fields.Contains(path[3]));
-
-    private static FrozenSet<string>? FlatFields(string section) =>
-        section.Equals("Observation", StringComparison.OrdinalIgnoreCase) ? ObservationFields
-        : section.Equals("Residency", StringComparison.OrdinalIgnoreCase) ? ResidencyFields
-        : null;
 
     private static Dictionary<string, string?> ReadSettings(IConfigurationSection routing)
     {
@@ -118,9 +121,9 @@ public sealed record RoutingConfiguration(
         var values = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
         foreach (var collection in routing.GetChildren())
         {
-            if (FlatFields(collection.Key) is { } flatFields && collection.Value is null)
+            if (ScalarSections.TryGetValue(collection.Key, out var scalarFields) && collection.Value is null)
             {
-                ReadFields(collection, flatFields, values);
+                ReadFields(collection, scalarFields, values);
                 continue;
             }
 
@@ -204,11 +207,14 @@ public sealed record RoutingConfiguration(
             loadTime is int milliseconds ? TimeSpan.FromMilliseconds(milliseconds) : null);
     }
 
-    private static bool IsEnabled(IConfigurationSection section) => section["Enabled"] switch
+    private static bool IsEnabled(IConfigurationSection section) =>
+        ReadBoolean(section.GetSection("Enabled"), defaultValue: true);
+
+    private static bool ReadBoolean(IConfigurationSection section, bool defaultValue) => section.Value switch
     {
-        null => true,
+        null => defaultValue,
         var setting when bool.TryParse(setting, out var enabled) => enabled,
-        _ => throw Invalid(section, "Enabled must be true or false")
+        _ => throw Invalid(section, "must be true or false")
     };
 
     private static ModelGroup ReadGroup(IConfigurationSection section, IReadOnlyDictionary<string, RoutingModel> models)

@@ -7,7 +7,7 @@ public interface IInferenceClient
     Task<InferenceResponse> CompleteChatAsync(InferenceRequest request, CancellationToken cancellationToken);
 }
 
-public sealed record InferenceRequest(Uri BaseUrl, string Model, string Body, bool OneShot, bool DisableAutoLoad = false);
+public sealed record InferenceRequest(Uri BaseUrl, string Model, string Body, bool OneShot);
 
 public sealed record InferenceResponse(int StatusCode, string Body)
 {

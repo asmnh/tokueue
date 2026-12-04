@@ -105,7 +105,8 @@ public sealed class FleetObserver(
             var resident = ready && report?.Residency == MachineResidency.Loaded;
             var serving = ready && report?.Residency is MachineResidency.Loaded or MachineResidency.Sleeping;
             var preparable = ready && machine.Mode == MachineMode.Router && nodeFree > 0 &&
-                report?.Residency is MachineResidency.Registered or MachineResidency.Loading or MachineResidency.Failed;
+                report is { Residency: MachineResidency.Loading } or
+                    { ColdStartAllowed: true, Residency: MachineResidency.Registered or MachineResidency.Failed };
             var available = report?.TotalSlots is int total && report.BusySlots is int busy
                 ? Math.Min(nodeFree, Math.Max(0, total - busy))
                 : Math.Min(nodeFree, report?.TotalSlots ?? node.MaxSlots);
@@ -129,7 +130,6 @@ public sealed class FleetObserver(
                 ObservedAt: machine.ObservedAt,
                 ValidUntil: expires,
                 ResidencyGeneration: generation,
-                DisableAutoLoad: machine.Mode == MachineMode.Router,
                 FixedModelMismatch: ready && machine.Mode == MachineMode.Fixed && report is null));
         }
     }
