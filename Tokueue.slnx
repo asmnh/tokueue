@@ -1,0 +1,19 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Tokueue.Api/Tokueue.Api.csproj" />
+    <Project Path="src/Tokueue.Core/Tokueue.Core.csproj" />
+    <Project Path="src/Tokueue.Data.Postgres/Tokueue.Data.Postgres.csproj" />
+    <Project Path="src/Tokueue.InferenceClient/Tokueue.InferenceClient.csproj" />
+    <Project Path="src/Tokueue.LlamaCppInference/Tokueue.LlamaCppInference.csproj" />
+    <Project Path="src/Tokueue.Scheduler/Tokueue.Scheduler.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Tokueue.Api.Tests/Tokueue.Api.Tests.csproj" />
+    <Project Path="tests/Tokueue.Core.Tests/Tokueue.Core.Tests.csproj" />
+    <Project Path="tests/Tokueue.Data.Postgres.Tests/Tokueue.Data.Postgres.Tests.csproj" />
+    <Project Path="tests/Tokueue.InferenceClient.Tests/Tokueue.InferenceClient.Tests.csproj" />
+    <Project Path="tests/Tokueue.IntegrationTests/Tokueue.IntegrationTests.csproj" />
+    <Project Path="tests/Tokueue.LlamaCppInference.Tests/Tokueue.LlamaCppInference.Tests.csproj" />
+    <Project Path="tests/Tokueue.Scheduler.Tests/Tokueue.Scheduler.Tests.csproj" />
+  </Folder>
+</Solution>
