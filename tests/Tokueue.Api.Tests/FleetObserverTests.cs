@@ -180,6 +180,38 @@ public sealed class FleetObserverTests
     }
 
     [Fact]
+    public async Task Shutdown_cancels_an_in_flight_probe_without_publishing_an_outage()
+    {
+        var routing = Fleet("node");
+        routing = routing with { Observation = routing.Observation with { ProbeTimeout = TimeSpan.FromMinutes(1) } };
+        var observations = new DispatchObservations(new SynchronousScheduler(Guid.NewGuid()));
+        observations.Publish(FleetObserver.InitialSnapshot(routing));
+        var initial = observations.Snapshot;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldProbe = new TaskCompletionSource<MachineObservation>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var observer = new FleetObserver(routing, new ProbeClient((_, cancellation) =>
+        {
+            started.TrySetResult();
+            return heldProbe.Task.WaitAsync(cancellation);
+        }), observations, TimeProvider.System, NullLogger<FleetObserver>.Instance);
+
+        var cancellation = TestContext.Current.CancellationToken;
+        var deadline = TimeSpan.FromSeconds(5);
+        await observer.StartAsync(cancellation);
+        try
+        {
+            await started.Task.WaitAsync(deadline, cancellation);
+        }
+        finally
+        {
+            await observer.StopAsync(cancellation).WaitAsync(deadline, cancellation);
+        }
+
+        observer.ExecuteTask!.IsCanceled.Should().BeTrue();
+        observations.Snapshot.Should().BeSameAs(initial);
+    }
+
+    [Fact]
     public async Task Probe_concurrency_is_bounded_even_when_more_nodes_are_due()
     {
         var routing = Fleet("one", "two", "three");
