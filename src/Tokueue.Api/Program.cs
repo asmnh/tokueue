@@ -24,6 +24,7 @@ builder.Services.AddSingleton(services => new SynchronousAbandonment(
 builder.Services.AddHostedService(services => services.GetRequiredService<SynchronousAbandonment>());
 builder.Services.AddSingleton(new SynchronousScheduler(instanceId));
 builder.Services.AddSingleton<DispatchObservations>();
+builder.Services.AddSingleton<DispatchCapacity>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
@@ -40,7 +41,8 @@ builder.Services.AddSingleton(services =>
             .ToDictionary(group => group.Key, group => group.Max(model => model.EstimatedMemoryMiB), StringComparer.Ordinal)))
         .ToArray();
     return new ModelResidency(services.GetRequiredService<IInferenceMachineClient>(), policies, configuration.Residency,
-        services.GetRequiredService<TimeProvider>(), services.GetRequiredService<ILogger<ModelResidency>>());
+        services.GetRequiredService<TimeProvider>(), services.GetRequiredService<ILogger<ModelResidency>>(),
+        services.GetRequiredService<DispatchCapacity>());
 });
 builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddHostedService<SynchronousDispatch>();

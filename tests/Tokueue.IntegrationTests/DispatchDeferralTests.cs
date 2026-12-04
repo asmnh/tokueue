@@ -42,9 +42,12 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
         storedAttempt.CompletedAt.Should().Be(deferredAt);
         storedAttempt.InferenceDuration.Should().BeNull();
 
-        (await DispatchStore.ReadQueuedAsync(database, owner, [id], retryAt.AddSeconds(-1), token)).Should().BeEmpty();
+        (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle()
+            .Which.CanDispatch(owner, retryAt.AddSeconds(-1)).Should().BeFalse();
         (await DispatchStore.ClaimAsync(database, Attempt(id, owner, retryAt.AddSeconds(-1)), token, token)).Should().BeNull();
-        (await DispatchStore.ReadQueuedAsync(database, owner, [id], retryAt, token)).Should().ContainSingle();
+        var ready = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
+        ready.CanDispatch(owner, retryAt).Should().BeTrue();
+        ready.CanDispatch(Guid.NewGuid(), retryAt).Should().BeFalse();
         var second = Attempt(id, owner, retryAt);
         (await DispatchStore.ClaimAsync(database, second, token, token)).Should().NotBeNull();
         (await DispatchStore.DeferAsync(database, first, retryAt, retryAt.AddSeconds(1), token, token)).Should().BeTrue();

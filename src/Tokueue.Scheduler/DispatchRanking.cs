@@ -31,6 +31,9 @@ public static class DispatchRanking
         Func<DispatchTarget, long>? managedGeneration = null)
     {
         var ranked = new List<RankedDispatch>();
+        var affinitySnapshot = affinity.Snapshot();
+        var loadTimes = new Dictionary<(string Node, string Model), TimeSpan?>();
+        var generations = new Dictionary<string, long>(StringComparer.Ordinal);
         foreach (var request in requests)
         {
             foreach (var target in request.Targets)
@@ -41,10 +44,24 @@ public static class DispatchRanking
                     continue;
                 }
 
+                var model = target.PhysicalModel(observation?.CanonicalModel);
+                TimeSpan? recentLoad = null;
+                if (observation?.IsResident != true && recentLoadTime is not null && !loadTimes.TryGetValue(model, out recentLoad))
+                {
+                    recentLoad = recentLoadTime(target with { BackendModel = model.Model });
+                    loadTimes.Add(model, recentLoad);
+                }
+
+                var generation = 0L;
+                if (managedGeneration is not null && !generations.TryGetValue(model.Node, out generation))
+                {
+                    generation = managedGeneration(target);
+                    generations.Add(model.Node, generation);
+                }
+                var cacheHit = affinitySnapshot.Matches(
+                    request.Submission, model, observation?.ResidencyGeneration ?? 0, generation);
                 ranked.Add(new RankedDispatch(request.Submission, target,
-                    Score(request, target, observation, affinity, now,
-                        observation?.IsResident == true ? null : recentLoadTime?.Invoke(target),
-                        managedGeneration?.Invoke(target) ?? 0)));
+                    Score(request, target, observation, cacheHit, now, recentLoad)));
             }
         }
 
@@ -57,8 +74,8 @@ public static class DispatchRanking
     }
 
     private static DispatchScore Score(
-        DispatchRequest request, DispatchTarget target, DispatchObservation? observation, CacheAffinity affinity,
-        DateTimeOffset now, TimeSpan? recentLoadTime, long managedGeneration)
+        DispatchRequest request, DispatchTarget target, DispatchObservation? observation, bool cacheHit,
+        DateTimeOffset now, TimeSpan? recentLoadTime)
     {
         var submission = request.Submission;
         // Queue age has no cap so that bounded preferences cannot starve comparable older work.
@@ -73,7 +90,6 @@ public static class DispatchRanking
         };
 
         var preferredModel = target.ModelId.Equals(submission.SpecificModel, StringComparison.OrdinalIgnoreCase);
-        var cacheHit = affinity.Matches(submission, target.Pair, observation?.ResidencyGeneration ?? 0, managedGeneration);
         var loadCost = Math.Clamp((recentLoadTime ?? observation?.EstimatedLoadTime)?.TotalSeconds ?? 0, 0, 120) / 10;
         var pressure = observation?.MemoryPressure is >= 0 and <= 1 ? observation.MemoryPressure : null;
 

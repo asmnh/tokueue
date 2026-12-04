@@ -19,12 +19,10 @@ public sealed class SynchronousSchedulerTests
 
         scheduler.InstanceId.Should().Be(instanceId);
         scheduler.GetLive(id).Should().BeNull();
-        scheduler.LiveSubmissionIds().Should().BeEmpty();
 
         scheduler.SignalCommitted(waiter);
         await scheduler.WaitForWorkAsync(TestContext.Current.CancellationToken);
         scheduler.GetLive(id).Should().BeSameAs(waiter);
-        scheduler.LiveSubmissionIds().Should().Equal(id);
         waiter.Targets.Should().Equal(Target);
         var completion = new InferenceResponse(200, "{}");
         waiter.Complete(completion);
@@ -32,7 +30,6 @@ public sealed class SynchronousSchedulerTests
 
         await lifetime.CancelAsync();
         scheduler.GetLive(id).Should().BeNull();
-        scheduler.LiveSubmissionIds().Should().BeEmpty();
         scheduler.Unregister(id);
         scheduler.GetLive(id).Should().BeNull();
     }
@@ -76,5 +73,30 @@ public sealed class SynchronousSchedulerTests
 
         await lifetime.CancelAsync();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => next);
+    }
+
+    [Fact]
+    public async Task A_wake_that_arrives_after_a_scan_begins_is_retained_for_the_next_scan()
+    {
+        var scheduler = new SynchronousScheduler(Guid.NewGuid());
+        var cancellation = TestContext.Current.CancellationToken;
+        var scanStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task ReadTwoWakes()
+        {
+            await scheduler.WaitForWorkAsync(cancellation);
+            scanStarted.SetResult();
+            await release.Task.WaitAsync(cancellation);
+            await scheduler.WaitForWorkAsync(cancellation);
+        }
+
+        var scanned = ReadTwoWakes();
+        scheduler.Wake();
+        await scanStarted.Task.WaitAsync(cancellation);
+        scheduler.Wake();
+        scheduler.Wake();
+        release.SetResult();
+        await scanned.WaitAsync(TimeSpan.FromSeconds(2), cancellation);
     }
 }

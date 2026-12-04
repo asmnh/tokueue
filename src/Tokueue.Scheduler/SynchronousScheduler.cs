@@ -7,6 +7,12 @@ namespace Tokueue.Scheduler;
 public sealed record DispatchTarget(string NodeId, string ModelId, Uri BaseUrl, string BackendModel)
 {
     public DispatchPair Pair => new(NodeId, ModelId);
+    public string PhysicalNode => PhysicalNodeKey(BaseUrl);
+    public (string Node, string Model) PhysicalModel(string? canonicalModel = null) =>
+        (PhysicalNode, canonicalModel ?? BackendModel);
+
+    public static string PhysicalNodeKey(Uri address) =>
+        address.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
 }
 
 public sealed class SynchronousWaiter(CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets, InferenceDemand demand)
@@ -64,8 +70,6 @@ public sealed class SynchronousScheduler(Guid instanceId)
     public void Wake() => wake.Writer.TryWrite(true);
 
     public void Unregister(Guid id) => waiters.TryRemove(id, out _);
-
-    public Guid[] LiveSubmissionIds() => waiters.Where(entry => entry.Value.IsLive).Select(entry => entry.Key).ToArray();
 
     public SynchronousWaiter? GetLive(Guid id) =>
         waiters.TryGetValue(id, out var waiter) && waiter.IsLive ? waiter : null;

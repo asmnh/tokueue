@@ -25,12 +25,22 @@ public sealed class FleetObserver(
         }
 
         using var limit = new SemaphoreSlim(routing.Observation.MaxConcurrentProbes);
-        await Task.WhenAll(routing.Nodes.Select(node => ObserveNodeAsync(node.Key, node.Value, limit, stoppingToken)));
+        var physicalNodes = routing.Nodes.GroupBy(node => DispatchTarget.PhysicalNodeKey(node.Value.BaseUrl), StringComparer.Ordinal);
+        await Task.WhenAll(physicalNodes.Select(nodes => ObserveNodeAsync(nodes, limit, stoppingToken)));
     }
 
-    private async Task ObserveNodeAsync(string id, RoutingNode node, SemaphoreSlim limit, CancellationToken stoppingToken)
+    private async Task ObserveNodeAsync(
+        IGrouping<string, KeyValuePair<string, RoutingNode>> nodes, SemaphoreSlim limit, CancellationToken stoppingToken)
     {
-        var models = routing.Models.Where(model => model.Value.Nodes.Contains(id, StringComparer.OrdinalIgnoreCase)).ToArray();
+        var first = nodes.First();
+        var physical = first.Value with
+        {
+            MaxSlots = nodes.Min(node => node.Value.MaxSlots),
+            MemoryBudgetMiB = nodes.Min(node => node.Value.MemoryBudgetMiB)
+        };
+        var models = nodes.ToDictionary(node => node.Key,
+            node => routing.Models.Where(model => model.Value.Nodes.Contains(node.Key, StringComparer.OrdinalIgnoreCase)).ToArray());
+        var physicalModels = models.Values.SelectMany(configured => configured).Distinct().ToArray();
         using var timer = new PeriodicTimer(routing.Observation.PollInterval, clock);
         do
         {
@@ -38,7 +48,7 @@ public sealed class FleetObserver(
             MachineObservation observation;
             try
             {
-                observation = await ProbeAsync(id, node.BaseUrl, stoppingToken);
+                observation = await ProbeAsync(first.Key, physical.BaseUrl, stoppingToken);
             }
             finally
             {
@@ -47,9 +57,12 @@ public sealed class FleetObserver(
 
             lock (publicationLock)
             {
-                foreach (var (pair, projected) in Project(id, node, models, observation, routing.Observation, latest))
+                foreach (var (id, routedModels) in models)
                 {
-                    latest[pair] = projected;
+                    foreach (var (pair, projected) in Project(id, physical, routedModels, observation, routing.Observation, latest, physicalModels))
+                    {
+                        latest[pair] = projected;
+                    }
                 }
                 publisher.Publish(latest);
             }
@@ -82,12 +95,20 @@ public sealed class FleetObserver(
         IReadOnlyList<KeyValuePair<string, RoutingModel>> models,
         MachineObservation machine,
         ProbeSettings settings,
-        IReadOnlyDictionary<DispatchPair, DispatchObservation> previous)
+        IReadOnlyDictionary<DispatchPair, DispatchObservation> previous,
+        IReadOnlyList<KeyValuePair<string, RoutingModel>>? physicalModels = null)
     {
-        var occupied = machine.Models.Where(model => model.Residency is
-            MachineResidency.Loaded or MachineResidency.Loading or MachineResidency.Sleeping or MachineResidency.Unknown).ToArray();
-        var estimates = occupied.Select(model => models.Where(configured => Matches(model, configured.Value.BackendModel))
-            .Max(configured => configured.Value.EstimatedMemoryMiB)).ToArray();
+        var inventory = machine.Models.Select(model =>
+        {
+            var configured = (physicalModels ?? models).Where(entry => Matches(model, entry.Value.BackendModel)).ToArray();
+            return new ModelCapacity(model.Id, model.TotalSlots, model.BusySlots, configured.Max(entry => entry.Value.EstimatedMemoryMiB),
+                model.Residency is MachineResidency.Loaded or MachineResidency.Loading or MachineResidency.Sleeping or MachineResidency.Unknown,
+                configured.Length > 0 && (model.Residency == MachineResidency.Sleeping ||
+                    (model.Residency == MachineResidency.Loaded && model.BusySlots == 0 && model.TotalSlots > 0)));
+        }).ToArray();
+        var resources = new NodeCapacity(node.MaxSlots, node.MemoryBudgetMiB, machine.MaxResidentModels, inventory);
+        var occupied = inventory.Where(model => model.Occupied).ToArray();
+        var estimates = occupied.Select(model => model.EstimatedMemoryMiB).ToArray();
         var knownMiB = estimates.Sum(size => (long)(size ?? 0));
         var overBudget = node.MemoryBudgetMiB is int budget && knownMiB > budget;
         double? pressure = node.MemoryBudgetMiB is int measuredBudget && estimates.All(size => size.HasValue)
@@ -101,7 +122,8 @@ public sealed class FleetObserver(
         foreach (var (id, model) in models)
         {
             var pair = new DispatchPair(nodeId, id);
-            var report = machine.Models.FirstOrDefault(observed => Matches(observed, model.BackendModel));
+            var report = machine.Models.FirstOrDefault(observed => observed.Id == model.BackendModel) ??
+                machine.Models.FirstOrDefault(observed => observed.Aliases.Contains(model.BackendModel, StringComparer.Ordinal));
             var resident = ready && report?.Residency == MachineResidency.Loaded;
             var serving = ready && report?.Residency is MachineResidency.Loaded or MachineResidency.Sleeping;
             var preparable = ready && machine.Mode == MachineMode.Router && nodeFree > 0 &&
@@ -114,7 +136,8 @@ public sealed class FleetObserver(
                 : report?.ContextTokens ?? model.ContextTokens;
             var prior = previous.GetValueOrDefault(pair);
             var generation = prior?.ResidencyGeneration ?? 0;
-            if (prior?.IsResident == true && (!resident || prior.ValidUntil <= machine.ObservedAt))
+            if (prior?.IsResident == true &&
+                (!resident || prior.ValidUntil <= machine.ObservedAt || prior.CanonicalModel != report?.Id))
             {
                 generation++;
             }
@@ -130,7 +153,9 @@ public sealed class FleetObserver(
                 ValidUntil: expires,
                 ResidencyGeneration: generation,
                 DisableAutoLoad: machine.Mode == MachineMode.Router,
-                FixedModelMismatch: ready && machine.Mode == MachineMode.Fixed && report is null));
+                FixedModelMismatch: ready && machine.Mode == MachineMode.Fixed && report is null,
+                Resources: resources,
+                CanonicalModel: report?.Id));
         }
     }
 

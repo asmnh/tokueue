@@ -24,7 +24,9 @@ public sealed record DispatchObservation(
     DateTimeOffset? ValidUntil = null,
     long ResidencyGeneration = 0,
     bool DisableAutoLoad = false,
-    bool FixedModelMismatch = false)
+    bool FixedModelMismatch = false,
+    NodeCapacity? Resources = null,
+    string? CanonicalModel = null)
 {
     public bool CanRun(InferenceDemand demand, DateTimeOffset now) =>
         IsFresh(now) && CanDispatch is not false && !FixedModelMismatch && AvailableSlots is not <= 0 && demand.FitsContext(ContextTokens);
