@@ -1,10 +1,11 @@
 using System.Collections.Frozen;
+using Tokueue.Core;
 
 namespace Tokueue.Api;
 
 public sealed record RoutingNode(Uri BaseUrl);
-public sealed record RoutingModel(string BackendModel, IReadOnlyList<string> Nodes, IReadOnlyList<string> Capabilities);
-public sealed record ModelGroup(IReadOnlyList<string> Models, IReadOnlyList<string> CapabilityTags);
+public sealed record RoutingModel(string BackendModel, IReadOnlyList<string> Nodes, IReadOnlyList<Capability> Capabilities);
+public sealed record ModelGroup(IReadOnlyList<string> Models, IReadOnlyList<Capability> CapabilityTags);
 
 public sealed record RoutingConfiguration(
     IReadOnlyDictionary<string, RoutingNode> Nodes,
@@ -68,13 +69,13 @@ public sealed record RoutingConfiguration(
     private static RoutingModel ReadModel(IConfigurationSection section, IReadOnlyDictionary<string, RoutingNode> nodes)
     {
         var backendModel = section["BackendModel"];
-        var nodeIds = ReadList(section, "Nodes", StringComparer.OrdinalIgnoreCase);
+        var nodeIds = ReadIdentifiers(section, "Nodes");
         if (string.IsNullOrWhiteSpace(backendModel) || nodeIds.Count == 0 || !nodeIds.All(nodes.ContainsKey))
         {
             throw Invalid(section, "set BackendModel and at least one configured node in Nodes");
         }
 
-        return new RoutingModel(backendModel, nodeIds, ReadList(section, "Capabilities"));
+        return new RoutingModel(backendModel, nodeIds, ReadCapabilities(section, "Capabilities"));
     }
 
     private static bool IsEnabled(IConfigurationSection section) => section["Enabled"] switch
@@ -86,8 +87,8 @@ public sealed record RoutingConfiguration(
 
     private static ModelGroup ReadGroup(IConfigurationSection section, IReadOnlyDictionary<string, RoutingModel> models)
     {
-        var members = ReadList(section, "Models", StringComparer.OrdinalIgnoreCase);
-        var capabilityTags = ReadList(section, "CapabilityTags");
+        var members = ReadIdentifiers(section, "Models");
+        var capabilityTags = ReadCapabilities(section, "CapabilityTags");
         if ((members.Count == 0) == (capabilityTags.Count == 0))
         {
             throw Invalid(section, "set exactly one of Models and CapabilityTags");
@@ -103,8 +104,7 @@ public sealed record RoutingConfiguration(
         return new ModelGroup(members, capabilityTags);
     }
 
-    private static IReadOnlyList<string> ReadList(
-        IConfigurationSection section, string field, StringComparer? comparer = null)
+    private static IReadOnlyList<string> ReadIdentifiers(IConfigurationSection section, string field)
     {
         var value = section[field];
         if (string.IsNullOrWhiteSpace(value))
@@ -112,12 +112,27 @@ public sealed record RoutingConfiguration(
             return Array.Empty<string>();
         }
 
-        var items = value.Split(',', StringSplitOptions.TrimEntries).Distinct(comparer ?? StringComparer.Ordinal).ToArray();
+        var items = value.Split(',', StringSplitOptions.TrimEntries).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
         if (!items.All(AdmissionValidation.IsIdentifier))
         {
             throw Invalid(section, $"{field} must be a comma-separated list of identifiers");
         }
         return Array.AsReadOnly(items);
+    }
+
+    private static IReadOnlyList<Capability> ReadCapabilities(IConfigurationSection section, string field)
+    {
+        var value = section[field];
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return Array.Empty<Capability>();
+        }
+        if (!AdmissionValidation.TryParseCapabilities(value, out var capabilities))
+        {
+            throw Invalid(section, $"{field} must be a comma-separated list of capability tags");
+        }
+
+        return Array.AsReadOnly(capabilities.Distinct().ToArray());
     }
 
     private static InvalidOperationException Invalid(IConfigurationSection section, string reason) =>

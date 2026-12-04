@@ -12,6 +12,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Npgsql;
 using Testcontainers.PostgreSql;
+using Tokueue.Core;
 using Tokueue.Data.Postgres;
 using Xunit;
 
@@ -51,7 +52,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             """;
         using var accepted = await Submit(
             client, body, BootstrapKey, ("X-Async", "true"), ("X-CallbackUrl", "https://callbacks.example/receive?q=1"),
-            ("X-ExpectedLatency", "reactive_job"), ("X-SpecificModel", "preferred"), ("X-Capabilities", "vision, vision, tool_use"),
+            ("X-ExpectedLatency", "reactive_job"), ("X-SpecificModel", "preferred"), ("X-Capabilities", "vision, vision, tool_use, OCR:v2"),
             ("X-SourceSystem", " "), ("User-Agent", "Integration/1"));
         accepted.StatusCode.Should().Be(HttpStatusCode.Created);
         var requestId = Guid.Parse(accepted.Headers.GetValues("X-Request-Id").Single());
@@ -78,7 +79,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         reader.GetString(4).Should().Be("default");
         reader.GetString(5).Should().Be("preferred");
         reader.GetString(6).Should().Be("ReactiveJob");
-        reader.GetFieldValue<string[]>(7).Should().Equal("vision", "tool_use");
+        reader.GetFieldValue<string[]>(7).Should().Equal("vision", "tool_use", "OCR:v2");
         reader.GetString(8).Should().Be("Integration/1");
         reader.GetString(9).Should().Be("cache-1");
         JsonElement.DeepEquals(JsonDocument.Parse(reader.GetString(10)).RootElement, JsonDocument.Parse(body).RootElement)
@@ -87,6 +88,30 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         reader.GetString(12).Should().Be("WaitingForOutcome");
         reader.GetString(13).Should().HaveLength(64).And.NotBe(BootstrapKey);
         (await reader.ReadAsync(TestCancellation)).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Materializes_capabilities_from_the_existing_PostgreSQL_text_array_format()
+    {
+        await using var api = Start();
+        using var client = api.CreateClient();
+        await Execute("""
+            INSERT INTO "Submissions" (
+                "Id", "RequestId", "AcceptingInstanceId", "ApiKeyId", "Mode", "Status",
+                "ModelGroup", "ExpectedLatency", "OneShot", "RequiredCapabilities", "SourceSystem", "RequestBody", "AcceptedAt"
+            )
+            SELECT gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), "Id", 'Asynchronous', 'Queued',
+                'default', 'Conversation', false, ARRAY['vision', 'OCR:v2', 'Vision', 'tool_use']::text[],
+                'unknown', '{"model":"default","messages":[{"role":"user","content":"Hello"}]}', now()
+            FROM "ApiKeys"
+            """);
+
+        await using var database = await api.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>()
+            .CreateDbContextAsync(TestCancellation);
+        var submission = await database.Submissions.SingleAsync(
+            stored => stored.RequiredCapabilities.Contains(Capability.Vision), TestCancellation);
+        submission.RequiredCapabilities.Should().Equal(
+            Capability.Vision, Capability.Parse("OCR:v2"), Capability.Parse("Vision"), Capability.ToolUse);
     }
 
     [Theory]
@@ -319,13 +344,13 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     }
 
     [Fact]
-    public async Task Restart_recovers_previous_sync_submissions_and_preserves_async_execution_and_delivery()
+    public async Task Restart_abandons_outstanding_sync_submissions_and_preserves_terminal_and_async_work()
     {
         Guid firstInstance;
         await using (var api = Start())
         {
             using var client = api.CreateClient();
-            for (var index = 0; index < 5; index++)
+            for (var index = 0; index < 6; index++)
             {
                 using var accepted = await SubmitAsync(client);
                 accepted.StatusCode.Should().Be(HttpStatusCode.Created);
@@ -338,9 +363,13 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             """
             WITH ordered AS (SELECT "Id", row_number() OVER (ORDER BY "Id") AS n FROM "Submissions")
             UPDATE "Submissions" s
-            SET "Mode" = CASE WHEN ordered.n <= 2 THEN 'Synchronous' ELSE 'Asynchronous' END,
-                "Status" = CASE ordered.n WHEN 2 THEN 'Dispatching' WHEN 4 THEN 'Succeeded' WHEN 5 THEN 'Dispatching' ELSE 'Queued' END,
-                "Outcome" = CASE WHEN ordered.n = 4 THEN '{"choices":[]}'::jsonb END
+            SET "Mode" = CASE WHEN ordered.n IN (1, 2, 6) THEN 'Synchronous' ELSE 'Asynchronous' END,
+                "Status" = CASE WHEN ordered.n IN (2, 5) THEN 'Dispatching'
+                                WHEN ordered.n IN (4, 6) THEN 'Succeeded' ELSE 'Queued' END,
+                "Outcome" = CASE WHEN ordered.n = 4 THEN '{"choices":[]}'::jsonb
+                                 WHEN ordered.n = 6 THEN '{"id":"prior-sync","choices":[]}'::jsonb END,
+                "NextAttemptAt" = CASE WHEN ordered.n NOT IN (4, 6) THEN s."NextAttemptAt" END,
+                "CompletedAt" = CASE WHEN ordered.n IN (4, 6) THEN '2026-01-01T00:00:00Z'::timestamptz END
             FROM ordered WHERE s."Id" = ordered."Id";
             DELETE FROM "CallbackDeliveries" d USING "Submissions" s WHERE d."SubmissionId" = s."Id" AND s."Mode" = 'Synchronous';
             UPDATE "CallbackDeliveries" d SET "Status" = 'Pending', "AttemptCount" = 2, "NextAttemptAt" = now() + interval '1 minute'
@@ -356,6 +385,12 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             .Should().Be(2);
         (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Asynchronous' AND "Status" = 'Queued' """))
             .Should().Be(1);
+        (await Scalar<long>(
+            """
+            SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Synchronous' AND "Status" = 'Succeeded'
+                AND "CompletedAt" = '2026-01-01T00:00:00Z'::timestamptz AND "NextAttemptAt" IS NULL
+                AND "Outcome" = '{"id":"prior-sync","choices":[]}'::jsonb
+            """)).Should().Be(1);
         (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Interrupted' AND "CompletedAt" IS NOT NULL """))
             .Should().Be(1);
         (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Started' AND "CompletedAt" IS NULL """))
@@ -373,7 +408,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         (await Scalar<Guid>("""SELECT "AcceptingInstanceId" FROM "Submissions" WHERE "Id" = @id """, newId))
             .Should().NotBe(firstInstance);
         (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "AcceptingInstanceId" <> (SELECT "AcceptingInstanceId" FROM "Submissions" WHERE "Id" = @id) """, newId))
-            .Should().Be(5);
+            .Should().Be(6);
     }
 
     [Fact]

@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Primitives;
 using Tokueue.Api;
+using Tokueue.Core;
 using Xunit;
 
 namespace Tokueue.Api.Tests;
@@ -17,18 +18,18 @@ public sealed class StartupConfigurationTests
 
         var routing = RoutingConfiguration.Load(configuration.GetSection("Routing"), new Dictionary<string, string>
         {
-            ["Routing:Models:m:Capabilities"] = "vision, tool_use, vision",
+            ["Routing:Models:m:Capabilities"] = "vision, tool_use, OCR:v2, vision",
             ["Routing:Groups:default:Enabled"] = "false",
-            ["Routing:Groups:vision:CapabilityTags"] = "vision"
+            ["Routing:Groups:vision:CapabilityTags"] = "vision, OCR:v2"
         });
 
         routing.Nodes["local"].BaseUrl.Should().Be(new Uri("http://localhost:8080"));
         routing.Models["m"].BackendModel.Should().Be("runtime-model");
         routing.Models["m"].Nodes.Should().Equal("local");
-        routing.Models["m"].Capabilities.Should().Equal("vision", "tool_use");
+        routing.Models["m"].Capabilities.Should().Equal(Capability.Vision, Capability.ToolUse, Capability.Parse("OCR:v2"));
         routing.Groups.Keys.Should().Equal("vision");
         routing.Groups["vision"].Models.Should().BeEmpty();
-        routing.Groups["vision"].CapabilityTags.Should().Equal("vision");
+        routing.Groups["vision"].CapabilityTags.Should().Equal(Capability.Vision, Capability.Parse("OCR:v2"));
     }
 
     [Fact]
@@ -80,6 +81,7 @@ public sealed class StartupConfigurationTests
     [InlineData("Routing:Nodes:local:BaseUrl", "relative", "Routing:Nodes:local")]
     [InlineData("Routing:Models:m:BackendModel", " ", "Routing:Models:m")]
     [InlineData("Routing:Models:m:Nodes", "other", "Routing:Models:m")]
+    [InlineData("Routing:Models:m:Nodes", "local,", "Routing:Models:m")]
     [InlineData("Routing:Models:m:Capabilities", "vision,", "Routing:Models:m")]
     [InlineData("Routing:Groups:default:Models", "absent", "Routing:Groups:default")]
     [InlineData("Routing:Groups:default:Models", "", "Routing:Groups:default")]
@@ -93,6 +95,19 @@ public sealed class StartupConfigurationTests
         var error = Assert.Throws<InvalidOperationException>(() =>
             RoutingConfiguration.Load(configuration.GetSection("Routing"), []));
         error.Message.Should().Contain(errorPath);
+    }
+
+    [Fact]
+    public void Capability_matching_is_case_sensitive_for_group_configuration()
+    {
+        var configuration = Defaults();
+        configuration["Routing:Models:m:Capabilities"] = "Vision";
+        configuration["Routing:Groups:default:Models"] = "";
+        configuration["Routing:Groups:default:CapabilityTags"] = "vision";
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            RoutingConfiguration.Load(configuration.GetSection("Routing"), []));
+        error.Message.Should().Contain("Routing:Groups:default");
     }
 
     [Fact]

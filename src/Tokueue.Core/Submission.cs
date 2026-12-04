@@ -37,7 +37,7 @@ public sealed class Submission
     public LatencyClass ExpectedLatency { get; init; }
     public bool OneShot { get; init; }
     public string? PromptCacheKey { get; init; }
-    public required string[] RequiredCapabilities { get; init; }
+    public required Capability[] RequiredCapabilities { get; init; }
     public required string SourceSystem { get; init; }
     public required string RequestBody { get; init; }
     public DateTimeOffset AcceptedAt { get; init; }

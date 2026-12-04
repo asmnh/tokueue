@@ -20,7 +20,7 @@ public sealed record AdmissionInput(
     LatencyClass ExpectedLatency,
     bool OneShot,
     string? PromptCacheKey,
-    string[] RequiredCapabilities,
+    Capability[] RequiredCapabilities,
     string SourceSystem,
     string? CallbackUrl)
 {
@@ -37,15 +37,15 @@ public sealed record AdmissionInput(
             throw InvalidBody("model", "Specify a valid model group.");
         }
 
-        var capabilities = new List<string>();
+        var capabilities = new List<Capability>();
         var requiredTags = Header(headers, "X-Capabilities");
         if (requiredTags is not null)
         {
-            capabilities.AddRange(requiredTags.Split(',', StringSplitOptions.TrimEntries));
-            if (!capabilities.All(AdmissionValidation.IsIdentifier))
+            if (!AdmissionValidation.TryParseCapabilities(requiredTags, out var parsed))
             {
                 throw InvalidHeader("X-Capabilities", "Specify a comma-separated list of capability tags.");
             }
+            capabilities.AddRange(parsed);
         }
 
         ValidateBody(body, capabilities);
@@ -76,7 +76,7 @@ public sealed record AdmissionInput(
 
         return new AdmissionInput(
             group!, specificModel, latency, oneShot, oneShot ? null : StringValue(body, "prompt_cache_key"),
-            capabilities.Distinct(StringComparer.Ordinal).ToArray(),
+            capabilities.Distinct().ToArray(),
             source.Length == 0 ? "unknown" : source,
             ReadCallback(headers));
     }
@@ -118,7 +118,7 @@ public sealed record AdmissionInput(
             _ => throw InvalidHeader(name, "Use true or false.")
         };
 
-    private static void ValidateBody(JsonElement body, List<string> capabilities)
+    private static void ValidateBody(JsonElement body, List<Capability> capabilities)
     {
         ValidateMessages(body, capabilities);
 
@@ -157,13 +157,13 @@ public sealed record AdmissionInput(
                 }
                 Require(IsFunctionTool(tool), "tools");
             }
-            capabilities.Add("tool_use");
+            capabilities.Add(Capability.ToolUse);
         }
 
         if (body.TryGetProperty("tool_choice", out var choice) && choice.ValueKind != JsonValueKind.Null && !IsString(choice, "none"))
         {
             Require(IsString(choice, "auto") || IsString(choice, "required") || IsFunctionTool(choice), "tool_choice");
-            capabilities.Add("tool_use");
+            capabilities.Add(Capability.ToolUse);
         }
 
         if (body.TryGetProperty("parallel_tool_calls", out var parallel))
@@ -171,12 +171,12 @@ public sealed record AdmissionInput(
             Require(parallel.ValueKind is JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null, "parallel_tool_calls");
             if (parallel.ValueKind == JsonValueKind.True)
             {
-                capabilities.Add("tool_use");
+                capabilities.Add(Capability.ToolUse);
             }
         }
     }
 
-    private static void ValidateMessages(JsonElement body, List<string> capabilities)
+    private static void ValidateMessages(JsonElement body, List<Capability> capabilities)
     {
         const string parameter = "messages";
         Require(body.TryGetProperty(parameter, out var messages) &&
@@ -201,13 +201,13 @@ public sealed record AdmissionInput(
             {
                 Require(role == "assistant" && calls.ValueKind == JsonValueKind.Array
                     && calls.GetArrayLength() > 0 && calls.EnumerateArray().All(IsToolCall), parameter);
-                capabilities.Add("tool_use");
+                capabilities.Add(Capability.ToolUse);
             }
 
             if (role == "tool")
             {
                 Require(AdmissionValidation.IsIdentifier(StringValue(message, "tool_call_id")), parameter);
-                capabilities.Add("tool_use");
+                capabilities.Add(Capability.ToolUse);
             }
             else
             {
@@ -235,7 +235,7 @@ public sealed record AdmissionInput(
         }
     }
 
-    private static void ValidateContentParts(JsonElement content, string role, List<string> capabilities)
+    private static void ValidateContentParts(JsonElement content, string role, List<Capability> capabilities)
     {
         const string parameter = "messages";
         Require(content.ValueKind == JsonValueKind.Array && content.GetArrayLength() > 0, parameter);
@@ -250,7 +250,7 @@ public sealed record AdmissionInput(
                 case "image_url":
                     Require(role == "user" && part.TryGetProperty("image_url", out var image) &&
                         !string.IsNullOrWhiteSpace(StringValue(image, "url")), parameter);
-                    capabilities.Add("vision");
+                    capabilities.Add(Capability.Vision);
                     break;
                 case null:
                     throw InvalidBody(parameter, "Every content part must have a type.");

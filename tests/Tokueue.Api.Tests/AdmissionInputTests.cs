@@ -55,9 +55,10 @@ public sealed class AdmissionInputTests
               "stream":false
             }
             """;
-        var input = Parse(body, ("X-Capabilities", " tool_use,custom ,custom"), ("X-Oneshot", "true"),
+        var input = Parse(body, ("X-Capabilities", " tool_use,custom ,custom, Vision"), ("X-Oneshot", "true"),
             ("X-SourceSystem", " caller "), ("User-Agent", "agent"), ("X-SpecificModel", "local/preferred:3"));
-        input.RequiredCapabilities.Should().Equal("tool_use", "custom", "vision");
+        input.RequiredCapabilities.Should().Equal(
+            Capability.ToolUse, Capability.Parse("custom"), Capability.Parse("Vision"), Capability.Vision);
         input.OneShot.Should().BeTrue();
         input.PromptCacheKey.Should().BeNull();
         input.SourceSystem.Should().Be("caller");
@@ -171,7 +172,29 @@ public sealed class AdmissionInputTests
         Parse("""
             {"model":"default","messages":[{"role":"system","content":"Hello"}],"stop":"end",
             "tool_choice":{"type":"function","function":{"name":"lookup"}}}
-            """).RequiredCapabilities.Should().Equal("tool_use");
+            """).RequiredCapabilities.Should().Equal(Capability.ToolUse);
+    }
+
+    [Theory]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"tools":[{"type":"function","function":{"name":"lookup"}}]}""")]
+    [InlineData("""{"model":"default","messages":[{"role":"assistant","tool_calls":[{"id":"call","type":"function","function":{"name":"lookup","arguments":"{}"}}]}]}""")]
+    [InlineData("""{"model":"default","messages":[{"role":"tool","content":"Hello","tool_call_id":"call"}]}""")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"parallel_tool_calls":true}""")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"tool_choice":"auto"}""")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"tool_choice":"required"}""")]
+    public void Tool_features_imply_tool_use_without_a_capability_header(string body)
+    {
+        Parse(body).RequiredCapabilities.Should().Equal(Capability.ToolUse);
+    }
+
+    [Fact]
+    public void Image_content_implies_vision_without_a_capability_header()
+    {
+        Parse("""
+            {"model":"default","messages":[{"role":"user","content":[
+                {"type":"image_url","image_url":{"url":"https://images.example/example"}}
+            ]}]}
+            """).RequiredCapabilities.Should().Equal(Capability.Vision);
     }
 
     private static AdmissionInput Parse(string body, params (string Name, string Value)[] input)

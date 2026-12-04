@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Tokueue.Core;
 
 namespace Tokueue.Data.Postgres;
@@ -28,6 +29,10 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
             entity.Property(submission => submission.Mode).HasConversion<string>();
             entity.Property(submission => submission.Status).HasConversion<string>();
             entity.Property(submission => submission.ExpectedLatency).HasConversion<string>();
+            entity.PrimitiveCollection(submission => submission.RequiredCapabilities)
+                .HasColumnType("text[]")
+                .ElementType().HasConversion(new ValueConverter<Capability, string>(
+                    capability => capability.Value, value => Capability.Parse(value)));
             entity.Property(submission => submission.Outcome).HasColumnType("jsonb");
             entity.HasOne<ApiKey>().WithMany().HasForeignKey(submission => submission.ApiKeyId).OnDelete(DeleteBehavior.Restrict);
             entity.HasIndex(submission => new { submission.Status, submission.NextAttemptAt });
