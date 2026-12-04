@@ -566,7 +566,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     }
 
     [Fact]
-    public async Task Failed_startup_recovery_rolls_back_and_restart_abandons_only_outstanding_synchronous_work()
+    public async Task Failed_startup_recovery_rolls_back_and_restart_recovers_both_execution_modes()
     {
         Guid firstInstance;
         await using (var api = Start())
@@ -609,13 +609,14 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             """;
         const string unaffectedSnapshot = """
             WITH preserved AS (
-                SELECT * FROM "Submissions" WHERE "Mode" = 'Asynchronous' OR "Status" = 'Succeeded'
+                SELECT * FROM "Submissions" WHERE ("Mode" = 'Asynchronous' AND "Status" = 'Queued') OR "Status" = 'Succeeded'
             )
             SELECT jsonb_build_object(
                 'submissions', (SELECT jsonb_agg(to_jsonb(s) ORDER BY "Id") FROM preserved s),
                 'attempts', (SELECT jsonb_agg(to_jsonb(a) ORDER BY a."Id") FROM "DispatchAttempts" a
                     JOIN preserved s ON s."Id" = a."SubmissionId"),
-                'deliveries', (SELECT jsonb_agg(to_jsonb(d) ORDER BY "Id") FROM "CallbackDeliveries" d))
+                'deliveries', (SELECT jsonb_agg(to_jsonb(d) ORDER BY d."Id") FROM "CallbackDeliveries" d
+                    JOIN preserved s ON s."Id" = d."SubmissionId"))
             """;
         var unaffectedBeforeRecovery = await Scalar<string>(unaffectedSnapshot);
         var beforeRecovery = await Scalar<string>(snapshot);
@@ -627,6 +628,12 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
                     WHERE "SubmissionId" = NEW."Id" AND "Status" = 'Interrupted' AND "CompletedAt" IS NOT NULL
                 ) THEN
                     RAISE EXCEPTION 'Dispatch attempt was not interrupted before updating the submission';
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
+                    WHERE s."Mode" = 'Asynchronous' AND s."Status" = 'Failed' AND d."Status" = 'Pending'
+                ) THEN
+                    RAISE EXCEPTION 'Asynchronous recovery did not run in the same transaction';
                 END IF;
                 RAISE EXCEPTION 'Interruption after updating the dispatch attempt';
             END;
@@ -657,9 +664,18 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
                 AND "Outcome" = '{"id":"prior-sync","choices":[]}'::jsonb
             """)).Should().Be(1);
         (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Interrupted' AND "CompletedAt" IS NOT NULL """))
-            .Should().Be(1);
+            .Should().Be(2);
         (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Started' AND "CompletedAt" IS NULL """))
-            .Should().Be(1);
+            .Should().Be(0);
+        (await Scalar<long>(
+            """
+            SELECT COUNT(*) FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
+                JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
+            WHERE s."Mode" = 'Asynchronous' AND s."Status" = 'Failed'
+                AND s."Outcome"->'error'->>'code' = 'execution_interrupted' AND a."Outcome" = s."Outcome"
+                AND a."ResponseStatusCode" = 503 AND s."CompletedAt" = a."CompletedAt" AND s."NextAttemptAt" IS NULL
+                AND d."Status" = 'Pending' AND d."NextAttemptAt" = s."CompletedAt" AND d."AttemptCount" = 0
+            """)).Should().Be(1);
         (await Scalar<long>(
             """
             SELECT COUNT(*) FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
@@ -674,6 +690,102 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             .Should().NotBe(firstInstance);
         (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "AcceptingInstanceId" <> (SELECT "AcceptingInstanceId" FROM "Submissions" WHERE "Id" = @id) """, newId))
             .Should().Be(6);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Startup_waits_for_the_previous_executor_to_commit_or_roll_back(bool terminalWrite, bool commit)
+    {
+        await using (var original = Start())
+        {
+            using var client = original.CreateClient();
+            using var accepted = await SubmitAsync(client);
+            accepted.StatusCode.Should().Be(HttpStatusCode.Created);
+        }
+
+        const string claim = """
+            UPDATE "Submissions" SET "Status" = 'Dispatching', "NextAttemptAt" = NULL;
+            INSERT INTO "DispatchAttempts" ("Id", "SubmissionId", "ExecutingInstanceId", "NodeId", "ModelId", "Status", "StartedAt")
+                SELECT gen_random_uuid(), "Id", "AcceptingInstanceId", 'local', 'local', 'Started', now() FROM "Submissions";
+            """;
+        const string finish = """
+            UPDATE "Submissions"
+                SET "Status" = 'Succeeded', "CompletedAt" = '2026-01-01T00:00:00Z'::timestamptz, "Outcome" = '{"choices":[]}'::jsonb;
+            UPDATE "DispatchAttempts"
+                SET "Status" = 'Succeeded', "CompletedAt" = '2026-01-01T00:00:00Z'::timestamptz,
+                    "Outcome" = '{"choices":[]}'::jsonb, "ResponseStatusCode" = 200;
+            UPDATE "CallbackDeliveries" SET "Status" = 'Pending', "NextAttemptAt" = '2026-01-01T00:00:00Z'::timestamptz;
+            """;
+        if (terminalWrite)
+        {
+            await Execute(claim);
+        }
+        var delivery = await Scalar<Guid>("""SELECT "Id" FROM "CallbackDeliveries" """);
+        await using var oldExecutor = await OpenConnection();
+        await using var previousWrite = await oldExecutor.BeginTransactionAsync(TestCancellation);
+        await using (var staged = new NpgsqlCommand(terminalWrite ? finish : claim, oldExecutor, previousWrite))
+        {
+            await staged.ExecuteNonQueryAsync(TestCancellation);
+        }
+
+        await using var restarted = Start(null);
+        var starting = Task.Run(() => restarted.CreateClient(), TestCancellation);
+        var released = false;
+        try
+        {
+            await Observe("""
+                SELECT COUNT(*) FROM pg_locks WHERE relation = '"Submissions"'::regclass
+                    AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                    AND mode = 'ShareRowExclusiveLock' AND NOT granted
+                """, 1);
+            starting.IsCompleted.Should().BeFalse();
+            if (commit)
+            {
+                await previousWrite.CommitAsync(TestCancellation);
+            }
+            else
+            {
+                await previousWrite.RollbackAsync(TestCancellation);
+            }
+            released = true;
+        }
+        finally
+        {
+            if (!released)
+            {
+                await previousWrite.RollbackAsync(TestCancellation);
+            }
+        }
+        using var connected = await starting.WaitAsync(TimeSpan.FromSeconds(8), TestCancellation);
+
+        (await Scalar<Guid>("""SELECT "Id" FROM "CallbackDeliveries" """)).Should().Be(delivery);
+        if (terminalWrite && commit)
+        {
+            (await Scalar<long>("""
+                SELECT COUNT(*) FROM "Submissions" s, "DispatchAttempts" a, "CallbackDeliveries" d
+                WHERE s."Status" = 'Succeeded' AND a."Status" = 'Succeeded' AND d."Status" = 'Pending'
+                    AND s."Outcome" = '{"choices":[]}'::jsonb AND a."Outcome" = s."Outcome"
+                    AND d."NextAttemptAt" = '2026-01-01T00:00:00Z'::timestamptz
+                """)).Should().Be(1);
+        }
+        else if (terminalWrite || commit)
+        {
+            (await Scalar<long>("""
+                SELECT COUNT(*) FROM "Submissions" s, "DispatchAttempts" a, "CallbackDeliveries" d
+                WHERE s."Status" = 'Failed' AND a."Status" = 'Interrupted' AND d."Status" = 'Pending'
+                    AND s."Outcome"->'error'->>'code' = 'execution_interrupted' AND a."Outcome" = s."Outcome"
+                    AND d."NextAttemptAt" = s."CompletedAt"
+                """)).Should().Be(1);
+        }
+        else
+        {
+            (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """)).Should().Be(1);
+            (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(0);
+            (await Scalar<long>("""SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "Status" = 'WaitingForOutcome' """)).Should().Be(1);
+        }
     }
 
     [Fact]

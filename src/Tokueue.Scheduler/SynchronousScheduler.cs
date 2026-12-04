@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
+using Tokueue.Core;
 using Tokueue.InferenceClient;
 
 namespace Tokueue.Scheduler;

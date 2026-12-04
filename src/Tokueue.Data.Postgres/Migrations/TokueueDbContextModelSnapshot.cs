@@ -16,7 +16,7 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261204162926_SynchronousDispatch";
+    public override string LastMigrationId => "20261204203221_PersistInferenceDemand";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -133,9 +133,15 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
                 b.Property<DateTimeOffset?>("CompletedAt")
                     .HasColumnType("timestamp with time zone");
 
+                b.Property<int?>("EstimatedPromptTokens")
+                    .HasColumnType("integer");
+
                 b.Property<string>("ExpectedLatency")
                     .IsRequired()
                     .HasColumnType("text");
+
+                b.Property<int?>("InputBytes")
+                    .HasColumnType("integer");
 
                 b.Property<string>("Mode")
                     .IsRequired()
@@ -163,6 +169,9 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<Guid>("RequestId")
                     .HasColumnType("uuid");
+
+                b.Property<int?>("RequestedCompletionTokens")
+                    .HasColumnType("integer");
 
                 b.PrimitiveCollection<string[]>("RequiredCapabilities")
                     .IsRequired()
