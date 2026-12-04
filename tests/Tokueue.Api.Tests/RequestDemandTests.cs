@@ -2,7 +2,7 @@ using System.Text;
 using System.Text.Json;
 using AwesomeAssertions;
 using Tokueue.Api;
-using Tokueue.Scheduler;
+using Tokueue.Core;
 using Xunit;
 
 namespace Tokueue.Api.Tests;

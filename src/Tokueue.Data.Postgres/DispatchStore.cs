@@ -12,10 +12,11 @@ public enum DispatchCompletion
 }
 
 public sealed record OutstandingSubmission(
-    QueuedSubmission Submission, ExecutionStatus Status, SubmissionMode Mode, Guid Owner, DateTimeOffset? NextAttemptAt)
+    QueuedSubmission Submission, ExecutionStatus Status, SubmissionMode Mode, Guid Owner, DateTimeOffset? NextAttemptAt,
+    string ModelGroup, Capability[] RequiredCapabilities, InferenceDemand? Demand)
 {
     public bool CanDispatch(Guid instanceId, DateTimeOffset now) =>
-        Status == ExecutionStatus.Queued && Mode == SubmissionMode.Synchronous && Owner == instanceId &&
+        Status == ExecutionStatus.Queued && (Mode == SubmissionMode.Asynchronous || Owner == instanceId) &&
         (NextAttemptAt is null || NextAttemptAt <= now);
 }
 
@@ -31,13 +32,29 @@ public static class DispatchStore
             .Select(submission => new OutstandingSubmission(
                 new QueuedSubmission(submission.Id, submission.RequestId, submission.ApiKeyId, submission.AcceptedAt,
                     submission.ExpectedLatency, submission.SpecificModel, submission.PromptCacheKey, submission.OneShot),
-                submission.Status, submission.Mode, submission.AcceptingInstanceId, submission.NextAttemptAt))
+                submission.Status, submission.Mode, submission.AcceptingInstanceId, submission.NextAttemptAt,
+                submission.ModelGroup, submission.RequiredCapabilities,
+                submission.InputBytes.HasValue && submission.EstimatedPromptTokens.HasValue
+                    ? new InferenceDemand(submission.InputBytes.Value, submission.EstimatedPromptTokens.Value,
+                        submission.RequestedCompletionTokens)
+                    : null))
             .ToArrayAsync(cancellationToken);
 
+    public static Task<string?> ReadLegacyPayloadAsync(TokueueDbContext database, Guid submissionId, CancellationToken cancellationToken) =>
+        LegacyAsyncSubmission(database, submissionId).Select(submission => submission.RequestBody).SingleOrDefaultAsync(cancellationToken);
+
+    public static Task<int> SetDemandAsync(
+        TokueueDbContext database, Guid submissionId, InferenceDemand demand, CancellationToken cancellationToken) =>
+        LegacyAsyncSubmission(database, submissionId).ExecuteUpdateAsync(setters => setters
+            .SetProperty(submission => submission.InputBytes, demand.InputBytes)
+            .SetProperty(submission => submission.EstimatedPromptTokens, demand.EstimatedPromptTokens)
+            .SetProperty(submission => submission.RequestedCompletionTokens, demand.RequestedCompletionTokens), cancellationToken);
+
     public static Task<string?> ReadPayloadAsync(
-        TokueueDbContext database, Guid instanceId, Guid submissionId, CancellationToken cancellationToken) =>
-        OwnedSynchronousSubmissions(database, instanceId).AsNoTracking()
-            .Where(submission => submission.Id == submissionId && submission.Status == ExecutionStatus.Dispatching)
+        TokueueDbContext database, DispatchAttempt attempt, CancellationToken cancellationToken, SubmissionMode mode = SubmissionMode.Synchronous) =>
+        OwnedSubmissions(database, attempt.ExecutingInstanceId, mode).AsNoTracking()
+            .Where(submission => submission.Id == attempt.SubmissionId && submission.Status == ExecutionStatus.Dispatching &&
+                ExactAttempt(database, attempt).Any(stored => stored.Status == DispatchStatus.Started))
             .Select(submission => submission.RequestBody)
             .SingleOrDefaultAsync(cancellationToken);
 
@@ -46,7 +63,8 @@ public static class DispatchStore
         DispatchAttempt attempt,
         CancellationToken callerCancellation,
         CancellationToken cancellationToken,
-        Func<bool>? stillEligible = null)
+        Func<bool>? stillEligible = null,
+        SubmissionMode mode = SubmissionMode.Synchronous)
     {
         if (callerCancellation.IsCancellationRequested)
         {
@@ -58,11 +76,11 @@ public static class DispatchStore
         if (stillEligible?.Invoke() == false)
         {
             // Wait for a possible in-flight commit before reading its exact attempt in a new statement.
-            await LockOwnedSubmissionAsync(database, attempt.ExecutingInstanceId, attempt.SubmissionId, cancellationToken);
-            return await FindStartedAttemptAsync(database, attempt, cancellationToken);
+            await LockOwnedSubmissionAsync(database, attempt.ExecutingInstanceId, attempt.SubmissionId, mode, cancellationToken);
+            return await FindStartedAttemptAsync(database, attempt, mode, cancellationToken);
         }
 
-        var changed = await OwnedSynchronousSubmissions(database, attempt.ExecutingInstanceId)
+        var changed = await OwnedSubmissions(database, attempt.ExecutingInstanceId, mode)
             .Where(submission => submission.Id == attempt.SubmissionId && submission.Status == ExecutionStatus.Queued &&
                 (submission.NextAttemptAt == null || submission.NextAttemptAt <= attempt.StartedAt))
             .ExecuteUpdateAsync(setters => setters
@@ -72,7 +90,7 @@ public static class DispatchStore
         if (changed == 0)
         {
             // A retry can see the same claim after its original commit acknowledgment was lost.
-            return await FindStartedAttemptAsync(database, attempt, cancellationToken);
+            return await FindStartedAttemptAsync(database, attempt, mode, cancellationToken);
         }
 
         database.DispatchAttempts.Add(attempt);
@@ -87,7 +105,7 @@ public static class DispatchStore
 
     public static async Task<bool> DeferAsync(
         TokueueDbContext database, DispatchAttempt attempt, DateTimeOffset deferredAt, DateTimeOffset nextAttemptAt,
-        CancellationToken callerCancellation, CancellationToken cancellationToken)
+        CancellationToken callerCancellation, CancellationToken cancellationToken, SubmissionMode mode = SubmissionMode.Synchronous)
     {
         if (callerCancellation.IsCancellationRequested)
         {
@@ -95,11 +113,9 @@ public static class DispatchStore
         }
 
         await using var transaction = await database.Database.BeginTransactionAsync(cancellationToken);
-        var storedAttempt = database.DispatchAttempts.Where(stored =>
-            stored.Id == attempt.Id && stored.SubmissionId == attempt.SubmissionId &&
-            stored.ExecutingInstanceId == attempt.ExecutingInstanceId);
+        var storedAttempt = ExactAttempt(database, attempt);
         var started = storedAttempt.Where(stored => stored.Status == DispatchStatus.Started);
-        var changed = await OwnedSynchronousSubmissions(database, attempt.ExecutingInstanceId)
+        var changed = await OwnedSubmissions(database, attempt.ExecutingInstanceId, mode)
             .Where(submission => submission.Id == attempt.SubmissionId && submission.Status == ExecutionStatus.Dispatching &&
                 started.Any())
             .ExecuteUpdateAsync(setters => setters
@@ -108,7 +124,8 @@ public static class DispatchStore
 
         if (changed == 0)
         {
-            return await storedAttempt.AnyAsync(stored => stored.Status == DispatchStatus.Deferred, cancellationToken);
+            return await OwnedAttempt(database, attempt, mode)
+                .AnyAsync(stored => stored.Status == DispatchStatus.Deferred, cancellationToken);
         }
 
         var marked = await started.ExecuteUpdateAsync(setters => setters
@@ -126,7 +143,8 @@ public static class DispatchStore
         TokueueDbContext database,
         DispatchAttempt result,
         CancellationToken callerCancellation,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SubmissionMode mode = SubmissionMode.Synchronous)
     {
         if (callerCancellation.IsCancellationRequested)
         {
@@ -135,11 +153,14 @@ public static class DispatchStore
 
         var status = result.Status == DispatchStatus.Succeeded ? ExecutionStatus.Succeeded : ExecutionStatus.Failed;
         await using var transaction = await database.Database.BeginTransactionAsync(cancellationToken);
+        var exactAttempt = ExactAttempt(database, result);
+        var started = exactAttempt.Where(attempt => attempt.Status == DispatchStatus.Started);
         int changed;
         try
         {
-            changed = await OwnedSynchronousSubmissions(database, result.ExecutingInstanceId)
-                .Where(submission => submission.Id == result.SubmissionId && submission.Status == ExecutionStatus.Dispatching)
+            changed = await OwnedSubmissions(database, result.ExecutingInstanceId, mode)
+                .Where(submission => submission.Id == result.SubmissionId && submission.Status == ExecutionStatus.Dispatching &&
+                    started.Any())
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(submission => submission.Status, status)
                     .SetProperty(submission => submission.Outcome, result.Outcome)
@@ -153,20 +174,23 @@ public static class DispatchStore
 
         if (changed == 0)
         {
-            return await database.DispatchAttempts.AnyAsync(attempt =>
-                attempt.Id == result.Id && attempt.Status == result.Status, cancellationToken)
+            return await OwnedAttempt(database, result, mode).AnyAsync(attempt => attempt.Status == result.Status, cancellationToken)
                 ? DispatchCompletion.Committed
                 : DispatchCompletion.Abandoned;
         }
 
-        var stored = await database.DispatchAttempts.SingleAsync(attempt =>
-            attempt.Id == result.Id && attempt.Status == DispatchStatus.Started, cancellationToken);
+        var stored = await started.SingleAsync(cancellationToken);
         stored.Status = result.Status;
         stored.Outcome = result.Outcome;
         stored.CompletedAt = result.CompletedAt;
         stored.InferenceDuration = result.InferenceDuration;
         stored.ResponseStatusCode = result.ResponseStatusCode;
         await database.SaveChangesAsync(cancellationToken);
+        if (mode == SubmissionMode.Asynchronous)
+        {
+            await SubmissionStore.QueueCallbacksAsync(database.CallbackDeliveries.Where(delivery =>
+                delivery.SubmissionId == result.SubmissionId), result.CompletedAt!.Value, cancellationToken);
+        }
         if (callerCancellation.IsCancellationRequested)
         {
             return DispatchCompletion.Abandoned;
@@ -177,14 +201,15 @@ public static class DispatchStore
 
     public static async Task<bool> RefuseQueuedAsync(
         TokueueDbContext database, Guid instanceId, Guid submissionId, string outcome, DateTimeOffset completedAt,
-        Func<bool> stillIncompatible, CancellationToken callerCancellation, CancellationToken cancellationToken)
+        Func<bool> stillIncompatible, CancellationToken callerCancellation, CancellationToken cancellationToken,
+        SubmissionMode mode = SubmissionMode.Synchronous)
     {
         if (callerCancellation.IsCancellationRequested)
         {
             return false;
         }
 
-        var submission = OwnedSynchronousSubmissions(database, instanceId).Where(item => item.Id == submissionId);
+        var submission = OwnedSubmissions(database, instanceId, mode).Where(item => item.Id == submissionId);
         await using var transaction = await database.Database.BeginTransactionAsync(
             System.Data.IsolationLevel.ReadCommitted, cancellationToken);
         var changed = stillIncompatible()
@@ -199,7 +224,7 @@ public static class DispatchStore
         if (changed == 0)
         {
             // Recheck the terminal outcome after an unresolved commit releases the submission row.
-            await LockOwnedSubmissionAsync(database, instanceId, submissionId, cancellationToken);
+            await LockOwnedSubmissionAsync(database, instanceId, submissionId, mode, cancellationToken);
             return await submission.AnyAsync(item => item.Status == ExecutionStatus.Failed && item.Outcome == outcome, cancellationToken);
         }
         if (callerCancellation.IsCancellationRequested || !stillIncompatible())
@@ -207,25 +232,44 @@ public static class DispatchStore
             return false;
         }
 
+        if (mode == SubmissionMode.Asynchronous)
+        {
+            await SubmissionStore.QueueCallbacksAsync(database.CallbackDeliveries.Where(delivery =>
+                delivery.SubmissionId == submissionId), completedAt, cancellationToken);
+        }
         await transaction.CommitAsync(cancellationToken);
         return true;
     }
 
     private static Task LockOwnedSubmissionAsync(
-        TokueueDbContext database, Guid instanceId, Guid submissionId, CancellationToken cancellationToken) =>
+        TokueueDbContext database, Guid instanceId, Guid submissionId, SubmissionMode mode, CancellationToken cancellationToken) =>
         database.Database.ExecuteSqlAsync($"""
             SELECT 1 FROM "Submissions"
-            WHERE "Id" = {submissionId} AND "AcceptingInstanceId" = {instanceId} AND "Mode" = {SubmissionMode.Synchronous.ToString()}
+            WHERE "Id" = {submissionId} AND "Mode" = {mode.ToString()}
+                AND ({mode == SubmissionMode.Asynchronous} OR "AcceptingInstanceId" = {instanceId})
             FOR UPDATE
             """, cancellationToken);
 
     private static Task<DispatchAttempt?> FindStartedAttemptAsync(
-        TokueueDbContext database, DispatchAttempt attempt, CancellationToken cancellationToken) =>
-        database.DispatchAttempts.AsNoTracking().SingleOrDefaultAsync(stored =>
-            stored.Id == attempt.Id && stored.SubmissionId == attempt.SubmissionId &&
-            stored.ExecutingInstanceId == attempt.ExecutingInstanceId && stored.Status == DispatchStatus.Started, cancellationToken);
+        TokueueDbContext database, DispatchAttempt attempt, SubmissionMode mode, CancellationToken cancellationToken) =>
+        OwnedAttempt(database, attempt, mode).AsNoTracking().SingleOrDefaultAsync(stored =>
+            stored.Status == DispatchStatus.Started, cancellationToken);
 
-    private static IQueryable<Submission> OwnedSynchronousSubmissions(TokueueDbContext database, Guid instanceId) =>
+    private static IQueryable<DispatchAttempt> OwnedAttempt(
+        TokueueDbContext database, DispatchAttempt attempt, SubmissionMode mode) =>
+        ExactAttempt(database, attempt).Where(stored => OwnedSubmissions(database, attempt.ExecutingInstanceId, mode)
+            .Any(submission => submission.Id == stored.SubmissionId));
+
+    private static IQueryable<DispatchAttempt> ExactAttempt(TokueueDbContext database, DispatchAttempt attempt) =>
+        database.DispatchAttempts.Where(stored => stored.Id == attempt.Id && stored.SubmissionId == attempt.SubmissionId &&
+            stored.ExecutingInstanceId == attempt.ExecutingInstanceId);
+
+    private static IQueryable<Submission> OwnedSubmissions(TokueueDbContext database, Guid instanceId, SubmissionMode mode) =>
         database.Submissions.Where(submission =>
-            submission.Mode == SubmissionMode.Synchronous && submission.AcceptingInstanceId == instanceId);
+            submission.Mode == mode && (mode == SubmissionMode.Asynchronous || submission.AcceptingInstanceId == instanceId));
+
+    private static IQueryable<Submission> LegacyAsyncSubmission(TokueueDbContext database, Guid submissionId) =>
+        database.Submissions.Where(submission =>
+            submission.Id == submissionId && submission.Mode == SubmissionMode.Asynchronous && submission.Status == ExecutionStatus.Queued &&
+            (submission.InputBytes == null || submission.EstimatedPromptTokens == null));
 }

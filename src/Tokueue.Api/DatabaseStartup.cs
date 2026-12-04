@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Tokueue.Core;
 using Tokueue.Data.Postgres;
+using Tokueue.InferenceClient;
 
 namespace Tokueue.Api;
 
@@ -25,7 +26,9 @@ internal static class DatabaseStartup
         var routing = RoutingConfiguration.Load(routingSettings, overrides.Where(option => !IsCallback(option)));
         var callbacks = CallbackDestinationPolicy.Load(callbackSettings, overrides.Where(IsCallback));
 
-        await using var transaction = await database.Database.BeginTransactionAsync(cancellationToken);
+        await using var transaction = await database.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken);
+        // A previous executor's claim or outcome commit may still be in flight when this host starts.
+        await database.Database.ExecuteSqlRawAsync("""LOCK TABLE "Submissions" IN SHARE ROW EXCLUSIVE MODE""", cancellationToken);
         var now = DateTimeOffset.UtcNow;
         if (!await database.DatabaseInitializations.AnyAsync(cancellationToken))
         {
@@ -38,6 +41,10 @@ internal static class DatabaseStartup
             await database.SaveChangesAsync(cancellationToken);
         }
 
+        var interruption = InferenceResponse.Error(503, "execution_interrupted",
+            "The router stopped before the inference outcome could be determined.");
+        var interrupted = await SubmissionStore.InterruptAsyncSubmissionsAsync(database, interruption.Body,
+            interruption.StatusCode, now, cancellationToken);
         var outstanding = database.Submissions.Where(submission =>
             submission.Mode == SubmissionMode.Synchronous &&
             submission.AcceptingInstanceId != instanceId &&
@@ -51,8 +58,9 @@ internal static class DatabaseStartup
 
         var abandoned = await SubmissionStore.AbandonAsync(outstanding, now, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
-        logger.LogInformation("Router instance {RouterInstanceId} initialized and abandoned {AbandonedCount} synchronous submissions",
-            instanceId, abandoned);
+        logger.LogInformation(
+            "Router instance {RouterInstanceId} abandoned {AbandonedCount} synchronous submissions and interrupted {InterruptedCount} asynchronous submissions at startup",
+            instanceId, abandoned, interrupted);
         return (routing, callbacks);
     }
 }

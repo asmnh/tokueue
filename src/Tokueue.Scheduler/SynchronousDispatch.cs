@@ -194,7 +194,7 @@ public sealed class SynchronousDispatch(
         var body = await WithDatabaseRetryAsync((database, cancellation) =>
             waiter.Cancellation.IsCancellationRequested
                 ? Task.FromResult<string?>(null)
-                : DispatchStore.ReadPayloadAsync(database, scheduler.InstanceId, submission.Id, cancellation), stoppingToken);
+                : DispatchStore.ReadPayloadAsync(database, attempt, cancellation), stoppingToken);
         if (body is null || waiter.Cancellation.IsCancellationRequested)
         {
             return;

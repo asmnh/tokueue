@@ -40,6 +40,9 @@ public sealed class Submission
     public required Capability[] RequiredCapabilities { get; init; }
     public required string SourceSystem { get; init; }
     public required string RequestBody { get; init; }
+    public int? InputBytes { get; set; }
+    public int? EstimatedPromptTokens { get; set; }
+    public int? RequestedCompletionTokens { get; set; }
     public DateTimeOffset AcceptedAt { get; init; }
     public DateTimeOffset? NextAttemptAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }

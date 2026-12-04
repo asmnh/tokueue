@@ -1,4 +1,4 @@
-namespace Tokueue.Scheduler;
+namespace Tokueue.Core;
 
 public readonly record struct InferenceDemand(int InputBytes, int EstimatedPromptTokens, int? RequestedCompletionTokens)
 {
