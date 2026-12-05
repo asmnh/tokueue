@@ -52,8 +52,17 @@ internal static class DatabaseStartup
 
         var interruption = InferenceResponse.Error(503, "execution_interrupted",
             "The router stopped before the inference outcome could be determined.");
+        var interrupted = database.Submissions.Where(submission =>
+            submission.Mode == SubmissionMode.Asynchronous && submission.Status == ExecutionStatus.Dispatching);
+        await database.DispatchAttempts
+            .Where(attempt => attempt.Status == DispatchStatus.Started && interrupted.Any(submission => submission.Id == attempt.SubmissionId))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(attempt => attempt.Status, DispatchStatus.Interrupted)
+                .SetProperty(attempt => attempt.CompletedAt, now)
+                .SetProperty(attempt => attempt.Outcome, interruption.Body)
+                .SetProperty(attempt => attempt.ResponseStatusCode, interruption.StatusCode), cancellationToken);
         var recovery = await SubmissionStore.RecoverAsynchronousSubmissionsAsync(database, interruption.Body,
-            interruption.StatusCode, now, routing.MaxInterruptedRetries, cancellationToken);
+            now, routing.MaxInterruptedRetries, cancellationToken);
         var outstanding = database.Submissions.Where(submission =>
             submission.Mode == SubmissionMode.Synchronous &&
             submission.AcceptingInstanceId != instanceId &&

@@ -40,28 +40,19 @@ public static class SubmissionStore
                 .SetProperty(delivery => delivery.NextAttemptAt, dueAt), cancellationToken);
 
     public static async Task<(int Failed, int Requeued)> RecoverAsynchronousSubmissionsAsync(
-        TokueueDbContext database, string outcome, int statusCode, DateTimeOffset interruptedAt, int maxInterruptedRetries,
+        TokueueDbContext database, string outcome, DateTimeOffset interruptedAt, int maxInterruptedRetries,
         CancellationToken cancellationToken)
     {
         var outstanding = database.Submissions.Where(submission =>
             submission.Mode == SubmissionMode.Asynchronous && submission.Status == ExecutionStatus.Dispatching);
-        await database.DispatchAttempts
-            .Where(attempt => attempt.Status == DispatchStatus.Started && outstanding.Any(submission => submission.Id == attempt.SubmissionId))
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(attempt => attempt.Status, DispatchStatus.Interrupted)
-                .SetProperty(attempt => attempt.CompletedAt, interruptedAt)
-                .SetProperty(attempt => attempt.Outcome, outcome)
-                .SetProperty(attempt => attempt.ResponseStatusCode, statusCode), cancellationToken);
 
         var requeued = 0;
         if (maxInterruptedRetries > 0)
         {
-            var interrupted = database.DispatchAttempts.Where(attempt => attempt.Status == DispatchStatus.Interrupted);
-            requeued = await outstanding.Where(submission =>
-                interrupted.Any(attempt => attempt.SubmissionId == submission.Id && attempt.CompletedAt == interruptedAt) &&
-                interrupted.Count(attempt => attempt.SubmissionId == submission.Id) <= maxInterruptedRetries)
+            requeued = await outstanding.Where(submission => submission.InterruptedRetries < maxInterruptedRetries)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(submission => submission.Status, ExecutionStatus.Queued)
+                    .SetProperty(submission => submission.InterruptedRetries, submission => submission.InterruptedRetries + 1)
                     .SetProperty(submission => submission.NextAttemptAt, interruptedAt), cancellationToken);
         }
 

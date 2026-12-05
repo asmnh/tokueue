@@ -16,7 +16,7 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261204203221_PersistInferenceDemand";
+    public override string LastMigrationId => "20261205153711_SubmissionRecovery";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -142,6 +142,11 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<int?>("InputBytes")
                     .HasColumnType("integer");
+
+                b.Property<int>("InterruptedRetries")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("integer")
+                    .HasDefaultValue(0);
 
                 b.Property<string>("Mode")
                     .IsRequired()

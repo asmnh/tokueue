@@ -33,6 +33,7 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
                 .HasColumnType("text[]")
                 .ElementType().HasConversion(new ValueConverter<Capability, string>(
                     capability => capability.Value, value => Capability.Parse(value)));
+            entity.Property(submission => submission.InterruptedRetries).HasDefaultValue(0);
             entity.Property(submission => submission.Outcome).HasColumnType("jsonb");
             entity.HasOne<ApiKey>().WithMany().HasForeignKey(submission => submission.ApiKeyId).OnDelete(DeleteBehavior.Restrict);
             entity.HasIndex(submission => new { submission.Status, submission.NextAttemptAt });
