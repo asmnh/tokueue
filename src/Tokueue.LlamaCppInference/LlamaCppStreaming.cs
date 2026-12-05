@@ -69,21 +69,23 @@ public sealed partial class LlamaCppClient
 
                     using var bodyDocument = JsonDocument.Parse(frame, JsonOptions);
                     var root = bodyDocument.RootElement;
-                    if (!HasStorableText(root))
+                    JsonElement errorBody = default;
+                    var isError = root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out errorBody);
+                    if (!HasValidText(root, allowNul: !isError))
                     {
                         return InvalidBackendResponse();
                     }
 
                     // SSE can spread a JSON value across data lines. The downstream frame carries one compact line.
                     var json = frame.Contains('\n') ? JsonSerializer.Serialize(root) : frame;
-                    if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("error", out var error))
+                    if (isError)
                     {
                         if (!IsError(root))
                         {
                             return InvalidBackendResponse();
                         }
 
-                        var status = TryReadInt64(error, "code", out var code) && code is >= 400 and < 600 ? (int)code : 502;
+                        var status = TryReadInt64(errorBody, "code", out var code) && code is >= 400 and < 600 ? (int)code : 502;
                         return new InferenceResponse(status, json);
                     }
 
