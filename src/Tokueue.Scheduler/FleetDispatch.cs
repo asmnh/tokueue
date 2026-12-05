@@ -284,22 +284,28 @@ public sealed class FleetDispatch(
             Status = DispatchStatus.Started,
             StartedAt = selectedAt
         };
-        var claimed = await WithDatabaseRetryAsync("claim", submission.Id, attemptId, (database, cancellation) =>
-            DispatchStore.ClaimAsync(database, attempt, work.Cancellation, cancellation, () =>
-            {
-                var latest = observations.Snapshot.GetValueOrDefault(target.Pair);
-                var now = clock.GetUtcNow();
-                return latest?.CanRun(demand, now) != false && lease.CanPrepare(latest);
-            }, work.Mode),
-            stoppingToken, lifetime.Token);
-
-        if (claimed is null || lifetime.IsCancellationRequested)
+        string? body;
+        // A disconnected caller releases the machine while the claim settles for abandonment.
+        using (work.Cancellation.Register(() => ReleaseCapacity(lease)))
         {
-            return null;
+            var claimed = await WithDatabaseRetryAsync("claim", submission.Id, attemptId, (database, cancellation) =>
+                DispatchStore.ClaimAsync(database, attempt, work.Cancellation, cancellation, () =>
+                {
+                    var latest = observations.Snapshot.GetValueOrDefault(target.Pair);
+                    var now = clock.GetUtcNow();
+                    return latest?.CanRun(demand, now) != false && lease.CanPrepare(latest);
+                }, work.Mode),
+                stoppingToken, lifetime.Token);
+
+            if (claimed is null || lifetime.IsCancellationRequested)
+            {
+                return null;
+            }
+
+            body = await WithDatabaseRetryAsync("read_payload", submission.Id, attemptId, (database, cancellation) =>
+                DispatchStore.ReadPayloadAsync(database, attempt, cancellation, work.Mode), lifetime.Token);
         }
 
-        var body = await WithDatabaseRetryAsync("read_payload", submission.Id, attemptId, (database, cancellation) =>
-            DispatchStore.ReadPayloadAsync(database, attempt, cancellation, work.Mode), lifetime.Token);
         if (body is null || lifetime.IsCancellationRequested)
         {
             return null;
