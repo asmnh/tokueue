@@ -20,8 +20,6 @@ public sealed record OutstandingSubmission(
         (NextAttemptAt is null || NextAttemptAt <= now);
 }
 
-public sealed record RecentDispatchDeferral(Guid SubmissionId, string NodeId, string ModelId, DateTimeOffset CompletedAt);
-
 public static class DispatchStore
 {
     public static bool IsStorageFailure(Exception error) =>
@@ -40,15 +38,6 @@ public static class DispatchStore
                     ? new InferenceDemand(submission.InputBytes.Value, submission.EstimatedPromptTokens.Value,
                         submission.RequestedCompletionTokens)
                     : null))
-            .ToArrayAsync(cancellationToken);
-
-    public static Task<RecentDispatchDeferral[]> ReadRecentDeferralsAsync(
-        TokueueDbContext database, Guid[] submissionIds, DateTimeOffset newerThan, CancellationToken cancellationToken) =>
-        database.DispatchAttempts.AsNoTracking()
-            .Where(attempt => submissionIds.Contains(attempt.SubmissionId) &&
-                attempt.Status == DispatchStatus.Deferred && attempt.CompletedAt > newerThan)
-            .Select(attempt => new RecentDispatchDeferral(
-                attempt.SubmissionId, attempt.NodeId, attempt.ModelId, attempt.CompletedAt!.Value))
             .ToArrayAsync(cancellationToken);
 
     public static Task<string?> ReadLegacyPayloadAsync(TokueueDbContext database, Guid submissionId, CancellationToken cancellationToken) =>
@@ -115,7 +104,7 @@ public static class DispatchStore
     }
 
     public static async Task<bool> DeferAsync(
-        TokueueDbContext database, DispatchAttempt attempt, DateTimeOffset deferredAt, DateTimeOffset nextAttemptAt,
+        TokueueDbContext database, DispatchAttempt attempt, DateTimeOffset deferredAt,
         CancellationToken callerCancellation, CancellationToken cancellationToken, SubmissionMode mode = SubmissionMode.Synchronous)
     {
         if (callerCancellation.IsCancellationRequested)
@@ -131,7 +120,7 @@ public static class DispatchStore
                 started.Any())
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(submission => submission.Status, ExecutionStatus.Queued)
-                .SetProperty(submission => submission.NextAttemptAt, nextAttemptAt), cancellationToken);
+                .SetProperty(submission => submission.NextAttemptAt, (DateTimeOffset?)null), cancellationToken);
 
         if (changed == 0)
         {

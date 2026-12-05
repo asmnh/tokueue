@@ -20,7 +20,8 @@ public sealed class FleetDispatch(
 {
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(1);
     private readonly CacheAffinity affinity = new();
-    private readonly Dictionary<Guid, Task> running = new();
+    private readonly Dictionary<Guid, Task<DispatchDeferral?>> reserved = new();
+    private readonly DispatchDeferrals deferrals = new();
     private Task? legacyMeasurement;
     private Task? asynchronousRefusal;
 
@@ -34,10 +35,13 @@ public sealed class FleetDispatch(
             while (!lifetime.IsCancellationRequested)
             {
                 await scheduler.WaitForWorkAsync(lifetime.Token);
-                foreach (var (id, task) in running.Where(job => job.Value.IsCompleted).ToArray())
+                foreach (var (id, task) in reserved.Where(job => job.Value.IsCompleted).ToArray())
                 {
-                    await task;
-                    running.Remove(id);
+                    if (await task is { } deferral)
+                    {
+                        deferrals.Add(id, deferral.Pair, deferral.RetryAt);
+                    }
+                    reserved.Remove(id);
                 }
 
                 if (clock.GetUtcNow() < nextScan)
@@ -67,7 +71,7 @@ public sealed class FleetDispatch(
             await lifetime.CancelAsync();
             try
             {
-                await Task.WhenAll(running.Values.Append(periodicWake));
+                await Task.WhenAll(reserved.Values.Append<Task>(periodicWake));
             }
             finally
             {
@@ -82,7 +86,9 @@ public sealed class FleetDispatch(
         var submissions = await DispatchStore.ReadOutstandingAsync(database, stoppingToken);
         var snapshot = observations.Snapshot;
         var now = clock.GetUtcNow();
-        var due = submissions.Where(row => row.CanDispatch(scheduler.InstanceId, now) && !running.ContainsKey(row.Submission.Id)).ToArray();
+        deferrals.Prune(now, submissions.Where(row => row.Mode == SubmissionMode.Asynchronous || scheduler.GetLive(row.Submission.Id) is not null)
+            .Select(row => row.Submission.Id));
+        var due = submissions.Where(row => row.CanDispatch(scheduler.InstanceId, now) && !reserved.ContainsKey(row.Submission.Id)).ToArray();
         if (legacyMeasurement?.IsCompleted != false &&
             due.Where(row => row is { Mode: SubmissionMode.Asynchronous, Demand: null })
                 .MinBy(row => (row.Submission.AcceptedAt, row.Submission.Id)) is { } legacy)
@@ -90,12 +96,6 @@ public sealed class FleetDispatch(
             var id = legacy.Submission.Id;
             legacyMeasurement = Launch(id, () => MeasureLegacyAsync(id, stoppingToken), stoppingToken);
         }
-
-        var asynchronousIds = due.Where(row => row is { Mode: SubmissionMode.Asynchronous, Demand: not null })
-            .Select(row => row.Submission.Id).ToArray();
-        var deferrals = asynchronousIds.Length == 0 ? [] :
-            await DispatchStore.ReadRecentDeferralsAsync(database, asynchronousIds, now - RetryDelay, stoppingToken);
-        var deferredBySubmission = deferrals.ToLookup(attempt => attempt.SubmissionId);
 
         var requests = new List<DispatchRequest>();
         var workBySubmission = new Dictionary<Guid, DispatchWork>();
@@ -113,12 +113,12 @@ public sealed class FleetDispatch(
             var demand = waiter?.Demand ?? row.Demand!.Value;
             var targets = waiter?.Targets ?? asynchronousRouting.Resolve(row.ModelGroup, row.RequiredCapabilities, demand);
             var request = new DispatchRequest(submission, targets, demand);
-            var work = new DispatchWork(request, row, waiter, deferredBySubmission[submission.Id]);
+            var work = new DispatchWork(request, row, waiter);
             if (IsIncompatible(request, snapshot, now))
             {
                 if (waiter is not null)
                 {
-                    _ = Launch(submission.Id, () => RefuseIncompatibleAsync(work, stoppingToken), stoppingToken);
+                    _ = Launch(submission.Id, () => RefuseIncompatibleAsync(work, stoppingToken), stoppingToken, work.Cancellation);
                 }
                 else if (canRefuseAsynchronously && (oldestRefusal is null || work.QueueOrder.CompareTo(oldestRefusal.QueueOrder) < 0))
                 {
@@ -127,7 +127,7 @@ public sealed class FleetDispatch(
             }
             else
             {
-                requests.Add(request with { Targets = work.TargetsForRanking(now) });
+                requests.Add(request with { Targets = deferrals.AvailableTargets(submission.Id, targets) });
                 workBySubmission.Add(submission.Id, work);
             }
         }
@@ -149,27 +149,39 @@ public sealed class FleetDispatch(
             var id = allocation.Dispatch.Submission.Id;
             var work = workBySubmission[id];
             _ = Launch(id, () => DispatchAsync(allocation, work, rankingDuration, allocationDuration, stoppingToken),
-                stoppingToken, allocation.Lease);
+                stoppingToken, work.Cancellation, allocation.Lease);
         }
     }
 
-    private Task Launch(Guid id, Func<Task> execute, CancellationToken stoppingToken, DispatchCapacity.Lease? lease = null)
+    private Task Launch(Guid id, Func<Task> execute, CancellationToken stoppingToken, CancellationToken caller = default) =>
+        Launch(id, async () =>
+        {
+            await execute();
+            return null;
+        }, stoppingToken, caller, null);
+
+    private Task Launch(Guid id, Func<Task<DispatchDeferral?>> execute, CancellationToken stoppingToken,
+        CancellationToken caller, DispatchCapacity.Lease? lease)
     {
-        var work = RunAsync(execute, stoppingToken, lease);
-        running.Add(id, work);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var work = RunAsync(start.Task, execute, stoppingToken, caller, lease);
+        reserved.Add(id, work);
         work.GetAwaiter().OnCompleted(scheduler.Wake);
+        start.SetResult();
         return work;
     }
 
-    private async Task RunAsync(Func<Task> execute, CancellationToken stoppingToken, DispatchCapacity.Lease? lease)
+    private static async Task<DispatchDeferral?> RunAsync(Task start, Func<Task<DispatchDeferral?>> execute,
+        CancellationToken stoppingToken, CancellationToken caller, DispatchCapacity.Lease? lease)
     {
-        await Task.Yield();
+        await start;
         try
         {
-            await execute();
+            return await execute();
         }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested || caller.IsCancellationRequested)
         {
+            return null;
         }
         finally
         {
@@ -222,10 +234,11 @@ public sealed class FleetDispatch(
 
     private async Task RefuseIncompatibleAsync(DispatchWork work, CancellationToken stoppingToken)
     {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(work.Cancellation, stoppingToken);
         var response = InferenceResponse.Error(400, "model_not_eligible",
             "The model group has no compatible node and model for this request.", "model");
         if (await RefuseAsync(work.Request.Submission.Id, work.Mode, work.Cancellation, response,
-            () => IsIncompatible(work.Request, observations.Snapshot, clock.GetUtcNow()), stoppingToken))
+            () => IsIncompatible(work.Request, observations.Snapshot, clock.GetUtcNow()), stoppingToken, lifetime.Token))
         {
             var request = work.Request.Submission;
             logger.LogInformation(
@@ -236,58 +249,67 @@ public sealed class FleetDispatch(
     }
 
     private Task<bool> RefuseAsync(Guid submissionId, SubmissionMode mode, CancellationToken caller, InferenceResponse response,
-        Func<bool> stillIncompatible, CancellationToken stoppingToken) =>
+        Func<bool> stillIncompatible, CancellationToken stoppingToken, CancellationToken? retryCancellation = null) =>
         WithDatabaseRetryAsync("refuse", submissionId, null, (database, cancellation) =>
             DispatchStore.RefuseQueuedAsync(database, scheduler.InstanceId, submissionId, response.Body, clock.GetUtcNow(),
-                stillIncompatible, caller, cancellation, mode), stoppingToken);
+                stillIncompatible, caller, cancellation, mode), stoppingToken, retryCancellation);
 
-    private async Task DispatchAsync(
+    private async Task<DispatchDeferral?> DispatchAsync(
         DispatchAllocation allocation, DispatchWork work, TimeSpan rankingDuration, TimeSpan allocationDuration,
         CancellationToken stoppingToken)
     {
         var (selected, lease) = allocation;
         var attemptId = Guid.NewGuid();
+        var selectedAt = clock.GetUtcNow();
         var submission = selected.Submission;
         var target = selected.Target;
         var demand = work.Request.Demand;
-        var attempt = await WithDatabaseRetryAsync("claim", submission.Id, attemptId, (database, cancellation) =>
-            DispatchStore.ClaimAsync(database, new DispatchAttempt
-            {
-                Id = attemptId,
-                SubmissionId = submission.Id,
-                ExecutingInstanceId = scheduler.InstanceId,
-                NodeId = target.NodeId,
-                ModelId = target.ModelId,
-                Status = DispatchStatus.Started,
-                StartedAt = clock.GetUtcNow()
-            }, work.Cancellation, cancellation, () =>
+        using var dispatchScope = logger.BeginScope(new Dictionary<string, object>
+        {
+            ["RequestId"] = submission.RequestId,
+            ["SubmissionId"] = submission.Id,
+            ["RouterInstanceId"] = scheduler.InstanceId,
+            ["DispatchAttemptId"] = attemptId
+        });
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(work.Cancellation, stoppingToken);
+
+        // Keep the legacy recovery marker until startup recovery uses only submission state.
+        var attempt = new DispatchAttempt
+        {
+            Id = attemptId,
+            SubmissionId = submission.Id,
+            ExecutingInstanceId = scheduler.InstanceId,
+            NodeId = target.NodeId,
+            ModelId = target.ModelId,
+            Status = DispatchStatus.Started,
+            StartedAt = selectedAt
+        };
+        var claimed = await WithDatabaseRetryAsync("claim", submission.Id, attemptId, (database, cancellation) =>
+            DispatchStore.ClaimAsync(database, attempt, work.Cancellation, cancellation, () =>
             {
                 var latest = observations.Snapshot.GetValueOrDefault(target.Pair);
                 var now = clock.GetUtcNow();
-                return work.CanTry(target.Pair, now) && latest?.CanRun(demand, now) != false && lease.CanPrepare(latest);
+                return latest?.CanRun(demand, now) != false && lease.CanPrepare(latest);
             }, work.Mode),
-            stoppingToken);
+            stoppingToken, lifetime.Token);
 
-        if (attempt is null || work.Cancellation.IsCancellationRequested)
+        if (claimed is null || lifetime.IsCancellationRequested)
         {
-            return;
+            return null;
         }
 
         var body = await WithDatabaseRetryAsync("read_payload", submission.Id, attemptId, (database, cancellation) =>
-            work.Cancellation.IsCancellationRequested
-                ? Task.FromResult<string?>(null)
-                : DispatchStore.ReadPayloadAsync(database, attempt, cancellation, work.Mode), stoppingToken);
-        if (body is null || work.Cancellation.IsCancellationRequested)
+            DispatchStore.ReadPayloadAsync(database, attempt, cancellation, work.Mode), lifetime.Token);
+        if (body is null || lifetime.IsCancellationRequested)
         {
-            return;
+            return null;
         }
 
         var observation = observations.Snapshot.GetValueOrDefault(target.Pair);
         if (observation?.CanRun(demand, clock.GetUtcNow()) == false || !lease.CanPrepare(observation))
         {
             ReleaseCapacity(lease);
-            await DeferAsync(attempt, work, stoppingToken);
-            return;
+            return await DeferAsync(attempt, target.Pair, work, stoppingToken, lifetime.Token);
         }
 
         var score = selected.Score;
@@ -296,18 +318,10 @@ public sealed class FleetDispatch(
             "for node {NodeId} and model {ModelId}. Scan ranking took {ScanRankingDuration} and scan allocation took {ScanAllocationDuration}. " +
             "Score {RoutingScore}, age {QueueAge}, urgency {UrgencyBoost}, preferred model {PreferredModel}, cache hit {CacheHit}, " +
             "resident {IsResident}, load cost {LoadCost}, available slots {AvailableSlots}, memory pressure {MemoryPressure}, estimated context fit {EstimatedContextFit}",
-            submission.Id, submission.RequestId, attempt.Id, scheduler.InstanceId, target.NodeId, target.ModelId,
+            submission.Id, submission.RequestId, attemptId, scheduler.InstanceId, target.NodeId, target.ModelId,
             rankingDuration, allocationDuration, score.Total, TimeSpan.FromSeconds(score.QueueAgeSeconds), score.UrgencyBoost,
             score.PreferredModel, score.CacheHit, score.IsResident, score.LoadCost, score.AvailableSlots, score.MemoryPressure, score.EstimatedContextFit);
 
-        using var dispatchScope = logger.BeginScope(new Dictionary<string, object>
-        {
-            ["RequestId"] = submission.RequestId,
-            ["SubmissionId"] = submission.Id,
-            ["RouterInstanceId"] = scheduler.InstanceId,
-            ["DispatchAttemptId"] = attempt.Id
-        });
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(work.Cancellation, stoppingToken);
         var preparing = clock.GetTimestamp();
         ResidencyResult prepared;
         try
@@ -317,7 +331,7 @@ public sealed class FleetDispatch(
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
             LogDispatchCancellation("preparation", clock.GetElapsedTime(preparing));
-            return;
+            return null;
         }
         var preparationDuration = clock.GetElapsedTime(preparing);
 
@@ -329,11 +343,11 @@ public sealed class FleetDispatch(
         {
             prepared.Lease?.Dispose();
             ReleaseCapacity(lease);
-            await DeferAsync(attempt, work, stoppingToken, preparationDuration);
-            return;
+            return await DeferAsync(attempt, target.Pair, work, stoppingToken, lifetime.Token, preparationDuration);
         }
 
         InferenceResponse response;
+        TimeSpan? inferenceDuration = null;
         long? affinityVersion = null;
         var managedGeneration = 0L;
         var physicalModel = target.PhysicalModel(prepared.CanonicalModel);
@@ -358,7 +372,7 @@ public sealed class FleetDispatch(
                             logger.LogInformation(
                                 "First output for dispatch {DispatchAttemptId}, request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
                                 "using node {NodeId} and model {ModelId} arrived after {FirstOutputLatency}",
-                                attempt.Id, submission.RequestId, submission.Id, scheduler.InstanceId, attempt.NodeId, attempt.ModelId,
+                                attemptId, submission.RequestId, submission.Id, scheduler.InstanceId, target.NodeId, target.ModelId,
                                 clock.GetElapsedTime(started));
                         }
                         return chunks.WriteAsync(chunk, cancellation);
@@ -372,7 +386,7 @@ public sealed class FleetDispatch(
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
             {
                 LogDispatchCancellation("inference", clock.GetElapsedTime(started));
-                return;
+                return null;
             }
             catch (Exception error)
             {
@@ -381,7 +395,7 @@ public sealed class FleetDispatch(
             }
             finally
             {
-                attempt.InferenceDuration = clock.GetElapsedTime(started);
+                inferenceDuration = clock.GetElapsedTime(started);
                 ReleaseCapacity(lease);
             }
         }
@@ -392,14 +406,15 @@ public sealed class FleetDispatch(
         }
 
         attempt.CompletedAt = clock.GetUtcNow();
+        attempt.InferenceDuration = inferenceDuration;
         SetOutcome(attempt, response);
 
-        var completion = await CommitAsync(attempt, work, stoppingToken);
+        var completion = await CommitAsync(attempt, work, stoppingToken, lifetime.Token);
         if (completion == DispatchCompletion.InvalidOutcome)
         {
             response = InferenceResponse.Error(502, "invalid_backend_response", "The inference backend returned an invalid response.");
             SetOutcome(attempt, response);
-            completion = await CommitAsync(attempt, work, stoppingToken);
+            completion = await CommitAsync(attempt, work, stoppingToken, lifetime.Token);
         }
 
         if (completion == DispatchCompletion.Committed)
@@ -414,19 +429,20 @@ public sealed class FleetDispatch(
                 "model {ModelId} and backend model {BackendModel} with capabilities {RequiredCapabilities} and {InboundPayloadBytes} bytes. " +
                 "Outcome {DispatchOutcome}, status {ResponseStatusCode}, queue wait {QueueWaitDuration}, preparation {ModelPreparationDuration}, " +
                 "inference {InferenceDuration}, tokens {PromptTokens}/{CompletionTokens}/{TotalTokens}",
-                attempt.Id, work.Mode, "/v1/chat/completions", submission.RequestId, submission.Id, work.Row.Owner, scheduler.InstanceId,
-                work.Row.ModelGroup, attempt.NodeId, attempt.ModelId, prepared.CanonicalModel, string.Join(',', work.Row.RequiredCapabilities),
-                demand.InputBytes, attempt.Status, response.StatusCode, attempt.StartedAt - submission.AcceptedAt,
-                preparationDuration, attempt.InferenceDuration,
+                attemptId, work.Mode, "/v1/chat/completions", submission.RequestId, submission.Id, work.Row.Owner, scheduler.InstanceId,
+                work.Row.ModelGroup, target.NodeId, target.ModelId, prepared.CanonicalModel, string.Join(',', work.Row.RequiredCapabilities),
+                demand.InputBytes, attempt.Status, response.StatusCode, selectedAt - submission.AcceptedAt,
+                preparationDuration, inferenceDuration,
                 response.Usage?.PromptTokens, response.Usage?.CompletionTokens, response.Usage?.TotalTokens);
             work.Waiter?.Complete(response);
         }
+        return null;
 
         void LogDispatchCancellation(string stage, TimeSpan elapsed) =>
             logger.LogInformation(
                 "Dispatch {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
                 "was cancelled during {DispatchCancellationStage} after {DispatchStageDuration}",
-                attempt.Id, submission.RequestId, submission.Id, scheduler.InstanceId, stage, elapsed);
+                attemptId, submission.RequestId, submission.Id, scheduler.InstanceId, stage, elapsed);
     }
 
     private void ReleaseCapacity(DispatchCapacity.Lease lease)
@@ -435,28 +451,26 @@ public sealed class FleetDispatch(
         scheduler.Wake();
     }
 
-    private async Task DeferAsync(
-        DispatchAttempt attempt, DispatchWork work, CancellationToken stoppingToken, TimeSpan? preparationDuration = null)
+    private async Task<DispatchDeferral?> DeferAsync(
+        DispatchAttempt attempt, DispatchPair pair, DispatchWork work, CancellationToken stoppingToken,
+        CancellationToken retryCancellation, TimeSpan? preparationDuration = null)
     {
         var deferredAt = clock.GetUtcNow();
         var retryAt = deferredAt + RetryDelay;
-        var pair = new DispatchPair(attempt.NodeId, attempt.ModelId);
-        work.Waiter?.DeferPair(pair, retryAt);
-        var snapshot = observations.Snapshot;
-        var alternate = work.TargetsForRanking(deferredAt).Any(target => target.Pair != pair &&
-            snapshot.GetValueOrDefault(target.Pair)?.CanRun(work.Request.Demand, deferredAt) != false);
-        var next = alternate ? deferredAt : retryAt;
-        if (await WithDatabaseRetryAsync("defer", attempt.SubmissionId, attempt.Id, (database, cancellation) =>
-            DispatchStore.DeferAsync(database, attempt, deferredAt, next, work.Cancellation, cancellation, work.Mode),
-            stoppingToken))
+        if (!await WithDatabaseRetryAsync("defer", attempt.SubmissionId, attempt.Id, (database, cancellation) =>
+            DispatchStore.DeferAsync(database, attempt, deferredAt, work.Cancellation, cancellation, work.Mode),
+            stoppingToken, retryCancellation))
         {
-            logger.LogInformation(
-                "Deferred attempt {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} " +
-                "on {RouterInstanceId} before inference, with preparation {ModelPreparationDuration}. Next attempt {NextAttemptAt}",
-                attempt.Id, work.Request.Submission.RequestId, attempt.SubmissionId, scheduler.InstanceId,
-                preparationDuration, next);
-            scheduler.Wake();
+            return null;
         }
+
+        logger.LogInformation(
+            "Deferred attempt {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
+            "for node {NodeId} and model {ModelId} before inference, with preparation {ModelPreparationDuration}. " +
+            "This pair can be retried at {NextAttemptAt}",
+            attempt.Id, work.Request.Submission.RequestId, attempt.SubmissionId, scheduler.InstanceId,
+            pair.NodeId, pair.ModelId, preparationDuration, retryAt);
+        return new DispatchDeferral(pair, retryAt);
     }
 
     private static void SetOutcome(DispatchAttempt attempt, InferenceResponse response)
@@ -466,30 +480,30 @@ public sealed class FleetDispatch(
         attempt.ResponseStatusCode = response.StatusCode;
     }
 
-    private Task<DispatchCompletion> CommitAsync(DispatchAttempt attempt, DispatchWork work, CancellationToken stoppingToken) =>
+    private Task<DispatchCompletion> CommitAsync(DispatchAttempt attempt, DispatchWork work, CancellationToken stoppingToken,
+        CancellationToken retryCancellation) =>
         WithDatabaseRetryAsync("complete", attempt.SubmissionId, attempt.Id, (database, cancellation) =>
-            DispatchStore.CompleteAsync(database, attempt, work.Cancellation, cancellation, work.Mode), stoppingToken);
+            DispatchStore.CompleteAsync(database, attempt, work.Cancellation, cancellation, work.Mode), stoppingToken, retryCancellation);
 
-    private sealed record DispatchWork(
-        DispatchRequest Request, OutstandingSubmission Row, SynchronousWaiter? Waiter, IEnumerable<RecentDispatchDeferral> Deferrals)
+    private readonly record struct DispatchDeferral(DispatchPair Pair, DateTimeOffset RetryAt);
+
+    private sealed record DispatchWork(DispatchRequest Request, OutstandingSubmission Row, SynchronousWaiter? Waiter)
     {
         public SubmissionMode Mode => Row.Mode;
         public CancellationToken Cancellation => Waiter?.Cancellation ?? CancellationToken.None;
         public (DateTimeOffset AcceptedAt, Guid Id) QueueOrder => (Request.Submission.AcceptedAt, Request.Submission.Id);
-
-        public bool CanTry(DispatchPair pair, DateTimeOffset now) => Waiter?.CanTry(pair, now) ??
-            !Deferrals.Any(attempt => new DispatchPair(attempt.NodeId, attempt.ModelId) == pair && attempt.CompletedAt > now - RetryDelay);
-
-        public IReadOnlyList<DispatchTarget> TargetsForRanking(DateTimeOffset now) =>
-            Waiter?.TargetsForRanking(now) ?? Request.Targets.Where(target => CanTry(target.Pair, now)).ToArray();
     }
 
     private async Task<T> WithDatabaseRetryAsync<T>(
         string name, Guid submissionId, Guid? attemptId,
-        Func<TokueueDbContext, CancellationToken, Task<T>> operation, CancellationToken cancellationToken)
+        Func<TokueueDbContext, CancellationToken, Task<T>> operation, CancellationToken cancellationToken,
+        CancellationToken? retryCancellation = null)
     {
+        // Let an active write settle so abandonment can reconcile its transaction.
+        var retryToken = retryCancellation ?? cancellationToken;
         while (true)
         {
+            retryToken.ThrowIfCancellationRequested();
             try
             {
                 await using var database = await factory.CreateDbContextAsync(cancellationToken);
@@ -501,7 +515,7 @@ public sealed class FleetDispatch(
                     "Dispatch storage failed for {StorageOperation} on router instance {RouterInstanceId}, " +
                     "submission {SubmissionId}, dispatch {DispatchAttemptId} ({ErrorType}). Retrying storage in {StorageRetryDelay}",
                     name, scheduler.InstanceId, submissionId, attemptId, error.GetType().Name, RetryDelay);
-                await Task.Delay(RetryDelay, clock, cancellationToken);
+                await Task.Delay(RetryDelay, clock, retryToken);
             }
         }
     }

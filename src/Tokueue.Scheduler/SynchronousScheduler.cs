@@ -20,7 +20,6 @@ public sealed class SynchronousWaiter(
     CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets, InferenceDemand demand, bool streaming = false)
 {
     private readonly TaskCompletionSource<InferenceResponse> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private readonly ConcurrentDictionary<DispatchPair, DateTimeOffset> deferredUntil = new();
     private readonly Channel<InferenceStreamChunk>? stream = streaming
         ? Channel.CreateBounded<InferenceStreamChunk>(new BoundedChannelOptions(1)
         {
@@ -37,14 +36,6 @@ public sealed class SynchronousWaiter(
     public ChannelReader<InferenceStreamChunk>? Chunks => stream?.Reader;
     internal ChannelWriter<InferenceStreamChunk>? ChunkWriter => stream?.Writer;
     public bool IsLive => Volatile.Read(ref committed) != 0 && !Cancellation.IsCancellationRequested;
-
-    public bool CanTry(DispatchPair pair, DateTimeOffset now) =>
-        !deferredUntil.TryGetValue(pair, out var retryAt) || retryAt <= now;
-
-    public IReadOnlyList<DispatchTarget> TargetsForRanking(DateTimeOffset now) =>
-        deferredUntil.IsEmpty ? Targets : Targets.Where(target => CanTry(target.Pair, now)).ToArray();
-
-    internal void DeferPair(DispatchPair pair, DateTimeOffset retryAt) => deferredUntil[pair] = retryAt;
 
     internal void MarkCommitted() => Volatile.Write(ref committed, 1);
 

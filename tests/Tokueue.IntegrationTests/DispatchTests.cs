@@ -849,6 +849,55 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     }
 
     [Fact]
+    public async Task Repeated_scans_reserve_a_still_queued_submission_once_and_dispatch_other_work()
+    {
+        var claim = new PauseDispatchCommit(DispatchStatus.Started);
+        await using var primary = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var secondary = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(primary, claim).WithWebHostBuilder(builder =>
+            builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Routing:Nodes:secondary:BaseUrl"] = secondary.Address,
+                ["Routing:Models:local:Nodes"] = "local,secondary",
+                ["Routing:Observation:PollIntervalMs"] = "100"
+            })));
+        using var client = api.CreateClient();
+        var observations = api.Services.GetRequiredService<DispatchObservations>();
+        await Observe(() => Task.FromResult(
+            observations.Snapshot.GetValueOrDefault(new DispatchPair("local", "local"))?.CanDispatch == true &&
+            observations.Snapshot.GetValueOrDefault(new DispatchPair("secondary", "local"))?.CanDispatch == true));
+        var first = Complete(client, "uncommitted-claim", cancellationToken: TestCancellation);
+
+        try
+        {
+            await claim.Started.Task.WaitAsync(Deadline, TestCancellation);
+            const string firstIsQueued = """
+                SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'uncommitted-claim' AND "Status" = 'Queued'
+                """;
+            (await Scalar<long>(firstIsQueued)).Should().Be(1);
+            var scheduler = api.Services.GetRequiredService<SynchronousScheduler>();
+            scheduler.Wake();
+            scheduler.Wake();
+
+            using var second = await Complete(client, "independent-claim", cancellationToken: TestCancellation)
+                .WaitAsync(TimeSpan.FromSeconds(4), TestCancellation);
+            second.StatusCode.Should().Be(HttpStatusCode.OK);
+            first.IsCompleted.Should().BeFalse();
+            (primary.CallCount + secondary.CallCount).Should().Be(1);
+            (await Scalar<long>(firstIsQueued)).Should().Be(1);
+        }
+        finally
+        {
+            claim.Resume.TrySetResult();
+        }
+
+        using var result = await first;
+        result.StatusCode.Should().Be(HttpStatusCode.OK);
+        (primary.CallCount + secondary.CallCount).Should().Be(2);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(2);
+    }
+
+    [Fact]
     public async Task A_newer_immediate_waiter_runs_before_a_recent_batch_waiter_when_the_slot_frees()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1137,7 +1186,10 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         try
         {
             release.TrySetResult();
-            await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains("Dispatch storage failed"))));
+            await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains("Dispatch storage failed for complete"))));
+            api.Services.GetRequiredService<DispatchCapacity>().IsReserved(new Uri(backend.Address), "backend-model")
+                .Should().BeFalse();
+            api.Services.GetRequiredService<SynchronousScheduler>().Wake();
             pending.IsCompleted.Should().BeFalse();
             backend.CallCount.Should().Be(1);
         }
@@ -1241,15 +1293,16 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
                 WHERE s."SourceSystem" = 'payload-disconnect' AND s."Status" = 'Abandoned' AND a."Status" = 'Interrupted'
                 """, 1);
             backend.CallCount.Should().Be(0);
+
+            using var next = await Complete(client, "after-payload-disconnect", cancellationToken: TestCancellation)
+                .WaitAsync(TimeSpan.FromSeconds(4), TestCancellation);
+            next.StatusCode.Should().Be(HttpStatusCode.OK);
+            backend.CallCount.Should().Be(1);
         }
         finally
         {
             paused.Resume.TrySetResult();
         }
-
-        using var next = await Complete(client, "after-payload-disconnect", cancellationToken: TestCancellation);
-        next.StatusCode.Should().Be(HttpStatusCode.OK);
-        backend.CallCount.Should().Be(1);
     }
 
     [Fact]
