@@ -5,7 +5,18 @@ namespace Tokueue.InferenceClient;
 public interface IInferenceClient
 {
     Task<InferenceResponse> CompleteChatAsync(InferenceRequest request, CancellationToken cancellationToken);
+
+    // Await each chunk before reading the next. The result represents the verified terminal outcome.
+    Task<InferenceResponse> StreamChatAsync(InferenceRequest request,
+        Func<InferenceStreamChunk, CancellationToken, ValueTask> onChunk, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(InferenceResponse.Error(501, "streaming_unsupported", "The inference backend does not support streaming."));
+    }
 }
+
+// Body is one validated Chat Completions chunk JSON line. The consumer owns SSE framing and DONE.
+public sealed record InferenceStreamChunk(string Body, bool HasOutput);
 
 public sealed record InferenceRequest(Uri BaseUrl, string Model, string Body, bool OneShot);
 
@@ -23,7 +34,7 @@ public sealed record InferenceResponse(int StatusCode, string Body)
 public static class OpenAiChatOptions
 {
     public static bool IsSupported(string name) =>
-        name is "model" or "stream" or "prompt_cache_key" or "max_tokens" or "max_completion_tokens" || IsForwarded(name);
+        name is "model" or "stream" or "stream_options" or "prompt_cache_key" or "max_tokens" or "max_completion_tokens" || IsForwarded(name);
 
     public static bool IsForwarded(string name) =>
         name is "messages" or "temperature" or "top_p" or "n" or "stop" or "presence_penalty" or "frequency_penalty"

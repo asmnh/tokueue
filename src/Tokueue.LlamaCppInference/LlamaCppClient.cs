@@ -4,7 +4,7 @@ using Tokueue.InferenceClient;
 
 namespace Tokueue.LlamaCppInference;
 
-public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
+public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
 {
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly JsonDocumentOptions JsonOptions = new() { AllowDuplicateProperties = false };
@@ -13,32 +13,11 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        string payload;
-        try
-        {
-            using var body = JsonDocument.Parse(request.Body, JsonOptions);
-            if (body.RootElement.ValueKind != JsonValueKind.Object)
-            {
-                return InvalidStoredRequest();
-            }
-            payload = BuildPayload(request, body.RootElement);
-        }
-        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        using var outgoing = CreateChatRequest(request, streaming: false, out _);
+        if (outgoing is null)
         {
             return InvalidStoredRequest();
         }
-
-        var query = request.BaseUrl.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
-            .Where(pair => !Uri.UnescapeDataString(pair.Split('=', 2)[0]).Equals("autoload", StringComparison.OrdinalIgnoreCase));
-        var endpoint = new UriBuilder(request.BaseUrl)
-        {
-            Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions",
-            Query = string.Join('&', query.Append("autoload=0"))
-        }.Uri;
-        using var outgoing = new HttpRequestMessage(HttpMethod.Post, endpoint)
-        {
-            Content = new StringContent(payload, Encoding.UTF8, "application/json")
-        };
 
         try
         {
@@ -57,12 +36,47 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
         }
     }
 
-    private static string BuildPayload(InferenceRequest request, JsonElement body)
+    private static HttpRequestMessage? CreateChatRequest(InferenceRequest request, bool streaming, out int? choiceCount)
+    {
+        choiceCount = null;
+        string payload;
+        try
+        {
+            using var body = JsonDocument.Parse(request.Body, JsonOptions);
+            if (body.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+            if (streaming)
+            {
+                choiceCount = ReadExpectedChoices(body.RootElement);
+            }
+            payload = BuildPayload(request, body.RootElement, streaming);
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+
+        var query = request.BaseUrl.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries)
+            .Where(pair => !Uri.UnescapeDataString(pair.Split('=', 2)[0]).Equals("autoload", StringComparison.OrdinalIgnoreCase));
+        var endpoint = new UriBuilder(request.BaseUrl)
+        {
+            Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions",
+            Query = string.Join('&', query.Append("autoload=0"))
+        }.Uri;
+        return new HttpRequestMessage(HttpMethod.Post, endpoint)
+        {
+            Content = new StringContent(payload, Encoding.UTF8, "application/json")
+        };
+    }
+
+    private static string BuildPayload(InferenceRequest request, JsonElement body, bool streaming)
     {
         var payload = new Dictionary<string, object>
         {
             ["model"] = request.Model,
-            ["stream"] = false
+            ["stream"] = streaming
         };
         foreach (var property in body.EnumerateObject())
         {
@@ -76,6 +90,12 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
             NonNullProperty(body, "max_tokens", out limit))
         {
             payload.Add("max_tokens", limit);
+        }
+        if (streaming && body.TryGetProperty("stream_options", out var options) &&
+            options.ValueKind == JsonValueKind.Object && options.TryGetProperty("include_usage", out var includeUsage) &&
+            includeUsage.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            payload.Add("stream_options", new { include_usage = includeUsage.GetBoolean() });
         }
         if (request.OneShot)
         {
@@ -96,7 +116,7 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
             var validEnvelope = statusCode is >= 200 and < 300
                 ? IsCompletion(body.RootElement)
                 : statusCode is >= 400 and < 600 && IsError(body.RootElement);
-            return validEnvelope && HasStorableText(body.RootElement)
+            return validEnvelope && HasValidText(body.RootElement, allowNul: false)
                 ? new InferenceResponse(statusCode, json)
                 : InvalidBackendResponse();
         }
@@ -173,17 +193,19 @@ public sealed class LlamaCppClient(HttpClient client) : IInferenceClient
             ? value.GetString()
             : null;
 
-    // PostgreSQL jsonb rejects NUL and invalid surrogate pairs in decoded JSON strings.
-    // JsonDocument delays unescaping until text is read.
-    private static bool HasStorableText(JsonElement element) =>
+    // Read every name and value to validate surrogate pairs that JsonDocument decodes lazily.
+    // PostgreSQL jsonb also rejects NUL, which remains valid as escaped JSON on the wire.
+    private static bool HasValidText(JsonElement element, bool allowNul) =>
         element.ValueKind switch
         {
             JsonValueKind.Object => element.EnumerateObject().All(property =>
-                !property.Name.Contains('\0') && HasStorableText(property.Value)),
-            JsonValueKind.Array => element.EnumerateArray().All(HasStorableText),
-            JsonValueKind.String => !element.GetString()!.Contains('\0'),
+                TextIsAllowed(property.Name, allowNul) && HasValidText(property.Value, allowNul)),
+            JsonValueKind.Array => element.EnumerateArray().All(item => HasValidText(item, allowNul)),
+            JsonValueKind.String => TextIsAllowed(element.GetString()!, allowNul),
             _ => true
         };
+
+    private static bool TextIsAllowed(string decoded, bool allowNul) => allowNul || !decoded.Contains('\0');
 
     private static InferenceResponse InvalidStoredRequest() =>
         InferenceResponse.Error(500, "invalid_stored_request", "The stored inference request could not be dispatched.");
