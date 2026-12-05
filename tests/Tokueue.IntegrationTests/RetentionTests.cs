@@ -39,6 +39,123 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
         (await RemainingAsync()).Should().Equal("old");
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Upgrading_milestone_five_preserves_recovery_budgets_callback_identity_and_retention(int retryBudget)
+    {
+        await SeedMilestoneFiveAsync();
+        var preservedBeforeUpgrade = await PreservedLegacyStateAsync();
+        var clock = new ManualClock();
+        await using (var upgraded = Start(clock,
+            ("Routing:AsyncExecution:MaxInterruptedRetries", retryBudget.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+            ("Callbacks:Delivery:MaxAttempts", "3")))
+        {
+            using var client = upgraded.CreateClient();
+            var worker = upgraded.Services.GetServices<IHostedService>().OfType<RetentionWorker>().Should().ContainSingle().Which;
+            await worker.ExecuteTask!.WaitAsync(Deadline, TestCancellation);
+            clock.HasTimer.Should().BeFalse();
+            (await ScalarAsync<bool>("""SELECT to_regclass('"DispatchAttempts"') IS NULL """)).Should().BeTrue();
+            (await RemainingAsync()).Should().HaveCount(12);
+            (await PreservedLegacyStateAsync()).Should().Be(preservedBeforeUpgrade);
+
+            await using var database = OpenDatabase();
+            var rows = await database.Submissions.Include(item => item.Callback)
+                .ToDictionaryAsync(item => item.SourceSystem, TestCancellation);
+            rows["queued-deferred"].Status.Should().Be(ExecutionStatus.Queued);
+            (await ScalarAsync<int>("""
+                SELECT "InterruptedRetries" FROM "Submissions" WHERE "SourceSystem" = 'queued-deferred'
+                """)).Should().Be(1);
+            foreach (var name in new[] { "sync-queued", "sync-inflight" })
+            {
+                var submission = rows[name];
+                submission.Status.Should().Be(ExecutionStatus.Abandoned);
+                submission.NextAttemptAt.Should().BeNull();
+                submission.CompletedAt.Should().NotBeNull();
+                submission.Outcome.Should().BeNull();
+            }
+            AssertInterrupted(rows["inflight-budget-used"]);
+            foreach (var name in new[] { "inflight", "inflight-without-attempt-row" })
+            {
+                var submission = rows[name];
+                if (retryBudget == 0)
+                {
+                    AssertInterrupted(submission);
+                }
+                else
+                {
+                    submission.Status.Should().Be(ExecutionStatus.Queued);
+                    submission.NextAttemptAt.Should().NotBeNull();
+                    submission.CompletedAt.Should().BeNull();
+                    submission.Outcome.Should().BeNull();
+                    submission.Callback!.Status.Should().Be(DeliveryStatus.WaitingForOutcome);
+                }
+            }
+            (await ScalarAsync<int>("""
+                SELECT min("InterruptedRetries") FROM "Submissions"
+                WHERE "SourceSystem" IN ('inflight', 'inflight-without-attempt-row')
+                HAVING min("InterruptedRetries") = max("InterruptedRetries")
+                """)).Should().Be(retryBudget);
+
+            var interruptedDelivery = rows["callback-inflight"].Callback!;
+            interruptedDelivery.Status.Should().Be(DeliveryStatus.Pending);
+            interruptedDelivery.AttemptCount.Should().Be(2);
+            interruptedDelivery.LastError.Should().Be("interrupted");
+            interruptedDelivery.NextAttemptAt.Should().NotBeNull();
+            var finalDelivery = rows["callback-final-inflight"].Callback!;
+            finalDelivery.Status.Should().Be(DeliveryStatus.Exhausted);
+            finalDelivery.AttemptCount.Should().Be(3);
+            finalDelivery.LastError.Should().Be("interrupted");
+            finalDelivery.CompletedAt.Should().NotBeNull();
+            finalDelivery.NextAttemptAt.Should().BeNull();
+
+            (await ScalarAsync<long>("""
+                SELECT count(*) FROM "CallbackDeliveries" d JOIN "Submissions" s ON s."Id" = d."SubmissionId"
+                WHERE d."Id" = md5('callback-' || s."SourceSystem")::uuid
+                    AND s."Id" = md5('submission-' || s."SourceSystem")::uuid
+                    AND s."RequestId" = md5('request-' || s."SourceSystem")::uuid
+                    AND d."Destination" = 'https://callback.test/receive'
+                """)).Should().Be(9);
+        }
+
+        await ExecuteAsync("""
+            UPDATE "Submissions" SET "Status" = 'Dispatching', "NextAttemptAt" = NULL
+            WHERE "SourceSystem" = 'queued-deferred' OR
+                ("SourceSystem" IN ('inflight', 'inflight-without-attempt-row') AND "Status" = 'Queued')
+            """);
+        var restartClock = new ManualClock();
+        await using var restarted = Start(restartClock, ("Retention:Enabled", "true"),
+            ("Routing:AsyncExecution:MaxInterruptedRetries", "1"), ("Callbacks:Delivery:MaxAttempts", "3"));
+        using var restartedClient = restarted.CreateClient();
+        await using var recoveredDatabase = OpenDatabase();
+        var recovered = await recoveredDatabase.Submissions.Include(item => item.Callback).ToArrayAsync(TestCancellation);
+        foreach (var submission in recovered.Where(item => item.SourceSystem is "queued-deferred" or "inflight" or
+            "inflight-budget-used" or "inflight-without-attempt-row"))
+        {
+            AssertInterrupted(submission);
+        }
+
+        await restartClock.TickAsync(DateTimeOffset.UtcNow);
+        await ObserveAsync(9);
+        (await RemainingAsync()).Should().BeEquivalentTo([
+            "queued-deferred", "sync-queued", "sync-inflight", "inflight", "inflight-without-attempt-row", "inflight-budget-used",
+            "pending-outcome", "callback-inflight", "callback-final-inflight"
+        ]);
+        (await recoveredDatabase.CallbackDeliveries.CountAsync(TestCancellation)).Should().Be(7);
+
+        static void AssertInterrupted(Submission submission)
+        {
+            submission.Status.Should().Be(ExecutionStatus.Failed);
+            submission.NextAttemptAt.Should().BeNull();
+            submission.CompletedAt.Should().NotBeNull();
+            using var outcome = System.Text.Json.JsonDocument.Parse(submission.Outcome!);
+            outcome.RootElement.GetProperty("error").GetProperty("code").GetString().Should().Be("execution_interrupted");
+            submission.Callback!.Status.Should().Be(DeliveryStatus.Pending);
+            submission.Callback.NextAttemptAt.Should().Be(submission.CompletedAt);
+            submission.Callback.AttemptCount.Should().Be(0);
+        }
+    }
+
     [Fact]
     public async Task Purge_requires_terminal_execution_and_mature_terminal_delivery_and_cascades_only_eligible_work()
     {
@@ -282,6 +399,80 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
 
     private TokueueDbContext OpenDatabase() =>
         new(new DbContextOptionsBuilder<TokueueDbContext>().UseNpgsql(connectionString).Options);
+
+    private async Task SeedMilestoneFiveAsync()
+    {
+        await using var database = OpenDatabase();
+        await database.Database.MigrateAsync("20261204203221_PersistInferenceDemand", TestCancellation);
+        await ExecuteAsync("""
+            INSERT INTO "ApiKeys" ("Id", "Verifier", "CreatedAt") VALUES
+                (md5('legacy-key')::uuid, 'legacy-key-verifier', '2026-01-01');
+            INSERT INTO "DatabaseInitializations" ("Id", "InitializedAt") VALUES (1, '2026-01-01');
+
+            WITH legacy(name, mode, execution, delivery, attempts) AS (VALUES
+                ('queued-deferred', 'Asynchronous', 'Queued', 'WaitingForOutcome', 0),
+                ('inflight', 'Asynchronous', 'Dispatching', 'WaitingForOutcome', 0),
+                ('inflight-without-attempt-row', 'Asynchronous', 'Dispatching', 'WaitingForOutcome', 0),
+                ('inflight-budget-used', 'Asynchronous', 'Dispatching', 'WaitingForOutcome', 0),
+                ('sync-queued', 'Synchronous', 'Queued', NULL, 0),
+                ('sync-inflight', 'Synchronous', 'Dispatching', NULL, 0),
+                ('pending-outcome', 'Asynchronous', 'Succeeded', 'Pending', 2),
+                ('callback-inflight', 'Asynchronous', 'Succeeded', 'Delivering', 2),
+                ('callback-final-inflight', 'Asynchronous', 'Failed', 'Delivering', 3),
+                ('delivered-old', 'Asynchronous', 'Succeeded', 'Delivered', 1),
+                ('exhausted-old', 'Asynchronous', 'Failed', 'Exhausted', 3),
+                ('completed-sync', 'Synchronous', 'Succeeded', NULL, 0)
+            ), submissions AS (
+                INSERT INTO "Submissions" ("Id", "RequestId", "AcceptingInstanceId", "ApiKeyId", "Mode", "Status",
+                    "ModelGroup", "ExpectedLatency", "OneShot", "RequiredCapabilities", "SourceSystem", "RequestBody",
+                    "AcceptedAt", "NextAttemptAt", "CompletedAt", "Outcome", "InputBytes", "EstimatedPromptTokens", "RequestedCompletionTokens")
+                SELECT md5('submission-' || name)::uuid, md5('request-' || name)::uuid, md5('legacy-instance')::uuid,
+                    md5('legacy-key')::uuid, mode, execution, 'default', 'Conversation', false, ARRAY[]::text[], name,
+                    '{"messages":[{"role":"user","content":"Legacy request"}]}', '2026-01-01',
+                    CASE WHEN execution = 'Queued' THEN '2026-01-02'::timestamptz END,
+                    CASE WHEN execution IN ('Succeeded', 'Failed') THEN '2026-01-03'::timestamptz END,
+                    CASE WHEN execution IN ('Succeeded', 'Failed') THEN jsonb_build_object('legacy_result', name) END, 64, 20, 32
+                FROM legacy RETURNING "Id", "SourceSystem"
+            )
+            INSERT INTO "CallbackDeliveries" ("Id", "SubmissionId", "Destination", "Status", "AttemptCount",
+                "NextAttemptAt", "LastAttemptAt", "CompletedAt", "LastError")
+            SELECT md5('callback-' || name)::uuid, "Id", 'https://callback.test/receive', delivery, attempts,
+                CASE WHEN delivery = 'Pending' THEN '2026-01-06'::timestamptz END,
+                CASE WHEN attempts > 0 THEN '2026-01-05'::timestamptz END,
+                CASE WHEN delivery IN ('Delivered', 'Exhausted') THEN '2026-01-05'::timestamptz END,
+                CASE WHEN attempts > 1 THEN 'legacy_callback_error' END
+            FROM legacy JOIN submissions ON "SourceSystem" = name WHERE delivery IS NOT NULL;
+
+            WITH attempts(name, status) AS (VALUES
+                ('queued-deferred', 'Interrupted'), ('queued-deferred', 'Deferred'), ('inflight', 'Started'),
+                ('inflight-budget-used', 'Interrupted'), ('inflight-budget-used', 'Started'), ('sync-inflight', 'Started'),
+                ('pending-outcome', 'Succeeded'), ('callback-inflight', 'Succeeded'), ('callback-final-inflight', 'Failed'),
+                ('delivered-old', 'Succeeded'), ('exhausted-old', 'Failed'), ('completed-sync', 'Succeeded')
+            )
+            INSERT INTO "DispatchAttempts" ("Id", "SubmissionId", "ExecutingInstanceId", "NodeId", "ModelId", "Status", "StartedAt", "CompletedAt")
+            SELECT gen_random_uuid(), "Id", "AcceptingInstanceId", 'legacy-node', 'legacy-model', status, '2026-01-01',
+                CASE WHEN status <> 'Started' THEN '2026-01-01'::timestamptz END
+            FROM attempts JOIN "Submissions" ON "SourceSystem" = name;
+            """);
+    }
+
+    private Task<string> PreservedLegacyStateAsync() => ScalarAsync<string>("""
+        SELECT jsonb_build_object(
+            'submissions', jsonb_agg(to_jsonb(s) - 'InterruptedRetries' ORDER BY s."Id"),
+            'deliveries', jsonb_agg(to_jsonb(d) ORDER BY d."Id") FILTER (WHERE d."Status" <> 'Delivering' AND
+                s."SourceSystem" NOT IN ('callback-inflight', 'callback-final-inflight')))
+        FROM "Submissions" s LEFT JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
+        WHERE s."SourceSystem" IN ('queued-deferred', 'pending-outcome', 'delivered-old', 'exhausted-old', 'completed-sync',
+            'callback-inflight', 'callback-final-inflight')
+        """);
+
+    private async Task<T> ScalarAsync<T>(string sql)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(TestCancellation);
+        await using var command = new NpgsqlCommand(sql, connection);
+        return (T)(await command.ExecuteScalarAsync(TestCancellation))!;
+    }
 
     private async Task ExecuteAsync(string sql)
     {
