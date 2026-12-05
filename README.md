@@ -59,6 +59,10 @@ PY
 
 On first initialization, supply one high-entropy bearer token in `Bootstrap__ApiKey` or the path to a mounted secret in `Bootstrap__ApiKeyFile`. Tokueue stores its SHA-256 verifier and records that initialization took place. Keep the token for clients. Later starts can omit both bootstrap settings. Each admission checks its key in PostgreSQL. Multiple active keys can coexist and each submission records its originating key ID. Setting `"RevokedAt"` on a key row in `"ApiKeys"` rejects new requests using that key immediately, even while the router is running. The initialization record prevents a revoked bootstrap key from being seeded again. Startup applies pending migrations before accepting traffic.
 
+## List public models
+
+Send `GET /v1/models` with the same bearer API key used for Chat Completions. The OpenAI-shaped list contains enabled routing aliases in ordinal order, including aliases backed by capability tags. Each alias has `object: "model"`, `owned_by: "tokueue"`, and `created: 0` because aliases have no creation timestamp. The list describes configured routing aliases and stays available while a backend is offline. [OpenAI List models reference](https://developers.openai.com/api/reference/resources/models/methods/list)
+
 ## Chat Completions contract
 
 Send `POST /v1/chat/completions` with `Authorization: Bearer …`, a JSON body, a configured `model` alias, and a nonempty `messages` array. Tokueue translates the requested alias to the configured backend model at dispatch. The response preserves the backend payload, including its `model`, choices, finish reasons and usage. Valid backend API errors retain their status and error envelope. Unreachable or invalid backends return an OpenAI-shaped `502`. Backend timeouts return `504`.
