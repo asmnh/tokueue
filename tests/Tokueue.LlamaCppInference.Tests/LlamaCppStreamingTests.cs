@@ -342,6 +342,47 @@ public sealed class LlamaCppStreamingTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Escaped_NUL_in_transient_chunk_values_and_names_remains_valid_JSON(bool multiline)
+    {
+        const string choice = """
+            {"index":0,"delta":{"content":"before\u0000after","tool_calls":[{"index":0,"function":{"arguments":"x\u0000y"}}],
+            "extension":[{"\u0000":"z\u0000"}]},"finish_reason":null}
+            """;
+        var firstChunk = Chunk(multiline ? choice : choice.Replace("\n", "", StringComparison.Ordinal));
+        using var http = WithStream(Frame(firstChunk) + Frame(Chunk(Stop)) + Done);
+
+        var (result, chunks) = await Complete(http);
+
+        result.Should().Be(new InferenceResponse(200, """{"object":"chat.completion.stream","chunk_count":2}"""));
+        chunks.Count.Should().Be(2);
+        chunks[0].HasOutput.Should().BeTrue();
+        chunks[0].Body.Should().NotContain("\0").And.NotContain("\n");
+        using var chunk = JsonDocument.Parse(chunks[0].Body);
+        var delta = chunk.RootElement.GetProperty("choices")[0].GetProperty("delta");
+        delta.GetProperty("content").GetString().Should().Be("before\0after");
+        delta.GetProperty("tool_calls")[0].GetProperty("function").GetProperty("arguments").GetString().Should().Be("x\0y");
+        delta.GetProperty("extension")[0].GetProperty("\0").GetString().Should().Be("z\0");
+    }
+
+    [Theory]
+    [InlineData(false, """{"error":{"message":"private\u0000payload","type":"server_error"}}""")]
+    [InlineData(true, """{"error":{"message":"private payload","type":"server_error","details":[{"private\u0000name":"value"}]}}""")]
+    [InlineData(true, """{"error":{"message":"private payload","type":"server_error"},"details":{"private\uD800":"value"}}""")]
+    [InlineData(false, """{"error":{"message":"private payload","type":"server_error"},"details":[{"name":"private\uDC00"}]}""")]
+    public async Task Unstorable_provider_errors_are_replaced_without_contaminating_previous_chunks(bool starts, string error)
+    {
+        using var http = WithStream((starts ? Frame(Chunk(Content)) : "") + Frame(error) + Done);
+
+        var (result, chunks) = await Complete(http);
+
+        Error(result, 502, "invalid_backend_response");
+        result.Body.Should().NotContain("private");
+        chunks.Count.Should().Be(starts ? 1 : 0);
+    }
+
+    [Theory]
     [InlineData("", 0)]
     [InlineData(Done, 0)]
     [InlineData("data: [DONE]\n", 0)]
@@ -399,7 +440,9 @@ public sealed class LlamaCppStreamingTests
     [InlineData("""{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":{}}}]},"finish_reason":null}""")]
     [InlineData("""{"index":0,"delta":{"tool_calls":[{"index":0,"type":"unknown"}]},"finish_reason":null}""")]
     [InlineData("""{"index":0,"delta":{"content":"\uD800"},"finish_reason":null}""")]
-    [InlineData("""{"index":0,"delta":{"content":"\u0000"},"finish_reason":null}""")]
+    [InlineData("{\"index\":0,\"delta\":{\"content\":\"\0\"},\"finish_reason\":null}")]
+    [InlineData("""{"index":0,"delta":{"extension":[{"\uD800":"x"}]},"finish_reason":null}""")]
+    [InlineData("""{"index":0,"delta":{"extension":[{"x":"\uDC00"}]},"finish_reason":null}""")]
     [InlineData("""{"index":0,"delta":{},"finish_reason":null,"index":0}""")]
     public async Task A_malformed_choice_terminates_after_prior_valid_chunks(string malformedChoice)
     {
