@@ -184,18 +184,16 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
                 ExecutionRetry: Now.AddMinutes(1)),
             new Row(17, "delivery-retry-scheduled", ExecutionStatus.Failed, exhausted, DeliveryStatus.Exhausted, exhausted,
                 DeliveryRetry: Now.AddMinutes(1)),
-            new Row(18, "execution-attempt-active", ExecutionStatus.Succeeded, exhausted, StartedAttempt: true),
-            new Row(19, "async-no-callback", ExecutionStatus.Succeeded, exhausted, Asynchronous: true));
+            new Row(18, "async-no-callback", ExecutionStatus.Succeeded, exhausted, Asynchronous: true));
 
         await clock.TickAsync(Now);
-        await ObserveAsync(15);
+        await ObserveAsync(14);
         (await RemainingAsync()).Should().BeEquivalentTo([
             "sync-young", "sync-no-timestamp", "sync-queued", "sync-dispatching", "async-young-delivery",
             "async-young-execution", "exhausted-inspection-period", "delivery-pending", "delivery-active", "delivery-waiting",
-            "delivery-no-timestamp", "execution-retry-scheduled", "delivery-retry-scheduled", "execution-attempt-active", "async-no-callback"
+            "delivery-no-timestamp", "execution-retry-scheduled", "delivery-retry-scheduled", "async-no-callback"
         ]);
         await using var database = OpenDatabase();
-        (await database.DispatchAttempts.CountAsync(TestCancellation)).Should().Be(15);
         (await database.CallbackDeliveries.CountAsync(TestCancellation)).Should().Be(9);
         (await database.ApiKeys.CountAsync(TestCancellation)).Should().Be(1);
         (await database.DatabaseInitializations.CountAsync(TestCancellation)).Should().Be(1);
@@ -283,8 +281,6 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
         await ExecuteAsync("""DROP TRIGGER reject_retention ON "Submissions"; DROP FUNCTION refuse_retention()""");
         await clock.TickAsync(Now.AddHours(1));
         await ObserveAsync(0);
-        await using var database = OpenDatabase();
-        (await database.DispatchAttempts.CountAsync(TestCancellation)).Should().Be(0);
     }
 
     [Fact]
@@ -371,11 +367,6 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
                     Id = Guid.NewGuid(), SubmissionId = id, Destination = "https://callback.test/receive",
                     Status = status, CompletedAt = row.DeliveryCompletedAt, NextAttemptAt = row.DeliveryRetry
                 } : null
-            });
-            database.DispatchAttempts.Add(new DispatchAttempt
-            {
-                Id = Guid.NewGuid(), SubmissionId = id, ExecutingInstanceId = Guid.NewGuid(), ModelId = "local", NodeId = "local",
-                Status = row.StartedAttempt ? DispatchStatus.Started : DispatchStatus.Succeeded, StartedAt = Now.AddYears(-2)
             });
         }
         await database.SaveChangesAsync(TestCancellation);
@@ -484,7 +475,7 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
 
     private sealed record Row(int Id, string Name, ExecutionStatus Execution, DateTimeOffset? ExecutionCompletedAt,
         DeliveryStatus? Callback = null, DateTimeOffset? DeliveryCompletedAt = null, DateTimeOffset? ExecutionRetry = null,
-        DateTimeOffset? DeliveryRetry = null, bool StartedAttempt = false, bool Asynchronous = false);
+        DateTimeOffset? DeliveryRetry = null, bool Asynchronous = false);
 
     private sealed class ManualClock : TimeProvider
     {

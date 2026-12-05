@@ -27,6 +27,7 @@ public sealed partial class CallbackDeliveryTests(AdmissionPostgres postgres) : 
 {
     private static CancellationToken TestCancellation => TestContext.Current.CancellationToken;
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
+    private readonly Mock<IInferenceClient> unusedInference = new(MockBehavior.Strict);
     private string connectionString = null!;
 
     public async ValueTask InitializeAsync() => connectionString = await postgres.CreateDatabaseAsync(TestCancellation);
@@ -112,7 +113,7 @@ public sealed partial class CallbackDeliveryTests(AdmissionPostgres postgres) : 
         received.Should().HaveCount(2).And.OnlyContain(callback => callback.DeliveryId == waiting.Id &&
             callback.SubmissionId == submissionId && callback.Body == outcome && callback.Authorization == "");
         inference.Verify(client => client.CompleteChatAsync(It.IsAny<InferenceRequest>(), It.IsAny<CancellationToken>()), Times.Once);
-        (await DispatchAttemptsAsync()).Should().Be(1);
+        unusedInference.VerifyNoOtherCalls();
     }
 
     [Theory]
@@ -171,7 +172,7 @@ public sealed partial class CallbackDeliveryTests(AdmissionPostgres postgres) : 
         stored.AttemptCount.Should().Be(expectedAttempts);
         stored.LastError.Should().Be(restart ? "interrupted" : null);
         stored.CompletedAt.Should().NotBeNull();
-        (await DispatchAttemptsAsync()).Should().Be(0);
+        unusedInference.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -200,7 +201,7 @@ public sealed partial class CallbackDeliveryTests(AdmissionPostgres postgres) : 
         first.SubmissionId.Should().Be(delivery.SubmissionId);
         first.Body.Should().Be(await ReadOutcomeAsync(delivery.SubmissionId));
         received.Should().Equal(first, first);
-        (await DispatchAttemptsAsync()).Should().Be(0);
+        unusedInference.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -247,7 +248,7 @@ public sealed partial class CallbackDeliveryTests(AdmissionPostgres postgres) : 
         var outcome = await ReadOutcomeAsync(succeeded.SubmissionId);
         received["/eventual"].Should().HaveCount(2).And.OnlyContain(callback =>
             callback.DeliveryId == succeeded.Id && callback.SubmissionId == succeeded.SubmissionId && callback.Body == outcome);
-        (await DispatchAttemptsAsync()).Should().Be(0);
+        unusedInference.VerifyNoOtherCalls();
     }
 
     [Fact]
@@ -382,6 +383,7 @@ public sealed partial class CallbackDeliveryTests(AdmissionPostgres postgres) : 
             builder.UseUrls("http://127.0.0.1:0");
             builder.UseSetting("ConnectionStrings:Postgres", connectionString);
             builder.UseSetting("Bootstrap:ApiKey", "callback-delivery-test-key");
+            builder.ConfigureServices(services => services.AddSingleton(unusedInference.Object));
             builder.ConfigureAppConfiguration((_, configuration) =>
             {
                 var legacy = configuration.Build().AsEnumerable().Where(setting =>
@@ -525,12 +527,6 @@ public sealed partial class CallbackDeliveryTests(AdmissionPostgres postgres) : 
     {
         await using var database = OpenDatabase();
         return await database.Submissions.Where(item => item.Id == id).Select(item => item.Outcome).SingleAsync(TestCancellation);
-    }
-
-    private async Task<int> DispatchAttemptsAsync()
-    {
-        await using var database = OpenDatabase();
-        return await database.DispatchAttempts.CountAsync(TestCancellation);
     }
 
     private sealed record ReceivedCallback(Guid DeliveryId, Guid SubmissionId, string? ContentType, string Body,
