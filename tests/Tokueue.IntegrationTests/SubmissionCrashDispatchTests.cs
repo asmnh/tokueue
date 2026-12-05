@@ -132,7 +132,7 @@ public sealed partial class DispatchTests
             CancellationToken cancellationToken = default)
         {
             if (command.CommandText.StartsWith("UPDATE \"Submissions\"", StringComparison.Ordinal) &&
-                command.CommandText.Contains("\"Status\" = 'Dispatching'", StringComparison.Ordinal) &&
+                command.CommandText.Split("WHERE", 2)[0].Contains("\"Status\" = 'Dispatching'", StringComparison.Ordinal) &&
                 Interlocked.Exchange(ref activated, 1) == 0)
             {
                 await disable();

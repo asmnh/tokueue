@@ -83,12 +83,10 @@ public static class SubmissionStore
     {
         caller.ThrowIfCancellationRequested();
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
-        var open = CurrentExecution(database, row).Where(submission =>
-            submission.Status == ExecutionStatus.Queued || submission.Status == ExecutionStatus.Dispatching);
-        if (expectedStatus is { } expected)
-        {
-            open = open.Where(submission => submission.Status == expected);
-        }
+        var execution = CurrentExecution(database, row);
+        var open = expectedStatus is { } expected
+            ? execution.Where(submission => submission.Status == expected)
+            : execution.Where(submission => submission.Status == ExecutionStatus.Queued || submission.Status == ExecutionStatus.Dispatching);
 
         int changed;
         try
