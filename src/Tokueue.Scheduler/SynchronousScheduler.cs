@@ -16,16 +16,26 @@ public sealed record DispatchTarget(string NodeId, string ModelId, Uri BaseUrl, 
         address.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
 }
 
-public sealed class SynchronousWaiter(CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets, InferenceDemand demand)
+public sealed class SynchronousWaiter(
+    CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets, InferenceDemand demand, bool streaming = false)
 {
     private readonly TaskCompletionSource<InferenceResponse> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly ConcurrentDictionary<DispatchPair, DateTimeOffset> deferredUntil = new();
+    private readonly Channel<InferenceStreamChunk>? stream = streaming
+        ? Channel.CreateBounded<InferenceStreamChunk>(new BoundedChannelOptions(1)
+        {
+            SingleReader = true,
+            SingleWriter = true
+        })
+        : null;
     private int committed;
 
     public CancellationToken Cancellation { get; } = cancellation;
     public IReadOnlyList<DispatchTarget> Targets { get; } = targets;
     public InferenceDemand Demand { get; } = demand;
     public Task<InferenceResponse> Response => completion.Task;
+    public ChannelReader<InferenceStreamChunk>? Chunks => stream?.Reader;
+    internal ChannelWriter<InferenceStreamChunk>? ChunkWriter => stream?.Writer;
     public bool IsLive => Volatile.Read(ref committed) != 0 && !Cancellation.IsCancellationRequested;
 
     public bool CanTry(DispatchPair pair, DateTimeOffset now) =>
@@ -38,7 +48,11 @@ public sealed class SynchronousWaiter(CancellationToken cancellation, IReadOnlyL
 
     internal void MarkCommitted() => Volatile.Write(ref committed, 1);
 
-    public void Complete(InferenceResponse response) => completion.TrySetResult(response);
+    public void Complete(InferenceResponse response)
+    {
+        completion.TrySetResult(response);
+        stream?.Writer.TryComplete();
+    }
 }
 
 public sealed class SynchronousScheduler(Guid instanceId)
@@ -52,9 +66,11 @@ public sealed class SynchronousScheduler(Guid instanceId)
 
     public Guid InstanceId { get; } = instanceId;
 
-    public SynchronousWaiter Register(Guid id, IReadOnlyList<DispatchTarget> targets, CancellationToken cancellation, InferenceDemand demand = default)
+    public SynchronousWaiter Register(
+        Guid id, IReadOnlyList<DispatchTarget> targets, CancellationToken cancellation, InferenceDemand demand = default,
+        bool streaming = false)
     {
-        var waiter = new SynchronousWaiter(cancellation, targets, demand);
+        var waiter = new SynchronousWaiter(cancellation, targets, demand, streaming);
         if (!waiters.TryAdd(id, waiter))
         {
             throw new InvalidOperationException("The submission already has a synchronous waiter.");

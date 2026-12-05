@@ -147,7 +147,6 @@ public sealed class AdmissionInputTests
     [InlineData("""{"model":"default","messages":[{"role":"assistant","tool_calls":[{"id":"call","type":"custom"}]}]}""", "invalid_request", "messages")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello","tool_calls":[{}]}]}""", "invalid_request", "messages")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello","tool_call_id":"call"}]}""", "invalid_request", "messages")]
-    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"stream":true}""", "unsupported_option", "stream")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"stream":"false"}""", "invalid_request", "stream")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"prompt_cache_key":""}""", "invalid_request", "prompt_cache_key")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"tools":[{"type":"web_search"}]}""", "unsupported_option", "tools")]
@@ -155,6 +154,9 @@ public sealed class AdmissionInputTests
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"parallel_tool_calls":"true"}""", "invalid_request", "parallel_tool_calls")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"audio":{}}""", "unsupported_option", "audio")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"stream_options":{}}""", "unsupported_option", "stream_options")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"stream":true,"stream_options":false}""", "invalid_request", "stream_options")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"stream":true,"stream_options":{"include_usage":"true"}}""", "invalid_request", "stream_options.include_usage")]
+    [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"stream":true,"stream_options":{"unexpected":true}}""", "unsupported_option", "stream_options.unexpected")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"modalities":["audio"]}""", "unsupported_option", "modalities")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"tools":[{}]}""", "invalid_request", "tools")]
     [InlineData("""{"model":"default","messages":[{"role":"user","content":"Hello"}],"tools":[{"type":"function"}]}""", "invalid_request", "tools")]
@@ -164,6 +166,32 @@ public sealed class AdmissionInputTests
         var error = Assert.Throws<AdmissionException>(() => Parse(body));
         error.Code.Should().Be(code);
         error.Parameter.Should().Be(parameter);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("{}")]
+    [InlineData("""{"include_usage":true}""")]
+    [InlineData("""{"include_usage":false}""")]
+    public void Synchronous_requests_accept_streaming_with_standard_usage_options(string options)
+    {
+        var request = $$"""
+            {"model":"default","messages":[{"role":"user","content":"Hello"}],"stream":true,"stream_options":{{options}}}
+            """;
+        Parse(request);
+        using var body = JsonDocument.Parse(request);
+        AdmissionInput.ValidateForExecution(body.RootElement);
+    }
+
+    [Fact]
+    public void Legacy_asynchronous_payload_validation_rejects_streaming()
+    {
+        using var request = JsonDocument.Parse("""
+            {"model":"default","messages":[{"role":"user","content":"Hello"}],"stream":true}
+            """);
+        var error = Assert.Throws<AdmissionException>(() => AdmissionInput.ValidateForExecution(request.RootElement, asynchronous: true));
+        error.Code.Should().Be("unsupported_option");
+        error.Parameter.Should().Be("stream");
     }
 
     [Fact]

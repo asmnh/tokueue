@@ -309,6 +309,7 @@ public sealed class FleetDispatch(
         }
 
         InferenceResponse response;
+        TimeSpan? firstTokenDuration = null;
         long? affinityVersion = null;
         var managedGeneration = 0L;
         var physicalModel = target.PhysicalModel(prepared.CanonicalModel);
@@ -321,8 +322,22 @@ public sealed class FleetDispatch(
             {
                 using var modelPin = prepared.Lease;
                 lifetime.Token.ThrowIfCancellationRequested();
-                response = await inference.CompleteChatAsync(
-                    new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot), lifetime.Token);
+                var request = new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot);
+                if (work.Waiter?.ChunkWriter is { } chunks)
+                {
+                    response = await inference.StreamChatAsync(request, (chunk, cancellation) =>
+                    {
+                        if (chunk.HasOutput)
+                        {
+                            firstTokenDuration ??= Stopwatch.GetElapsedTime(started);
+                        }
+                        return chunks.WriteAsync(chunk, cancellation);
+                    }, lifetime.Token);
+                }
+                else
+                {
+                    response = await inference.CompleteChatAsync(request, lifetime.Token);
+                }
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
             {
@@ -364,9 +379,11 @@ public sealed class FleetDispatch(
             }
             logger.LogInformation(
                 "Dispatch attempt {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
-                "used node {NodeId} and model {ModelId} with status {ResponseStatusCode}, queue wait {QueueMilliseconds} ms and inference {InferenceMilliseconds} ms",
+                "used node {NodeId} and model {ModelId} with status {ResponseStatusCode}, queue wait {QueueMilliseconds} ms, " +
+                "inference {InferenceMilliseconds} ms and first token {FirstTokenMilliseconds} ms",
                 attempt.Id, submission.RequestId, submission.Id, scheduler.InstanceId, attempt.NodeId, attempt.ModelId,
-                response.StatusCode, (attempt.StartedAt - submission.AcceptedAt).TotalMilliseconds, attempt.InferenceDuration?.TotalMilliseconds);
+                response.StatusCode, (attempt.StartedAt - submission.AcceptedAt).TotalMilliseconds,
+                attempt.InferenceDuration?.TotalMilliseconds, firstTokenDuration?.TotalMilliseconds);
             work.Waiter?.Complete(response);
         }
     }

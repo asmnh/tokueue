@@ -23,7 +23,8 @@ public sealed record AdmissionInput(
     string? PromptCacheKey,
     Capability[] RequiredCapabilities,
     string SourceSystem,
-    string? CallbackUrl)
+    string? CallbackUrl,
+    bool Streaming)
 {
     public static AdmissionInput Parse(JsonElement body, IHeaderDictionary headers)
     {
@@ -50,6 +51,7 @@ public sealed record AdmissionInput(
         }
 
         ValidateBody(body, capabilities);
+        var streaming = ReadStreaming(body);
 
         var latency = Header(headers, "X-ExpectedLatency") switch
         {
@@ -79,11 +81,16 @@ public sealed record AdmissionInput(
             group!, specificModel, latency, oneShot, oneShot ? null : StringValue(body, "prompt_cache_key"),
             capabilities.Distinct().ToArray(),
             source.Length == 0 ? "unknown" : source,
-            ReadCallback(headers));
+            ReadCallback(headers), streaming);
     }
 
-    public static void ValidateForExecution(JsonElement body)
+    public static void ValidateForExecution(JsonElement body, bool asynchronous = false)
     {
+        if (asynchronous && body.TryGetProperty("stream", out var stream) && stream.ValueKind == JsonValueKind.True)
+        {
+            throw new AdmissionException("unsupported_option", "Streaming is only available for synchronous requests.", "stream");
+        }
+
         foreach (var option in body.EnumerateObject())
         {
             if (option.Value.ValueKind != JsonValueKind.Null && !OpenAiChatOptions.IsSupported(option.Name))
@@ -155,20 +162,37 @@ public sealed record AdmissionInput(
             _ => throw InvalidHeader(name, "Use true or false.")
         };
 
+    private static bool ReadStreaming(JsonElement body)
+    {
+        body.TryGetProperty("stream", out var stream);
+        Require(stream.ValueKind is JsonValueKind.Undefined or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null,
+            "stream");
+        var streaming = stream.ValueKind == JsonValueKind.True;
+        if (body.TryGetProperty("stream_options", out var options) && options.ValueKind != JsonValueKind.Null)
+        {
+            if (!streaming)
+            {
+                throw Unsupported("stream_options");
+            }
+
+            Require(options.ValueKind == JsonValueKind.Object, "stream_options");
+            foreach (var option in options.EnumerateObject())
+            {
+                if (option.Name != "include_usage")
+                {
+                    throw Unsupported($"stream_options.{option.Name}");
+                }
+                Require(option.Value.ValueKind is JsonValueKind.True or JsonValueKind.False, "stream_options.include_usage");
+            }
+        }
+        return streaming;
+    }
+
     private static void ValidateBody(JsonElement body, List<Capability> capabilities)
     {
         ValidateMessages(body, capabilities);
 
-        if (body.TryGetProperty("stream", out var stream))
-        {
-            if (stream.ValueKind == JsonValueKind.True)
-            {
-                throw Unsupported("stream");
-            }
-            Require(stream.ValueKind is JsonValueKind.False or JsonValueKind.Null, "stream");
-        }
-
-        foreach (var field in new[] { "stream_options", "audio", "modalities", "functions", "function_call", "web_search_options" })
+        foreach (var field in new[] { "audio", "modalities", "functions", "function_call", "web_search_options" })
         {
             if (body.TryGetProperty(field, out var value) && value.ValueKind != JsonValueKind.Null)
             {

@@ -1,6 +1,6 @@
 # Tokueue
 
-Tokueue is an OpenAI-compatible LLM proxy for homelab inference machines. It runs non-streaming Chat Completions across llama.cpp machines, manages model residency on compatible routers, and delivers asynchronous results to configured callback recipients. Tokueue runs as a single instance, with in-memory HTTP waiters and durable state in PostgreSQL.
+Tokueue is an OpenAI-compatible LLM proxy for homelab inference machines. It runs streaming and non-streaming Chat Completions across llama.cpp machines, manages model residency on compatible routers, and delivers asynchronous results to configured callback recipients. Tokueue runs as a single instance, with in-memory HTTP waiters and durable state in PostgreSQL.
 
 The [development roadmap](ROADMAP.md) covers the submission contract, scheduler, callback delivery and acceptance tests.
 
@@ -67,7 +67,7 @@ Send `GET /v1/models` with the same bearer API key used for Chat Completions. Th
 
 Send `POST /v1/chat/completions` with `Authorization: Bearer …`, a JSON body, a configured `model` alias, and a nonempty `messages` array. Tokueue translates the requested alias to the configured backend model at dispatch. The response preserves the backend payload, including its `model`, choices, finish reasons and usage. Valid backend API errors retain their status and error envelope. Unreachable or invalid backends return an OpenAI-shaped `502`. Backend timeouts return `504`.
 
-The backend HTTP call uses the standard `HttpClient` timeout of 100 seconds starting at dispatch and buffers replies up to 32 MiB. [.NET timeout reference](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.timeout?view=net-11.0)
+Non-streaming backend calls have a 100-second timeout from dispatch and buffer replies up to 32 MiB. [.NET timeout reference](https://learn.microsoft.com/en-us/dotnet/api/system.net.http.httpclient.timeout?view=net-11.0)
 
 | Request options | Behavior |
 | --- | --- |
@@ -75,10 +75,23 @@ The backend HTTP call uses the standard `HttpClient` timeout of 100 seconds star
 | `max_completion_tokens`, `max_tokens` | Sends llama.cpp's `max_tokens`. A non-null `max_completion_tokens` takes precedence. |
 | `temperature`, `top_p`, `n`, `stop`, `presence_penalty`, `frequency_penalty`, `seed`, `logit_bias`, `logprobs`, `top_logprobs`, `response_format`, `reasoning_effort` | Forwards these options to llama.cpp for validation and execution. Availability depends on the backend, resident model and chat template. |
 | `tools`, `tool_choice`, `parallel_tool_calls` | Forwards function tools and tool options to eligible models. |
-| `stream` | Accepts omission, `false` and `null`. |
+| `stream` | Set `true` for synchronous Server-Sent Events (SSE). Omit it or use `false` or `null` for a single JSON response. |
+| `stream_options.include_usage` | With `stream: true`, set this Boolean to request a final usage chunk from llama.cpp. |
 | `prompt_cache_key`, `X-Oneshot` | Uses the cache key as a scheduling hint scoped to the caller and backend model. `X-Oneshot: true` discards the hint and sends llama.cpp `cache_prompt: false`, a request to skip KV cache reuse. KV retention follows llama.cpp's server policy. |
 
-Streaming, remote image URLs, and unsupported non-null options return `unsupported_option`. This includes audio, legacy function calling, web search, and llama.cpp-specific overrides. Errors use the OpenAI envelope. The API adds a new `X-Request-Id` to every response. See the [submission contract](ROADMAP.md#submission-contract) for other routing and attribution headers.
+Asynchronous streaming, remote image URLs, and unsupported non-null options return `unsupported_option`. This includes audio, legacy function calling, web search, and llama.cpp-specific overrides. Errors use the OpenAI envelope. The API adds a new `X-Request-Id` to every response. See the [submission contract](ROADMAP.md#submission-contract) for other routing and attribution headers.
+
+### Synchronous streaming
+
+Use the OpenAI client's `stream=True` and iterate over the returned chunks. The stream can include role, text, reasoning, tool-call, finish, and usage data from the backend. The router sends each validated chunk as an SSE `data:` event and waits for slow clients through a one-chunk queue. Streaming allows 100 seconds for the backend response headers and each subsequent network read. The router accepts SSE lines and events up to 1 MiB each.
+
+Streaming supports `n` from 1 to 128 and defaults to 1 if omitted or null. A valid backend error is preserved. If a backend starts returning chunks for an invalid `n`, the router returns a 400 for `n` before sending SSE data. Successful termination requires a finish for each requested choice.
+
+An error before the stream opens uses the regular HTTP status and JSON error envelope. After the stream opens, the router sends a final SSE `data:` event containing the error envelope and closes the stream. A disconnect or router shutdown ends the stream and cancels the upstream call. A successful stream ends with `data: [DONE]` only after PostgreSQL commits its terminal outcome. If storage is temporarily unavailable, already-sent chunks remain visible while the terminal marker waits for storage recovery.
+
+After the backend reports completion, the router emits one terminal usage chunk when token counts are available. For llama.cpp output with usage after each finished choice, it counts shared prompt tokens once and sums completion tokens across choices. Ambiguous usage sequences are omitted.
+
+PostgreSQL records successful streams as a bounded summary with `object: "chat.completion.stream"`, the emitted `chunk_count`, and the same token `usage` when available. The generated chunks go to the connected client. The dispatch log includes `FirstTokenMilliseconds` from the start of the backend call to the first nonempty generated delta, such as text or tool-call output.
 
 ### Execution and recovery
 
