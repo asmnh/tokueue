@@ -286,7 +286,7 @@ public sealed class FleetDispatch(
             StartedAt = selectedAt
         };
         string? body;
-        using (work.Cancellation.Register(() => ReleaseCapacity(lease)))
+        using (lifetime.Token.Register(() => ReleaseCapacity(lease)))
         {
             body = await WithDatabaseRetryAsync("read_payload", submission.Id, attemptId, (database, cancellation) =>
                 SubmissionStore.ReadQueuedPayloadAsync(database, work.Row, cancellation), lifetime.Token);
@@ -321,7 +321,7 @@ public sealed class FleetDispatch(
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
-            LogDispatchCancellation("preparation", clock.GetElapsedTime(preparing));
+            LogDispatchCancellation(attemptId, submission, "preparation", clock.GetElapsedTime(preparing));
             return null;
         }
         var preparationDuration = clock.GetElapsedTime(preparing);
@@ -337,7 +337,7 @@ public sealed class FleetDispatch(
             return Defer(attemptId, target.Pair, work, preparationDuration);
         }
 
-        InferenceResponse? response = null;
+        InferenceResponse response;
         TimeSpan? inferenceDuration = null;
         long? affinityVersion = null;
         var managedGeneration = 0L;
@@ -345,62 +345,35 @@ public sealed class FleetDispatch(
         var dispatched = prepared.Status == ResidencyStatus.Ready;
         if (dispatched)
         {
-            bool? marked;
+            MarkerDecision marker;
+            (InferenceResponse Response, TimeSpan Duration)? sent = null;
             try
             {
                 using var modelPin = prepared.Lease;
-                using (work.Cancellation.Register(() =>
+                using (lifetime.Token.Register(() =>
                 {
                     modelPin?.Dispose();
                     ReleaseCapacity(lease);
                 }))
                 {
-                    marked = await MarkDispatchingAsync(work, attempt, stoppingToken);
+                    marker = await MarkDispatchingAsync(work, attempt, stoppingToken);
                 }
+                work.Cancellation.ThrowIfCancellationRequested();
                 lifetime.Token.ThrowIfCancellationRequested();
-                if (marked == true)
+                if (marker == MarkerDecision.Confirmed)
                 {
-                    managedGeneration = residency.Generation(target);
-                    affinityVersion = affinity.Begin(physicalModel);
-                    var started = clock.GetTimestamp();
-                    try
+                    observation = observations.Snapshot.GetValueOrDefault(target.Pair);
+                    if (observation?.CanRun(demand, clock.GetUtcNow()) == false ||
+                        (observation?.CanonicalModel is { } canonical && canonical != prepared.CanonicalModel))
                     {
+                        marker = MarkerDecision.Deferred;
+                    }
+                    else
+                    {
+                        managedGeneration = residency.Generation(target);
+                        affinityVersion = affinity.Begin(physicalModel);
                         var request = new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot);
-                        if (work.Waiter?.ChunkWriter is { } chunks)
-                        {
-                            var outputObserved = false;
-                            response = await inference.StreamChatAsync(request, (chunk, cancellation) =>
-                            {
-                                if (!outputObserved && chunk.HasOutput)
-                                {
-                                    outputObserved = true;
-                                    logger.LogInformation(
-                                        "First output for dispatch {DispatchAttemptId}, request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
-                                        "using node {NodeId} and model {ModelId} arrived after {FirstOutputLatency}",
-                                        attemptId, submission.RequestId, submission.Id, scheduler.InstanceId, target.NodeId, target.ModelId,
-                                        clock.GetElapsedTime(started));
-                                }
-                                return chunks.WriteAsync(chunk, cancellation);
-                            }, lifetime.Token);
-                        }
-                        else
-                        {
-                            response = await inference.CompleteChatAsync(request, lifetime.Token);
-                        }
-                    }
-                    catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
-                    {
-                        LogDispatchCancellation("inference", clock.GetElapsedTime(started));
-                        return null;
-                    }
-                    catch (Exception error)
-                    {
-                        logger.LogWarning("Inference failed for dispatch attempt {DispatchAttemptId} ({ErrorType})", attemptId, error.GetType().Name);
-                        response = InferenceResponse.Error(502, "backend_unavailable", "The inference backend could not complete the request.");
-                    }
-                    finally
-                    {
-                        inferenceDuration = clock.GetElapsedTime(started);
+                        sent = await SendInferenceAsync(work, target, request, attemptId, lifetime.Token);
                     }
                 }
             }
@@ -409,14 +382,20 @@ public sealed class FleetDispatch(
                 ReleaseCapacity(lease);
             }
 
-            if (marked != true)
+            if (sent is not { } result)
             {
-                if (marked is null)
+                if (marker == MarkerDecision.Deferred)
+                {
+                    await RequeueUnsentAsync(work, attemptId, TimeSpan.Zero, stoppingToken);
+                    return Defer(attemptId, target.Pair, work, preparationDuration);
+                }
+                if (marker == MarkerDecision.StorageUnavailable)
                 {
                     await RecoverStorageFailureAsync(work, attemptId, null, stoppingToken);
                 }
                 return null;
             }
+            (response, inferenceDuration) = result;
         }
         else
         {
@@ -424,15 +403,16 @@ public sealed class FleetDispatch(
             ReleaseCapacity(lease);
         }
 
-        attempt.CompletedAt = clock.GetUtcNow();
+        var completedAt = clock.GetUtcNow();
+        attempt.CompletedAt = completedAt;
         attempt.InferenceDuration = inferenceDuration;
         var expected = dispatched ? ExecutionStatus.Dispatching : ExecutionStatus.Queued;
         var audit = dispatched ? attempt : null;
-        var completion = await CommitAsync(work, attemptId, expected, response!, attempt.CompletedAt.Value, audit, stoppingToken);
+        var completion = await CommitAsync(work, attemptId, expected, response, completedAt, audit, stoppingToken);
         if (completion == DispatchCompletion.InvalidOutcome)
         {
             response = InferenceResponse.Error(502, "invalid_backend_response", "The inference backend returned an invalid response.");
-            completion = await CommitAsync(work, attemptId, expected, response, attempt.CompletedAt.Value, audit, stoppingToken);
+            completion = await CommitAsync(work, attemptId, expected, response, completedAt, audit, stoppingToken);
         }
         if (completion == DispatchCompletion.StorageUnavailable)
         {
@@ -443,7 +423,7 @@ public sealed class FleetDispatch(
 
         if (completion == DispatchCompletion.Committed)
         {
-            if (response!.IsSuccess)
+            if (response.IsSuccess)
             {
                 affinity.Record(submission, physicalModel, observation?.ResidencyGeneration ?? 0, managedGeneration, affinityVersion);
             }
@@ -461,13 +441,56 @@ public sealed class FleetDispatch(
             work.Waiter?.Complete(response);
         }
         return null;
-
-        void LogDispatchCancellation(string stage, TimeSpan elapsed) =>
-            logger.LogInformation(
-                "Dispatch {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
-                "was cancelled during {DispatchCancellationStage} after {DispatchStageDuration}",
-                attemptId, submission.RequestId, submission.Id, scheduler.InstanceId, stage, elapsed);
     }
+
+    private async Task<(InferenceResponse Response, TimeSpan Duration)> SendInferenceAsync(
+        DispatchWork work, DispatchTarget target, InferenceRequest request, Guid attemptId, CancellationToken cancellationToken)
+    {
+        var submission = work.Request.Submission;
+        var started = clock.GetTimestamp();
+        InferenceResponse response;
+        try
+        {
+            if (work.Waiter?.ChunkWriter is { } chunks)
+            {
+                var outputObserved = false;
+                response = await inference.StreamChatAsync(request, (chunk, cancellation) =>
+                {
+                    if (!outputObserved && chunk.HasOutput)
+                    {
+                        outputObserved = true;
+                        logger.LogInformation(
+                            "First output for dispatch {DispatchAttemptId}, request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
+                            "using node {NodeId} and model {ModelId} arrived after {FirstOutputLatency}",
+                            attemptId, submission.RequestId, submission.Id, scheduler.InstanceId, target.NodeId, target.ModelId,
+                            clock.GetElapsedTime(started));
+                    }
+                    return chunks.WriteAsync(chunk, cancellation);
+                }, cancellationToken);
+            }
+            else
+            {
+                response = await inference.CompleteChatAsync(request, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            LogDispatchCancellation(attemptId, submission, "inference", clock.GetElapsedTime(started));
+            throw;
+        }
+        catch (Exception error)
+        {
+            logger.LogWarning("Inference failed for dispatch attempt {DispatchAttemptId} ({ErrorType})", attemptId, error.GetType().Name);
+            response = InferenceResponse.Error(502, "backend_unavailable", "The inference backend could not complete the request.");
+        }
+        return (response, clock.GetElapsedTime(started));
+    }
+
+    private void LogDispatchCancellation(Guid attemptId, QueuedSubmission submission, string stage, TimeSpan elapsed) =>
+        logger.LogInformation(
+            "Dispatch {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
+            "was cancelled during {DispatchCancellationStage} after {DispatchStageDuration}",
+            attemptId, submission.RequestId, submission.Id, scheduler.InstanceId, stage, elapsed);
 
     private void ReleaseCapacity(DispatchCapacity.Lease lease)
     {
@@ -487,17 +510,21 @@ public sealed class FleetDispatch(
         return new DispatchDeferral(pair, retryAt);
     }
 
-    private async Task<bool?> MarkDispatchingAsync(DispatchWork work, DispatchAttempt audit, CancellationToken stoppingToken)
+    private async Task<MarkerDecision> MarkDispatchingAsync(DispatchWork work, DispatchAttempt audit, CancellationToken stoppingToken)
     {
         try
         {
             await using var database = await factory.CreateDbContextAsync(stoppingToken);
-            return await SubmissionStore.MarkDispatchingAsync(database, work.Row, clock.GetUtcNow(), audit, work.Cancellation, stoppingToken);
+            return await SubmissionStore.MarkDispatchingAsync(database, work.Row, clock.GetUtcNow(), audit, work.Cancellation, stoppingToken)
+                ? MarkerDecision.Confirmed
+                : MarkerDecision.Skipped;
         }
         catch (Exception error) when (DispatchStore.IsStorageFailure(error))
         {
             LogStorageFailure("mark_dispatching", work, audit.Id, error);
-            return await ReadSettledStatusAsync(work, audit.Id, stoppingToken) == ExecutionStatus.Dispatching ? true : null;
+            return await ReadSettledStatusAsync(work, audit.Id, stoppingToken) == ExecutionStatus.Dispatching
+                ? MarkerDecision.Confirmed
+                : MarkerDecision.StorageUnavailable;
         }
     }
 
@@ -550,22 +577,33 @@ public sealed class FleetDispatch(
         if (expected is null && work.Mode == SubmissionMode.Asynchronous)
         {
             // No send was attempted. The previous transaction may still have committed the marker.
-            await WithDatabaseRetryAsync("requeue_unsent", id, attemptId, (database, cancellation) =>
-                SubmissionStore.RequeueUnsentAsync(database, work.Row, clock.GetUtcNow() + RetryDelay, cancellation), stoppingToken);
+            await RequeueUnsentAsync(work, attemptId, RetryDelay, stoppingToken);
         }
         else
         {
             await WithDatabaseRetryAsync("store_failure", id, attemptId, (database, cancellation) =>
                 SubmissionStore.CompleteExecutionAsync(database, work.Row, expected, ExecutionStatus.Failed,
-                    StorageUnavailable.Body, clock.GetUtcNow(), null, CancellationToken.None, cancellation), stoppingToken);
+                    StorageUnavailable.Body, clock.GetUtcNow(), null, CancellationToken.None, cancellation, openAudit: attemptId), stoppingToken);
         }
     }
+
+    private Task<bool> RequeueUnsentAsync(DispatchWork work, Guid attemptId, TimeSpan delay, CancellationToken stoppingToken) =>
+        WithDatabaseRetryAsync("requeue_unsent", work.Request.Submission.Id, attemptId, (database, cancellation) =>
+            SubmissionStore.RequeueUnsentAsync(database, work.Row, clock.GetUtcNow(), delay, attemptId, cancellation), stoppingToken);
 
     private void LogStorageFailure(string operation, DispatchWork work, Guid attemptId, Exception error) =>
         logger.LogWarning(
             "Dispatch storage failed for {StorageOperation} on router instance {RouterInstanceId}, " +
             "submission {SubmissionId}, dispatch {DispatchAttemptId} ({ErrorType})",
             operation, scheduler.InstanceId, work.Row.Submission.Id, attemptId, error.GetType().Name);
+
+    private enum MarkerDecision
+    {
+        Confirmed,
+        Deferred,
+        Skipped,
+        StorageUnavailable
+    }
 
     private readonly record struct DispatchDeferral(DispatchPair Pair, DateTimeOffset RetryAt);
 

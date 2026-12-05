@@ -1211,6 +1211,9 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
             WHERE "SourceSystem" = 'first-call' AND "Status" = 'Failed'
                 AND "Outcome"->'error'->>'code' = 'storage_unavailable'
             """, 1);
+        var cutoff = DateTimeOffset.UtcNow.AddDays(1);
+        (await api.Services.GetRequiredService<RetentionStore>().PurgeBatchAsync(cutoff, cutoff, 10, TestCancellation))
+            .Should().Be(1);
         using var retry = await Complete(client, "manual-retry", cancellationToken: TestCancellation);
         retry.StatusCode.Should().Be(HttpStatusCode.OK);
         backend.CallCount.Should().Be(2);

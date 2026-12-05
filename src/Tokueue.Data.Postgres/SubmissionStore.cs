@@ -64,14 +64,21 @@ public static class SubmissionStore
     }
 
     public static async Task<bool> RequeueUnsentAsync(
-        TokueueDbContext database, OutstandingSubmission row, DateTimeOffset dueAt, CancellationToken cancellationToken)
+        TokueueDbContext database, OutstandingSubmission row, DateTimeOffset now, TimeSpan delay, Guid auditId,
+        CancellationToken cancellationToken)
     {
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
         await LockExecutionAsync(database, row.Submission.Id, cancellationToken);
-        var changed = await CurrentExecution(database, row).Where(submission => submission.Status == ExecutionStatus.Dispatching)
+        var dueAt = now + delay;
+        var changed = await CurrentExecution(database, row).Where(submission =>
+                submission.Status == ExecutionStatus.Dispatching || submission.Status == ExecutionStatus.Queued)
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(submission => submission.Status, ExecutionStatus.Queued)
                 .SetProperty(submission => submission.NextAttemptAt, dueAt), cancellationToken);
+        if (changed == 1)
+        {
+            await CloseAuditAsync(database, auditId, DispatchStatus.Deferred, now, cancellationToken);
+        }
         await transaction.CommitAsync(cancellationToken);
         return changed == 1;
     }
@@ -79,7 +86,7 @@ public static class SubmissionStore
     public static async Task<DispatchCompletion> CompleteExecutionAsync(
         TokueueDbContext database, OutstandingSubmission row, ExecutionStatus? expectedStatus, ExecutionStatus terminalStatus,
         string outcome, DateTimeOffset completedAt, DispatchAttempt? audit, CancellationToken caller,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Guid? openAudit = null)
     {
         caller.ThrowIfCancellationRequested();
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
@@ -112,6 +119,10 @@ public static class SubmissionStore
             database.DispatchAttempts.Update(audit);
             await database.SaveChangesAsync(cancellationToken);
         }
+        else if (openAudit is { } id)
+        {
+            await CloseAuditAsync(database, id, DispatchStatus.Failed, completedAt, cancellationToken);
+        }
         if (row.Mode == SubmissionMode.Asynchronous)
         {
             await QueueCallbacksAsync(database.CallbackDeliveries.Where(delivery => delivery.SubmissionId == row.Submission.Id),
@@ -121,6 +132,13 @@ public static class SubmissionStore
         await transaction.CommitAsync(cancellationToken);
         return DispatchCompletion.Committed;
     }
+
+    private static Task<int> CloseAuditAsync(TokueueDbContext database, Guid id, DispatchStatus status,
+        DateTimeOffset completedAt, CancellationToken cancellationToken) =>
+        database.DispatchAttempts.Where(attempt => attempt.Id == id && attempt.Status == DispatchStatus.Started)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(attempt => attempt.Status, status)
+                .SetProperty(attempt => attempt.CompletedAt, completedAt), cancellationToken);
 
     private static IQueryable<Submission> CurrentExecution(TokueueDbContext database, OutstandingSubmission row) =>
         database.Submissions.Where(submission => submission.Id == row.Submission.Id && submission.Mode == row.Mode &&
