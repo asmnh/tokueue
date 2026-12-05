@@ -118,15 +118,17 @@ public sealed class SubmissionStoreTests(AdmissionPostgres postgres) : IClassFix
         var current = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
         var staleRetry = current with { InterruptedRetries = current.InterruptedRetries + 1 };
         var wrongOwner = current with { Owner = Guid.NewGuid() };
-        var retryAt = now.AddSeconds(3);
+        var delay = TimeSpan.FromSeconds(3);
+        var retryRequestedAt = now.AddSeconds(1);
+        var retryAt = retryRequestedAt + delay;
 
         (await SubmissionStore.MarkDispatchingAsync(database, wrongOwner, now, token, token)).Should().BeFalse();
         (await SubmissionStore.MarkDispatchingAsync(database, staleRetry, now, token, token)).Should().BeFalse();
         (await SubmissionStore.MarkDispatchingAsync(database, current, now, token, token)).Should().BeTrue();
         (await SubmissionStore.ReadSettledStatusAsync(database, current, token)).Should().Be(ExecutionStatus.Dispatching);
-        (await SubmissionStore.RequeueUnsentAsync(database, staleRetry, retryAt, token)).Should().BeFalse();
-        (await SubmissionStore.RequeueUnsentAsync(database, current, retryAt, token)).Should().BeTrue();
-        (await SubmissionStore.RequeueUnsentAsync(database, current, retryAt.AddSeconds(10), token)).Should().BeFalse();
+        (await SubmissionStore.RequeueUnsentAsync(database, staleRetry, now, delay, token)).Should().BeFalse();
+        (await SubmissionStore.RequeueUnsentAsync(database, current, now, delay, token)).Should().BeTrue();
+        (await SubmissionStore.RequeueUnsentAsync(database, current, retryRequestedAt, delay, token)).Should().BeTrue();
 
         var stored = await database.Submissions.AsNoTracking().SingleAsync(token);
         stored.Status.Should().Be(ExecutionStatus.Queued);

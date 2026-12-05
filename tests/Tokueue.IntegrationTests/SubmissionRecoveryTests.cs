@@ -84,23 +84,18 @@ public sealed class SubmissionRecoveryTests(AdmissionPostgres postgres) : IClass
     public async Task Earlier_generation_cannot_start_complete_or_requeue_the_replayed_submission()
     {
         await using var database = await CreateDatabaseAsync();
-        var submission = await SeedAsync(database);
+        await SeedAsync(database);
         var original = (await DispatchStore.ReadOutstandingAsync(database, TestCancellation)).Single();
         (await RecoverAsync(database, Now)).Should().Be((0, 1));
         var replay = (await DispatchStore.ReadOutstandingAsync(database, TestCancellation)).Single();
         replay.InterruptedRetries.Should().Be(1);
-        var audit = new DispatchAttempt
-        {
-            Id = Guid.NewGuid(), SubmissionId = submission.Id, ExecutingInstanceId = Guid.NewGuid(),
-            NodeId = "node", ModelId = "model", StartedAt = Now, Status = DispatchStatus.Started
-        };
         (await SubmissionStore.ReadQueuedPayloadAsync(database, original, TestCancellation)).Should().BeNull();
-        (await SubmissionStore.MarkDispatchingAsync(database, original, Now, audit, TestCancellation, TestCancellation)).Should().BeFalse();
-        (await SubmissionStore.MarkDispatchingAsync(database, replay, Now, audit, TestCancellation, TestCancellation)).Should().BeTrue();
+        (await SubmissionStore.MarkDispatchingAsync(database, original, Now, TestCancellation, TestCancellation)).Should().BeFalse();
+        (await SubmissionStore.MarkDispatchingAsync(database, replay, Now, TestCancellation, TestCancellation)).Should().BeTrue();
         (await SubmissionStore.ReadSettledStatusAsync(database, original, TestCancellation)).Should().BeNull();
-        (await SubmissionStore.RequeueUnsentAsync(database, original, Now, TimeSpan.Zero, audit.Id, TestCancellation)).Should().BeFalse();
+        (await SubmissionStore.RequeueUnsentAsync(database, original, Now, TimeSpan.Zero, TestCancellation)).Should().BeFalse();
         (await SubmissionStore.CompleteExecutionAsync(database, original, ExecutionStatus.Dispatching, ExecutionStatus.Failed,
-            Interrupted, Now, null, TestCancellation, TestCancellation)).Should().Be(DispatchCompletion.Abandoned);
+            Interrupted, Now, TestCancellation, TestCancellation)).Should().Be(DispatchCompletion.Abandoned);
         (await SubmissionStore.ReadSettledStatusAsync(database, replay, TestCancellation)).Should().Be(ExecutionStatus.Dispatching);
         (await database.CallbackDeliveries.AsNoTracking().SingleAsync(TestCancellation)).Status.Should().Be(DeliveryStatus.WaitingForOutcome);
     }
@@ -145,7 +140,7 @@ public sealed class SubmissionRecoveryTests(AdmissionPostgres postgres) : IClass
         }
         (await status).Should().Be(committed ? ExecutionStatus.Succeeded : ExecutionStatus.Dispatching);
         var recovery = await SubmissionStore.CompleteExecutionAsync(reconciler, dispatch, ExecutionStatus.Dispatching,
-            ExecutionStatus.Failed, Interrupted, Now.AddMinutes(1), null, TestCancellation, TestCancellation);
+            ExecutionStatus.Failed, Interrupted, Now.AddMinutes(1), TestCancellation, TestCancellation);
         recovery.Should().Be(committed ? DispatchCompletion.Abandoned : DispatchCompletion.Committed);
         var stored = await reconciler.Submissions.AsNoTracking().SingleAsync(TestCancellation);
         stored.Status.Should().Be(committed ? ExecutionStatus.Succeeded : ExecutionStatus.Failed);
