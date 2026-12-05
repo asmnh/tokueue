@@ -4,6 +4,8 @@ The first usable release should let an OpenAI client submit a chat completion to
 
 Milestones 1 through 5 are implemented. Tokueue supports synchronous streaming, durable asynchronous execution and callbacks, public model discovery, structured telemetry, and opt-in retention. [Current contract and setup](README.md#chat-completions-contract)
 
+Milestone 6 is planned. It moves per-attempt dispatch tracking into the singleton scheduler and defines how to recover accepted submissions when an inference result is lost.
+
 ## Submission contract
 
 Start with `POST /v1/chat/completions`. Preserve the supported OpenAI request fields, response shape, usage, finish reasons and error envelope. Translate the requested alias into the backend model only at dispatch. Document which fields and endpoints work at each milestone. Return an explicit unsupported-option error for features that are unavailable for a request.
@@ -78,12 +80,40 @@ The periodic, batched purge is **disabled by default**. When enabled, it applies
 
 **Acceptance.** A streaming-capable client consumes a real response and disconnecting releases resources. Trace one synchronous call and one retried callback end to end. A slow callback increases delivery latency without changing recorded inference time. With purge disabled, old rows survive. With purge enabled, only eligible terminal data expires.
 
+### 6. Track dispatch attempts in memory
+
+Keep the durable promise made by an async `201 Created`: after a restart the caller can still receive a result or an explicit error at the original callback. The scheduler can forget which candidates it tried. PostgreSQL must distinguish work that is safe to start from work that may already have reached llama.cpp.
+
+**Planned PRs, in order**
+
+1. **Move live dispatch bookkeeping into the scheduler.** Reserve a submission in memory before preparing its model so a second scan cannot select it. Track node and model selection, capacity, per-node deferrals, attempt IDs and timings in process. Emit attempt details in correlated logs. Release machine capacity when inference ends and prevent reselection while the submission awaits a terminal decision. Preserve cancellation on sync disconnect and abandonment of earlier instances’ sync submissions.
+2. **Recover from submission and callback state.** Keep the admitted request, routing inputs, identity, accepting instance and timestamps on the submission. Commit the async submission and its callback destination and delivery ID before returning `201`. Leave the submission `Queued` during model preparation. Immediately before inference, commit a conditional transition to `Dispatching` and confirm it before sending. Store the terminal success or error once on the submission and make its callback pending in the same transaction. Keep delivery state, attempt count, last error, due and completion times on the callback. Add a durable per-submission interrupted-retry count and backfill it before recovery first uses it.
+3. **Retire the attempt history.** Remove reads and writes of `DispatchAttempts` and drop the table with an EF Core migration after recovery no longer needs it. Treat legacy `Dispatching` submissions as uncertain because older versions recorded intent before model preparation. Preserve stored outcomes, callback identities, retry budgets and retention eligibility. PostgreSQL retains the submission outcome and delivery state. Historical node choices and timings are available through logs for as long as those logs are retained.
+
+**Crash recovery for an accepted async submission**
+
+| Last durable state | Action after restart |
+| --- | --- |
+| `Queued`, including a crash during model preparation | Refresh machine observations and schedule again. Under the new ordering, inference could not have started. |
+| `Dispatching`, with no committed outcome | The router may have stopped just before sending, mid-inference, or after receiving the answer. llama.cpp cannot recover that answer. By default, atomically record `execution_interrupted` and queue the original callback. If `MaxInterruptedRetries` permits a retry, consume one retry and requeue in one transaction. Repeating inference can duplicate work. The default budget is zero. |
+| Terminal outcome committed, callback pending | Send the stored body. A callback retry never starts inference. |
+| Callback POST claimed, acknowledgment uncommitted | The receiver may already have accepted the POST. Retry with the same delivery ID and body when attempts remain. Mark an interrupted final attempt exhausted. A committed delivery acknowledgment ends delivery. |
+
+**PostgreSQL outages.** An unconfirmed admission gets no `201`, and an unconfirmed dispatch transition cannot start inference. If PostgreSQL becomes unavailable when saving an inference result, Tokueue may discard the payload and release the inference slot. A connected synchronous caller gets a retryable `503` before the response opens, or an SSE error and EOF after streaming starts. A success still requires a committed outcome before `[DONE]`. The caller can submit a new request. Once storage returns, close out any still-open sync submission from the failed call so it cannot be selected again.
+
+For an already accepted async request, keep its `Dispatching` marker recoverable. When storage returns, check whether the original result transaction committed. If it did, deliver that outcome. If the running process knows it discarded an uncommitted result, persist a retryable storage error and queue the callback. This lets the caller choose whether to resubmit. If the process also crashed, use the interruption rule above. Recovery must wait for earlier database writes to settle before deciding which state won. A lost commit acknowledgment alone must never trigger another backend call or overwrite a committed result.
+
+**Acceptance tests**
+
+- Use a deterministic backend and real PostgreSQL. Stop and restart Tokueue during preparation, after the dispatch marker but before the send, during inference, and after the backend replies but before the result commits. Assert backend call counts, submission state and callback body for each boundary. With a retry budget of one, interrupt twice and verify that only one replay is granted.
+- Take PostgreSQL offline at admission, at the pre-send transition, and at result persistence. Verify the sync HTTP and open-stream error paths, slot release, and async error delivery after storage returns both with and without a router restart. Exercise a committed write whose acknowledgment is lost. Verify one terminal outcome and no redispatch caused by the storage failure.
+- Crash after the outcome commits and after the callback receiver accepts a POST. Verify that retries use the stored body and original IDs, a committed acknowledgment prevents another POST, and an interrupted final attempt becomes exhausted.
+- Upgrade a milestone 5 database with queued and in-flight work, interrupted retry history, pending callbacks and terminal submissions. Verify the recovered outcomes and remaining retry budgets, sync abandonment, and retention with the purge both disabled and enabled. Exercise overlapping scheduler wake-ups and a sync disconnect to verify that an in-memory reservation prevents duplicate dispatch and that capacity is released.
+
 ## Delivery order and future work
 
 Use PostgreSQL Testcontainers for persistence and restart tests. Keep real-model smoke tests separate from routine PR CI so contributors can run the suite without inference hardware.
 
-Future operational endpoints and a dashboard can expose queue age, node health and residency, dispatch history and callback backlog from the same recorded state. Their API and UI design are deferred.
+Future operational endpoints and a dashboard can expose queue age, node health and residency, active dispatches and callback backlog. A historical view of node choices would draw on retained dispatch logs after milestone 6. Their API and UI design are deferred.
 
 Encrypt stored LLM requests and results at rest as future work beyond the numbered milestones.
-
-Evaluate moving all dispatch tracking into process memory as future work beyond the numbered milestones.
