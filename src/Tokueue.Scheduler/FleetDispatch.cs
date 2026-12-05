@@ -275,16 +275,6 @@ public sealed class FleetDispatch(
         });
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(work.Cancellation, stoppingToken);
 
-        var attempt = new DispatchAttempt
-        {
-            Id = attemptId,
-            SubmissionId = submission.Id,
-            ExecutingInstanceId = scheduler.InstanceId,
-            NodeId = target.NodeId,
-            ModelId = target.ModelId,
-            Status = DispatchStatus.Started,
-            StartedAt = selectedAt
-        };
         string? body;
         using (lifetime.Token.Register(() => ReleaseCapacity(lease)))
         {
@@ -356,7 +346,7 @@ public sealed class FleetDispatch(
                     ReleaseCapacity(lease);
                 }))
                 {
-                    marker = await MarkDispatchingAsync(work, attempt, stoppingToken);
+                    marker = await MarkDispatchingAsync(work, attemptId, stoppingToken);
                 }
                 work.Cancellation.ThrowIfCancellationRequested();
                 lifetime.Token.ThrowIfCancellationRequested();
@@ -404,20 +394,16 @@ public sealed class FleetDispatch(
         }
 
         var completedAt = clock.GetUtcNow();
-        attempt.CompletedAt = completedAt;
-        attempt.InferenceDuration = inferenceDuration;
         var expected = dispatched ? ExecutionStatus.Dispatching : ExecutionStatus.Queued;
-        var audit = dispatched ? attempt : null;
-        var completion = await CommitAsync(work, attemptId, expected, response, completedAt, audit, stoppingToken);
+        var completion = await CommitAsync(work, attemptId, expected, response, completedAt, stoppingToken);
         if (completion == DispatchCompletion.InvalidOutcome)
         {
             response = InferenceResponse.Error(502, "invalid_backend_response", "The inference backend returned an invalid response.");
-            completion = await CommitAsync(work, attemptId, expected, response, completedAt, audit, stoppingToken);
+            completion = await CommitAsync(work, attemptId, expected, response, completedAt, stoppingToken);
         }
         if (completion == DispatchCompletion.StorageUnavailable)
         {
             response = StorageUnavailable;
-            attempt.Outcome = null;
             await RecoverStorageFailureAsync(work, attemptId, expected, stoppingToken);
         }
 
@@ -435,7 +421,7 @@ public sealed class FleetDispatch(
                 "inference {InferenceDuration}, tokens {PromptTokens}/{CompletionTokens}/{TotalTokens}",
                 attemptId, work.Mode, "/v1/chat/completions", submission.RequestId, submission.Id, work.Row.Owner, scheduler.InstanceId,
                 work.Row.ModelGroup, target.NodeId, target.ModelId, prepared.CanonicalModel, string.Join(',', work.Row.RequiredCapabilities),
-                demand.InputBytes, response.IsSuccess ? DispatchStatus.Succeeded : DispatchStatus.Failed, response.StatusCode, selectedAt - submission.AcceptedAt,
+                demand.InputBytes, response.IsSuccess ? ExecutionStatus.Succeeded : ExecutionStatus.Failed, response.StatusCode, selectedAt - submission.AcceptedAt,
                 preparationDuration, inferenceDuration,
                 response.Usage?.PromptTokens, response.Usage?.CompletionTokens, response.Usage?.TotalTokens);
             work.Waiter?.Complete(response);
@@ -510,40 +496,33 @@ public sealed class FleetDispatch(
         return new DispatchDeferral(pair, retryAt);
     }
 
-    private async Task<MarkerDecision> MarkDispatchingAsync(DispatchWork work, DispatchAttempt audit, CancellationToken stoppingToken)
+    private async Task<MarkerDecision> MarkDispatchingAsync(DispatchWork work, Guid attemptId, CancellationToken stoppingToken)
     {
         try
         {
             await using var database = await factory.CreateDbContextAsync(stoppingToken);
-            return await SubmissionStore.MarkDispatchingAsync(database, work.Row, clock.GetUtcNow(), audit, work.Cancellation, stoppingToken)
+            return await SubmissionStore.MarkDispatchingAsync(database, work.Row, clock.GetUtcNow(), work.Cancellation, stoppingToken)
                 ? MarkerDecision.Confirmed
                 : MarkerDecision.Skipped;
         }
         catch (Exception error) when (DispatchStore.IsStorageFailure(error))
         {
-            LogStorageFailure("mark_dispatching", work, audit.Id, error);
-            return await ReadSettledStatusAsync(work, audit.Id, stoppingToken) == ExecutionStatus.Dispatching
+            LogStorageFailure("mark_dispatching", work, attemptId, error);
+            return await ReadSettledStatusAsync(work, attemptId, stoppingToken) == ExecutionStatus.Dispatching
                 ? MarkerDecision.Confirmed
                 : MarkerDecision.StorageUnavailable;
         }
     }
 
     private async Task<DispatchCompletion> CommitAsync(DispatchWork work, Guid attemptId, ExecutionStatus expected,
-        InferenceResponse response, DateTimeOffset completedAt, DispatchAttempt? audit, CancellationToken stoppingToken)
+        InferenceResponse response, DateTimeOffset completedAt, CancellationToken stoppingToken)
     {
         var terminal = response.IsSuccess ? ExecutionStatus.Succeeded : ExecutionStatus.Failed;
-        if (audit is not null)
-        {
-            audit.Status = response.IsSuccess ? DispatchStatus.Succeeded : DispatchStatus.Failed;
-            audit.Outcome = response.Body;
-            audit.ResponseStatusCode = response.StatusCode;
-        }
-
         try
         {
             await using var database = await factory.CreateDbContextAsync(stoppingToken);
             return await SubmissionStore.CompleteExecutionAsync(database, work.Row, expected, terminal, response.Body,
-                completedAt, audit, work.Cancellation, stoppingToken);
+                completedAt, work.Cancellation, stoppingToken);
         }
         catch (Exception error) when (DispatchStore.IsStorageFailure(error))
         {
@@ -583,13 +562,13 @@ public sealed class FleetDispatch(
         {
             await WithDatabaseRetryAsync("store_failure", id, attemptId, (database, cancellation) =>
                 SubmissionStore.CompleteExecutionAsync(database, work.Row, expected, ExecutionStatus.Failed,
-                    StorageUnavailable.Body, clock.GetUtcNow(), null, CancellationToken.None, cancellation, openAudit: attemptId), stoppingToken);
+                    StorageUnavailable.Body, clock.GetUtcNow(), CancellationToken.None, cancellation), stoppingToken);
         }
     }
 
     private Task<bool> RequeueUnsentAsync(DispatchWork work, Guid attemptId, TimeSpan delay, CancellationToken stoppingToken) =>
         WithDatabaseRetryAsync("requeue_unsent", work.Request.Submission.Id, attemptId, (database, cancellation) =>
-            SubmissionStore.RequeueUnsentAsync(database, work.Row, clock.GetUtcNow(), delay, attemptId, cancellation), stoppingToken);
+            SubmissionStore.RequeueUnsentAsync(database, work.Row, clock.GetUtcNow(), delay, cancellation), stoppingToken);
 
     private void LogStorageFailure(string operation, DispatchWork work, Guid attemptId, Exception error) =>
         logger.LogWarning(

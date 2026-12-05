@@ -32,7 +32,7 @@ public static class SubmissionStore
             .Select(submission => submission.RequestBody).SingleOrDefaultAsync(cancellationToken);
 
     public static async Task<bool> MarkDispatchingAsync(
-        TokueueDbContext database, OutstandingSubmission row, DateTimeOffset now, DispatchAttempt audit,
+        TokueueDbContext database, OutstandingSubmission row, DateTimeOffset now,
         CancellationToken caller, CancellationToken cancellationToken)
     {
         caller.ThrowIfCancellationRequested();
@@ -47,8 +47,6 @@ public static class SubmissionStore
             return false;
         }
 
-        database.DispatchAttempts.Add(audit);
-        await database.SaveChangesAsync(cancellationToken);
         caller.ThrowIfCancellationRequested();
         await transaction.CommitAsync(cancellationToken);
         return true;
@@ -64,7 +62,7 @@ public static class SubmissionStore
     }
 
     public static async Task<bool> RequeueUnsentAsync(
-        TokueueDbContext database, OutstandingSubmission row, DateTimeOffset now, TimeSpan delay, Guid auditId,
+        TokueueDbContext database, OutstandingSubmission row, DateTimeOffset now, TimeSpan delay,
         CancellationToken cancellationToken)
     {
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
@@ -75,18 +73,14 @@ public static class SubmissionStore
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(submission => submission.Status, ExecutionStatus.Queued)
                 .SetProperty(submission => submission.NextAttemptAt, dueAt), cancellationToken);
-        if (changed == 1)
-        {
-            await CloseAuditAsync(database, auditId, DispatchStatus.Deferred, now, cancellationToken);
-        }
         await transaction.CommitAsync(cancellationToken);
         return changed == 1;
     }
 
     public static async Task<DispatchCompletion> CompleteExecutionAsync(
         TokueueDbContext database, OutstandingSubmission row, ExecutionStatus? expectedStatus, ExecutionStatus terminalStatus,
-        string outcome, DateTimeOffset completedAt, DispatchAttempt? audit, CancellationToken caller,
-        CancellationToken cancellationToken, Guid? openAudit = null)
+        string outcome, DateTimeOffset completedAt, CancellationToken caller,
+        CancellationToken cancellationToken)
     {
         caller.ThrowIfCancellationRequested();
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
@@ -114,15 +108,6 @@ public static class SubmissionStore
             return DispatchCompletion.Abandoned;
         }
 
-        if (audit is not null)
-        {
-            database.DispatchAttempts.Update(audit);
-            await database.SaveChangesAsync(cancellationToken);
-        }
-        else if (openAudit is { } id)
-        {
-            await CloseAuditAsync(database, id, DispatchStatus.Failed, completedAt, cancellationToken);
-        }
         if (row.Mode == SubmissionMode.Asynchronous)
         {
             await QueueCallbacksAsync(database.CallbackDeliveries.Where(delivery => delivery.SubmissionId == row.Submission.Id),
@@ -132,13 +117,6 @@ public static class SubmissionStore
         await transaction.CommitAsync(cancellationToken);
         return DispatchCompletion.Committed;
     }
-
-    private static Task<int> CloseAuditAsync(TokueueDbContext database, Guid id, DispatchStatus status,
-        DateTimeOffset completedAt, CancellationToken cancellationToken) =>
-        database.DispatchAttempts.Where(attempt => attempt.Id == id && attempt.Status == DispatchStatus.Started)
-            .ExecuteUpdateAsync(setters => setters
-                .SetProperty(attempt => attempt.Status, status)
-                .SetProperty(attempt => attempt.CompletedAt, completedAt), cancellationToken);
 
     private static IQueryable<Submission> CurrentExecution(TokueueDbContext database, OutstandingSubmission row) =>
         database.Submissions.Where(submission => submission.Id == row.Submission.Id && submission.Mode == row.Mode &&
@@ -211,16 +189,6 @@ public static class SubmissionStore
                 AND s."Status" IN ({ExecutionStatus.Queued.ToString()}, {ExecutionStatus.Dispatching.ToString()})
             """, cancellationToken);
 
-        // A claim can commit a new attempt while the submission update waits for its row lock.
-        // A second statement sees that attempt with a fresh Read Committed snapshot.
-        await database.Database.ExecuteSqlAsync($"""
-            UPDATE "DispatchAttempts" AS a
-            SET "Status" = {DispatchStatus.Interrupted.ToString()}, "CompletedAt" = s."CompletedAt"
-            FROM "Submissions" AS s
-            WHERE a."SubmissionId" = s."Id" AND a."Status" = {DispatchStatus.Started.ToString()}
-                AND s."Id" = ANY({ids}) AND s."AcceptingInstanceId" = {instanceId}
-                AND s."Mode" = {SubmissionMode.Synchronous.ToString()} AND s."Status" = {ExecutionStatus.Abandoned.ToString()}
-            """, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
 
