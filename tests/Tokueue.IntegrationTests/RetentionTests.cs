@@ -136,18 +136,77 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
             "pending-outcome", "callback-inflight", "callback-final-inflight"
         ]);
         (await recoveredDatabase.CallbackDeliveries.CountAsync(TestCancellation)).Should().Be(7);
+    }
 
-        static void AssertInterrupted(Submission submission)
+    [Fact]
+    public async Task Retiring_attempt_history_preserves_a_retry_consumed_by_submission_recovery()
+    {
+        const string recoveryMigration = "20261205153711_SubmissionRecovery";
+        var id = Guid.NewGuid();
+        var deliveryId = Guid.NewGuid();
+        await using (var predecessor = OpenDatabase())
         {
-            submission.Status.Should().Be(ExecutionStatus.Failed);
-            submission.NextAttemptAt.Should().BeNull();
-            submission.CompletedAt.Should().NotBeNull();
-            using var outcome = System.Text.Json.JsonDocument.Parse(submission.Outcome!);
-            outcome.RootElement.GetProperty("error").GetProperty("code").GetString().Should().Be("execution_interrupted");
-            submission.Callback!.Status.Should().Be(DeliveryStatus.Pending);
-            submission.Callback.NextAttemptAt.Should().Be(submission.CompletedAt);
-            submission.Callback.AttemptCount.Should().Be(0);
+            await predecessor.Database.MigrateAsync(recoveryMigration, TestCancellation);
+            var key = new ApiKey { Id = Guid.NewGuid(), Verifier = "legacy-key", CreatedAt = Now };
+            predecessor.ApiKeys.Add(key);
+            predecessor.DatabaseInitializations.Add(new DatabaseInitialization { Id = 1, InitializedAt = Now });
+            predecessor.Submissions.Add(new Submission
+            {
+                Id = id,
+                RequestId = Guid.NewGuid(),
+                AcceptingInstanceId = Guid.NewGuid(),
+                ApiKeyId = key.Id,
+                Mode = SubmissionMode.Asynchronous,
+                Status = ExecutionStatus.Dispatching,
+                ModelGroup = "default",
+                RequiredCapabilities = [],
+                SourceSystem = "interrupted-replay",
+                RequestBody = """{"model":"default","messages":[{"role":"user","content":"Legacy request"}]}""",
+                AcceptedAt = Now,
+                Callback = new CallbackDelivery
+                {
+                    Id = deliveryId, SubmissionId = id, Destination = "https://callback.test/receive",
+                    Status = DeliveryStatus.WaitingForOutcome
+                }
+            });
+            await predecessor.SaveChangesAsync(TestCancellation);
+
+            // This legacy marker has no matching attempt row. The first restart grants and records one retry.
+            await using var transaction = await predecessor.Database.BeginTransactionAsync(TestCancellation);
+            var recovery = await SubmissionStore.RecoverAsynchronousSubmissionsAsync(predecessor, "{}", Now.AddSeconds(1),
+                maxInterruptedRetries: 1, TestCancellation);
+            recovery.Should().Be((0, 1));
+            await transaction.CommitAsync(TestCancellation);
+            await predecessor.Database.ExecuteSqlAsync($"""
+                UPDATE "Submissions" SET "Status" = 'Dispatching', "NextAttemptAt" = NULL
+                    WHERE "Id" = {id} AND "Status" = 'Queued' AND "InterruptedRetries" = 1;
+                INSERT INTO "DispatchAttempts" ("Id", "SubmissionId", "ExecutingInstanceId", "NodeId", "ModelId", "Status", "StartedAt")
+                    SELECT gen_random_uuid(), "Id", "AcceptingInstanceId", 'legacy-node', 'legacy-model', 'Started', {Now.AddSeconds(2)}
+                    FROM "Submissions" WHERE "Id" = {id};
+                """, TestCancellation);
+            (await ScalarAsync<long>("""SELECT count(*) FROM "DispatchAttempts" WHERE "Status" = 'Interrupted' """)).Should().Be(0);
         }
+
+        await using var api = Start(new ManualClock(), ("Routing:AsyncExecution:MaxInterruptedRetries", "1"));
+        using var client = api.CreateClient();
+        (await ScalarAsync<bool>("""SELECT to_regclass('"DispatchAttempts"') IS NULL """)).Should().BeTrue();
+        await using var upgraded = OpenDatabase();
+        var submission = await upgraded.Submissions.Include(item => item.Callback).SingleAsync(TestCancellation);
+        AssertInterrupted(submission);
+        submission.InterruptedRetries.Should().Be(1);
+        submission.Callback!.Id.Should().Be(deliveryId);
+    }
+
+    private static void AssertInterrupted(Submission submission)
+    {
+        submission.Status.Should().Be(ExecutionStatus.Failed);
+        submission.NextAttemptAt.Should().BeNull();
+        submission.CompletedAt.Should().NotBeNull();
+        using var outcome = System.Text.Json.JsonDocument.Parse(submission.Outcome!);
+        outcome.RootElement.GetProperty("error").GetProperty("code").GetString().Should().Be("execution_interrupted");
+        submission.Callback!.Status.Should().Be(DeliveryStatus.Pending);
+        submission.Callback.NextAttemptAt.Should().Be(submission.CompletedAt);
+        submission.Callback.AttemptCount.Should().Be(0);
     }
 
     [Fact]
@@ -432,7 +491,8 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
                 ('queued-deferred', 'Interrupted'), ('queued-deferred', 'Deferred'), ('inflight', 'Started'),
                 ('inflight-budget-used', 'Interrupted'), ('inflight-budget-used', 'Started'), ('sync-inflight', 'Started'),
                 ('pending-outcome', 'Succeeded'), ('callback-inflight', 'Succeeded'), ('callback-final-inflight', 'Failed'),
-                ('delivered-old', 'Succeeded'), ('exhausted-old', 'Failed'), ('completed-sync', 'Succeeded')
+                -- A stale Started row must not hide the already committed outcome or delay retention.
+                ('delivered-old', 'Started'), ('delivered-old', 'Succeeded'), ('exhausted-old', 'Failed'), ('completed-sync', 'Succeeded')
             )
             INSERT INTO "DispatchAttempts" ("Id", "SubmissionId", "ExecutingInstanceId", "NodeId", "ModelId", "Status", "StartedAt", "CompletedAt")
             SELECT gen_random_uuid(), "Id", "AcceptingInstanceId", 'legacy-node', 'legacy-model', status, '2026-01-01',
