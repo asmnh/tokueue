@@ -116,7 +116,7 @@ public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
             var validEnvelope = statusCode is >= 200 and < 300
                 ? IsCompletion(body.RootElement)
                 : statusCode is >= 400 and < 600 && IsError(body.RootElement);
-            return validEnvelope && HasStorableText(body.RootElement)
+            return validEnvelope && HasValidText(body.RootElement, allowNul: false)
                 ? new InferenceResponse(statusCode, json)
                 {
                     Usage = statusCode < 300 ? ReadCompletionUsage(body.RootElement) : null
@@ -208,17 +208,19 @@ public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
             ? value.GetString()
             : null;
 
-    // PostgreSQL jsonb rejects NUL and invalid surrogate pairs in decoded JSON strings.
-    // JsonDocument delays unescaping until text is read.
-    private static bool HasStorableText(JsonElement element) =>
+    // Read every name and value to validate surrogate pairs that JsonDocument decodes lazily.
+    // PostgreSQL jsonb also rejects NUL, which remains valid as escaped JSON on the wire.
+    private static bool HasValidText(JsonElement element, bool allowNul) =>
         element.ValueKind switch
         {
             JsonValueKind.Object => element.EnumerateObject().All(property =>
-                !property.Name.Contains('\0') && HasStorableText(property.Value)),
-            JsonValueKind.Array => element.EnumerateArray().All(HasStorableText),
-            JsonValueKind.String => !element.GetString()!.Contains('\0'),
+                TextIsAllowed(property.Name, allowNul) && HasValidText(property.Value, allowNul)),
+            JsonValueKind.Array => element.EnumerateArray().All(item => HasValidText(item, allowNul)),
+            JsonValueKind.String => TextIsAllowed(element.GetString()!, allowNul),
             _ => true
         };
+
+    private static bool TextIsAllowed(string decoded, bool allowNul) => allowNul || !decoded.Contains('\0');
 
     private static InferenceResponse InvalidStoredRequest() =>
         InferenceResponse.Error(500, "invalid_stored_request", "The stored inference request could not be dispatched.");
