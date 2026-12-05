@@ -59,7 +59,7 @@ public sealed class CallbackDeliveryWorker(
     private async Task DeliverAsync(DueCallback callback, CancellationToken cancellationToken)
     {
         var attemptNumber = callback.AttemptCount + 1;
-        double? sendMilliseconds = null;
+        TimeSpan? sendDuration = null;
         try
         {
             var startedAt = clock.GetUtcNow();
@@ -80,7 +80,7 @@ public sealed class CallbackDeliveryWorker(
             }
             finally
             {
-                sendMilliseconds = clock.GetElapsedTime(sending).TotalMilliseconds;
+                sendDuration = clock.GetElapsedTime(sending);
             }
             var resolvedAt = clock.GetUtcNow();
             var update = options.Resolve(result, attemptNumber, resolvedAt);
@@ -90,18 +90,18 @@ public sealed class CallbackDeliveryWorker(
             logger.LogInformation(
                 "Callback {DeliveryId} for request {RequestId}, submission {SubmissionId}, accepted on {AcceptingRouterInstanceId}, " +
                 "sent on {RouterInstanceId}, attempt {AttemptNumber}, completed as {CallbackOutcome} ({HttpStatus}, {Error}) in " +
-                "{CallbackSendMilliseconds} ms. Next attempt {NextAttemptAt} after {BackoffMilliseconds} ms",
+                "{CallbackSendDuration}. Next attempt {NextAttemptAt} after {BackoffDuration}",
                 callback.Id, callback.RequestId, callback.SubmissionId, callback.AcceptingInstanceId, scheduler.InstanceId, attemptNumber,
-                update.Status, (int?)result.StatusCode, update.Error, sendMilliseconds, update.NextAttemptAt,
-                (update.NextAttemptAt - resolvedAt)?.TotalMilliseconds);
+                update.Status, (int?)result.StatusCode, update.Error, sendDuration, update.NextAttemptAt,
+                update.NextAttemptAt - resolvedAt);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             // Startup recovers the durable claim after an interrupted send or result write.
             logger.LogInformation(
                 "Callback {DeliveryId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId}, " +
-                "attempt {AttemptNumber}, interrupted at shutdown after {InterruptedCallbackSendMilliseconds} ms of sending",
-                callback.Id, callback.RequestId, callback.SubmissionId, scheduler.InstanceId, attemptNumber, sendMilliseconds);
+                "attempt {AttemptNumber}, interrupted at shutdown after {InterruptedCallbackSendDuration} of sending",
+                callback.Id, callback.RequestId, callback.SubmissionId, scheduler.InstanceId, attemptNumber, sendDuration);
         }
     }
 
@@ -119,9 +119,9 @@ public sealed class CallbackDeliveryWorker(
             {
                 logger.LogWarning(
                     "Unable to {CallbackStorageOperation} callback delivery {DeliveryId} for submission {SubmissionId} " +
-                    "on {RouterInstanceId} ({ErrorType}). Retrying storage in {StorageRetryMilliseconds} ms",
+                    "on {RouterInstanceId} ({ErrorType}). Retrying storage in {StorageRetryDelay}",
                     operation, callback?.Id, callback?.SubmissionId, scheduler.InstanceId, error.GetType().Name,
-                    options.PollInterval.TotalMilliseconds);
+                    options.PollInterval);
                 await Task.Delay(options.PollInterval, clock, cancellationToken);
             }
         }

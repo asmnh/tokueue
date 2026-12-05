@@ -53,8 +53,8 @@ public sealed class FleetDispatch(
                 {
                     logger.LogWarning(
                         "Dispatch storage failed for {StorageOperation} on router instance {RouterInstanceId} ({ErrorType}). " +
-                        "Retrying storage in {StorageRetryMilliseconds} ms",
-                        "scan", scheduler.InstanceId, error.GetType().Name, RetryDelay.TotalMilliseconds);
+                        "Retrying storage in {StorageRetryDelay}",
+                        "scan", scheduler.InstanceId, error.GetType().Name, RetryDelay);
                     nextScan = clock.GetUtcNow() + RetryDelay;
                 }
             }
@@ -140,15 +140,16 @@ public sealed class FleetDispatch(
 
         var rankingStarted = clock.GetTimestamp();
         var ranked = DispatchRanking.Rank(requests, snapshot, affinity, now, residency.RecentLoadTime, residency.Generation);
-        var ranking = clock.GetElapsedTime(rankingStarted);
+        var rankingDuration = clock.GetElapsedTime(rankingStarted);
         var allocationStarted = clock.GetTimestamp();
         var allocations = capacity.Allocate(ranked, snapshot);
-        var allocating = clock.GetElapsedTime(allocationStarted);
+        var allocationDuration = clock.GetElapsedTime(allocationStarted);
         foreach (var allocation in allocations)
         {
             var id = allocation.Dispatch.Submission.Id;
             var work = workBySubmission[id];
-            _ = Launch(id, () => DispatchAsync(allocation, work, ranking, allocating, stoppingToken), stoppingToken, allocation.Lease);
+            _ = Launch(id, () => DispatchAsync(allocation, work, rankingDuration, allocationDuration, stoppingToken),
+                stoppingToken, allocation.Lease);
         }
     }
 
@@ -241,7 +242,8 @@ public sealed class FleetDispatch(
                 stillIncompatible, caller, cancellation, mode), stoppingToken);
 
     private async Task DispatchAsync(
-        DispatchAllocation allocation, DispatchWork work, TimeSpan ranking, TimeSpan allocating, CancellationToken stoppingToken)
+        DispatchAllocation allocation, DispatchWork work, TimeSpan rankingDuration, TimeSpan allocationDuration,
+        CancellationToken stoppingToken)
     {
         var (selected, lease) = allocation;
         var attemptId = Guid.NewGuid();
@@ -291,11 +293,11 @@ public sealed class FleetDispatch(
         var score = selected.Score;
         logger.LogInformation(
             "Ranked submission {SubmissionId} for request {RequestId}, dispatch {DispatchAttemptId} on {RouterInstanceId} " +
-            "for node {NodeId} and model {ModelId} in {RankingMilliseconds} ms with allocation {AllocationMilliseconds} ms: " +
-            "score {RoutingScore}, age {QueueAgeSeconds}s, urgency {UrgencyBoost}, preferred model {PreferredModel}, cache hit {CacheHit}, " +
+            "for node {NodeId} and model {ModelId}. Scan ranking took {ScanRankingDuration} and scan allocation took {ScanAllocationDuration}. " +
+            "Score {RoutingScore}, age {QueueAge}, urgency {UrgencyBoost}, preferred model {PreferredModel}, cache hit {CacheHit}, " +
             "resident {IsResident}, load cost {LoadCost}, available slots {AvailableSlots}, memory pressure {MemoryPressure}, estimated context fit {EstimatedContextFit}",
             submission.Id, submission.RequestId, attempt.Id, scheduler.InstanceId, target.NodeId, target.ModelId,
-            ranking.TotalMilliseconds, allocating.TotalMilliseconds, score.Total, score.QueueAgeSeconds, score.UrgencyBoost,
+            rankingDuration, allocationDuration, score.Total, TimeSpan.FromSeconds(score.QueueAgeSeconds), score.UrgencyBoost,
             score.PreferredModel, score.CacheHit, score.IsResident, score.LoadCost, score.AvailableSlots, score.MemoryPressure, score.EstimatedContextFit);
 
         using var dispatchScope = logger.BeginScope(new Dictionary<string, object>
@@ -332,7 +334,6 @@ public sealed class FleetDispatch(
         }
 
         InferenceResponse response;
-        TimeSpan? firstTokenDuration = null;
         long? affinityVersion = null;
         var managedGeneration = 0L;
         var physicalModel = target.PhysicalModel(prepared.CanonicalModel);
@@ -348,11 +349,17 @@ public sealed class FleetDispatch(
                 var request = new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot);
                 if (work.Waiter?.ChunkWriter is { } chunks)
                 {
+                    var outputObserved = false;
                     response = await inference.StreamChatAsync(request, (chunk, cancellation) =>
                     {
-                        if (chunk.HasOutput)
+                        if (!outputObserved && chunk.HasOutput)
                         {
-                            firstTokenDuration ??= clock.GetElapsedTime(started);
+                            outputObserved = true;
+                            logger.LogInformation(
+                                "First output for dispatch {DispatchAttemptId}, request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
+                                "using node {NodeId} and model {ModelId} arrived after {FirstOutputLatency}",
+                                attempt.Id, submission.RequestId, submission.Id, scheduler.InstanceId, attempt.NodeId, attempt.ModelId,
+                                clock.GetElapsedTime(started));
                         }
                         return chunks.WriteAsync(chunk, cancellation);
                     }, lifetime.Token);
@@ -405,12 +412,12 @@ public sealed class FleetDispatch(
                 "Dispatch attempt {DispatchAttemptId} for {Mode} {Endpoint} request {RequestId}, submission {SubmissionId} " +
                 "accepted on {AcceptingRouterInstanceId}, executed on {RouterInstanceId} for {ModelGroup}, used node {NodeId}, " +
                 "model {ModelId} and backend model {BackendModel} with capabilities {RequiredCapabilities} and {InboundPayloadBytes} bytes. " +
-                "Outcome {DispatchOutcome}, status {ResponseStatusCode}, queue wait {QueueMilliseconds} ms, preparation {ModelPreparationMilliseconds} ms, " +
-                "inference {InferenceMilliseconds} ms, first token {FirstTokenMilliseconds} ms, tokens {PromptTokens}/{CompletionTokens}/{TotalTokens}",
+                "Outcome {DispatchOutcome}, status {ResponseStatusCode}, queue wait {QueueWaitDuration}, preparation {ModelPreparationDuration}, " +
+                "inference {InferenceDuration}, tokens {PromptTokens}/{CompletionTokens}/{TotalTokens}",
                 attempt.Id, work.Mode, "/v1/chat/completions", submission.RequestId, submission.Id, work.Row.Owner, scheduler.InstanceId,
                 work.Row.ModelGroup, attempt.NodeId, attempt.ModelId, prepared.CanonicalModel, string.Join(',', work.Row.RequiredCapabilities),
-                demand.InputBytes, attempt.Status, response.StatusCode, (attempt.StartedAt - submission.AcceptedAt).TotalMilliseconds,
-                preparationDuration.TotalMilliseconds, attempt.InferenceDuration?.TotalMilliseconds, firstTokenDuration?.TotalMilliseconds,
+                demand.InputBytes, attempt.Status, response.StatusCode, attempt.StartedAt - submission.AcceptedAt,
+                preparationDuration, attempt.InferenceDuration,
                 response.Usage?.PromptTokens, response.Usage?.CompletionTokens, response.Usage?.TotalTokens);
             work.Waiter?.Complete(response);
         }
@@ -418,8 +425,8 @@ public sealed class FleetDispatch(
         void LogDispatchCancellation(string stage, TimeSpan elapsed) =>
             logger.LogInformation(
                 "Dispatch {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
-                "was cancelled during {DispatchCancellationStage} after {DispatchStageMilliseconds} ms",
-                attempt.Id, submission.RequestId, submission.Id, scheduler.InstanceId, stage, elapsed.TotalMilliseconds);
+                "was cancelled during {DispatchCancellationStage} after {DispatchStageDuration}",
+                attempt.Id, submission.RequestId, submission.Id, scheduler.InstanceId, stage, elapsed);
     }
 
     private void ReleaseCapacity(DispatchCapacity.Lease lease)
@@ -445,9 +452,9 @@ public sealed class FleetDispatch(
         {
             logger.LogInformation(
                 "Deferred attempt {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} " +
-                "on {RouterInstanceId} before inference, with preparation {ModelPreparationMilliseconds} ms. Next attempt {NextAttemptAt}",
+                "on {RouterInstanceId} before inference, with preparation {ModelPreparationDuration}. Next attempt {NextAttemptAt}",
                 attempt.Id, work.Request.Submission.RequestId, attempt.SubmissionId, scheduler.InstanceId,
-                preparationDuration?.TotalMilliseconds, next);
+                preparationDuration, next);
             scheduler.Wake();
         }
     }
@@ -492,8 +499,8 @@ public sealed class FleetDispatch(
             {
                 logger.LogWarning(
                     "Dispatch storage failed for {StorageOperation} on router instance {RouterInstanceId}, " +
-                    "submission {SubmissionId}, dispatch {DispatchAttemptId} ({ErrorType}). Retrying storage in {StorageRetryMilliseconds} ms",
-                    name, scheduler.InstanceId, submissionId, attemptId, error.GetType().Name, RetryDelay.TotalMilliseconds);
+                    "submission {SubmissionId}, dispatch {DispatchAttemptId} ({ErrorType}). Retrying storage in {StorageRetryDelay}",
+                    name, scheduler.InstanceId, submissionId, attemptId, error.GetType().Name, RetryDelay);
                 await Task.Delay(RetryDelay, clock, cancellationToken);
             }
         }

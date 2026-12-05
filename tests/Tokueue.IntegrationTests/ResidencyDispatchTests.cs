@@ -67,9 +67,9 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             .Should().Be(2L);
         var durations = logs.Entries.Where(entry => entry.ContainsKey("DispatchOutcome")).ToArray();
         durations.Should().HaveCount(2);
-        durations.Should().OnlyContain(entry => entry["ModelPreparationMilliseconds"] is double);
-        var load = logs.Entries.Single(entry => entry.ContainsKey("LoadMilliseconds"));
-        load["LoadMilliseconds"].Should().BeOfType<double>();
+        durations.Should().OnlyContain(entry => entry["ModelPreparationDuration"] is TimeSpan);
+        var load = logs.Entries.Single(entry => entry.ContainsKey("LoadDuration"));
+        load["LoadDuration"].Should().BeOfType<TimeSpan>();
         var initiator = durations.Single(entry => Equals(entry["DispatchAttemptId"], load["DispatchAttemptId"]));
         load["RequestId"].Should().Be(initiator["RequestId"]);
         load["SubmissionId"].Should().Be(initiator["SubmissionId"]);
@@ -216,12 +216,12 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             WHERE a."ModelId" = 'beta' AND a."Status" = 'Deferred' AND a."CompletedAt" IS NOT NULL
                 AND a."InferenceDuration" IS NULL AND s."Status" = 'Succeeded'
             """, token)).Should().Be(1L);
-        var unload = logs.Entries.Single(entry => entry.ContainsKey("UnloadMilliseconds"));
+        var unload = logs.Entries.Single(entry => entry.ContainsKey("UnloadDuration"));
         var betaDispatch = logs.Require("DispatchOutcome", "RequestId", Guid.Parse(beta.Headers.GetValues("X-Request-Id").Single()));
         unload["DispatchAttemptId"].Should().Be(betaDispatch["DispatchAttemptId"]);
-        unload["UnloadMilliseconds"].Should().BeOfType<double>();
+        unload["UnloadDuration"].Should().BeOfType<TimeSpan>();
         logs.Entries.Should().Contain(entry => entry.ContainsKey("NextAttemptAt") &&
-            entry.ContainsKey("ModelPreparationMilliseconds") && entry["ModelPreparationMilliseconds"] is double);
+            entry.ContainsKey("ModelPreparationDuration") && entry["ModelPreparationDuration"] is TimeSpan);
     }
 
     [Theory]

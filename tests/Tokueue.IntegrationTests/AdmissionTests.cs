@@ -292,8 +292,8 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         using var durable = await SubmitAsync(client);
         durable.StatusCode.Should().Be(HttpStatusCode.Created);
         var acceptedRequest = Guid.Parse(durable.Headers.GetValues("X-Request-Id").Single());
-        await Observe(() => Task.FromResult(logs.Has("CallerMilliseconds", "RequestId", acceptedRequest)));
-        logs.Require("CallerMilliseconds", "RequestId", acceptedRequest)["HttpOutcome"].Should().Be("accepted");
+        await Observe(() => Task.FromResult(logs.Has("CallerDuration", "RequestId", acceptedRequest)));
+        logs.Require("CallerDuration", "RequestId", acceptedRequest)["HttpOutcome"].Should().Be("accepted");
 
         await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
         DateTime firstDisconnectedBefore;

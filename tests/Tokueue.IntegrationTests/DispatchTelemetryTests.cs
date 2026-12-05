@@ -51,7 +51,7 @@ public sealed partial class DispatchTests
         Guid asyncSubmission;
         Guid dispatchRouter;
         Guid deliveryId;
-        double inferenceDuration;
+        TimeSpan inferenceDuration;
         await using (var original = Start(backend, callbackDestination: destination).WithWebHostBuilder(host =>
             host.ConfigureLogging(logging => logging.AddProvider(logs))))
         {
@@ -59,18 +59,21 @@ public sealed partial class DispatchTests
             using var sync = await Complete(client, body: body, cancellationToken: TestCancellation);
             sync.StatusCode.Should().Be(HttpStatusCode.OK);
             var requestId = Guid.Parse(sync.Headers.GetValues("X-Request-Id").Single());
-            var admission = logs.Require("AdmissionMilliseconds", "RequestId", requestId);
-            var caller = logs.Require("CallerMilliseconds", "RequestId", requestId);
-            var ranking = logs.Require("RankingMilliseconds", "RequestId", requestId);
+            var admission = logs.Require("AdmissionDuration", "RequestId", requestId);
+            var caller = logs.Require("CallerDuration", "RequestId", requestId);
+            var ranking = logs.Require("ScanRankingDuration", "RequestId", requestId);
             var inference = logs.Require("DispatchOutcome", "RequestId", requestId);
             caller["SubmissionId"].Should().Be(admission["SubmissionId"]);
             caller["Endpoint"].Should().Be("/v1/chat/completions");
             caller["HttpOutcome"].Should().Be("succeeded");
             caller["HttpStatusCode"].Should().Be(200);
-            ((double)caller["CallerMilliseconds"]!).Should().BeGreaterThanOrEqualTo((double)admission["AdmissionMilliseconds"]!);
+            ((TimeSpan)caller["CallerDuration"]!).Should().BeGreaterThanOrEqualTo((TimeSpan)admission["AdmissionDuration"]!);
             ranking["SubmissionId"].Should().Be(admission["SubmissionId"]);
             ranking["DispatchAttemptId"].Should().Be(inference["DispatchAttemptId"]);
-            ranking["AllocationMilliseconds"].Should().BeOfType<double>();
+            ranking["ScanRankingDuration"].Should().BeOfType<TimeSpan>();
+            ranking["ScanAllocationDuration"].Should().BeOfType<TimeSpan>();
+            ranking["QueueAge"].Should().BeOfType<TimeSpan>();
+            inference["QueueWaitDuration"].Should().BeOfType<TimeSpan>();
             inference["SubmissionId"].Should().Be(admission["SubmissionId"]);
             inference["RouterInstanceId"].Should().Be(admission["RouterInstanceId"]);
             inference["AcceptingRouterInstanceId"].Should().Be(admission["RouterInstanceId"]);
@@ -81,15 +84,15 @@ public sealed partial class DispatchTests
             inference["PromptTokens"].Should().Be(3L);
             inference["CompletionTokens"].Should().Be(2L);
             inference["TotalTokens"].Should().Be(5L);
-            inference["FirstTokenMilliseconds"].Should().BeNull();
-            inference["ModelPreparationMilliseconds"].Should().BeOfType<double>();
+            logs.Has("FirstOutputLatency", "RequestId", requestId).Should().BeFalse();
+            inference["ModelPreparationDuration"].Should().BeOfType<TimeSpan>();
 
             using var accepted = await Complete(client, asynchronous: true, callbackDestination: destination,
                 body: body, cancellationToken: TestCancellation);
             asyncRequest = Guid.Parse(accepted.Headers.GetValues("X-Request-Id").Single());
             asyncSubmission = await ReadSubmissionId(accepted);
-            var asyncCaller = logs.Require("CallerMilliseconds", "RequestId", asyncRequest);
-            var asyncAdmission = logs.Require("AdmissionMilliseconds", "RequestId", asyncRequest);
+            var asyncCaller = logs.Require("CallerDuration", "RequestId", asyncRequest);
+            var asyncAdmission = logs.Require("AdmissionDuration", "RequestId", asyncRequest);
             asyncCaller["HttpStatusCode"].Should().Be(201);
             asyncCaller["HttpOutcome"].Should().Be("accepted");
             asyncCaller["SubmissionId"].Should().Be(asyncSubmission);
@@ -97,7 +100,7 @@ public sealed partial class DispatchTests
             deliveryId = (Guid)asyncAdmission["DeliveryId"]!;
             await Observe(() => Task.FromResult(logs.Has("DispatchOutcome", "RequestId", asyncRequest)));
             var completed = logs.Require("DispatchOutcome", "RequestId", asyncRequest);
-            inferenceDuration = (double)completed["InferenceMilliseconds"]!;
+            inferenceDuration = (TimeSpan)completed["InferenceDuration"]!;
             completed["SubmissionId"].Should().Be(asyncSubmission);
             completed["RouterInstanceId"].Should().Be(dispatchRouter);
             Volatile.Read(ref received).Should().Be(0);
@@ -109,11 +112,11 @@ public sealed partial class DispatchTests
         try
         {
             await entered.Task.WaitAsync(Deadline, TestCancellation);
-            logs.Has("CallbackSendMilliseconds", "DeliveryId", deliveryId).Should().BeFalse();
+            logs.Has("CallbackSendDuration", "DeliveryId", deliveryId).Should().BeFalse();
             await Task.Delay(TimeSpan.FromMilliseconds(120), TestCancellation);
             release.TrySetResult();
-            await Observe(() => Task.FromResult(logs.Has("CallbackSendMilliseconds", "AttemptNumber", 2)));
-            var attempts = logs.Entries.Where(entry => entry.ContainsKey("CallbackSendMilliseconds") &&
+            await Observe(() => Task.FromResult(logs.Has("CallbackSendDuration", "AttemptNumber", 2)));
+            var attempts = logs.Entries.Where(entry => entry.ContainsKey("CallbackSendDuration") &&
                 Equals(entry["DeliveryId"], deliveryId)).ToArray();
             attempts.Should().HaveCount(2);
             var first = attempts[0];
@@ -127,15 +130,15 @@ public sealed partial class DispatchTests
             }
             first["RouterInstanceId"].Should().Be(second["RouterInstanceId"]);
             first["HttpStatus"].Should().Be(429);
-            ((double)first["CallbackSendMilliseconds"]!).Should().BeGreaterThanOrEqualTo(120);
-            first["BackoffMilliseconds"].Should().Be(1000d);
+            ((TimeSpan)first["CallbackSendDuration"]!).Should().BeGreaterThanOrEqualTo(TimeSpan.FromMilliseconds(120));
+            first["BackoffDuration"].Should().Be(TimeSpan.FromSeconds(1));
             second["HttpStatus"].Should().Be(204);
-            second["BackoffMilliseconds"].Should().BeNull();
+            second["BackoffDuration"].Should().BeNull();
             second["CallbackOutcome"].Should().Be(DeliveryStatus.Delivered);
-            logs.Require("DispatchOutcome", "RequestId", asyncRequest)["InferenceMilliseconds"].Should().Be(inferenceDuration);
+            logs.Require("DispatchOutcome", "RequestId", asyncRequest)["InferenceDuration"].Should().Be(inferenceDuration);
             (await Scalar<TimeSpan>(
                 """SELECT "InferenceDuration" FROM "DispatchAttempts" WHERE "SubmissionId" = @id """, id: asyncSubmission))
-                .TotalMilliseconds.Should().BeApproximately(inferenceDuration, 0.001d);
+                .Should().BeCloseTo(inferenceDuration, TimeSpan.FromMicroseconds(1));
             backend.CallCount.Should().Be(2);
             logs.Entries.SelectMany(entry => entry.Values.OfType<string>()).Should().NotContain(value =>
                 value.Contains(privatePrompt) || value.Contains(privateResponse) || value.Contains(Key) ||
@@ -157,12 +160,12 @@ public sealed partial class DispatchTests
         using var reply = await Complete(client, key: "unknown", cancellationToken: TestCancellation);
         reply.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
         var requestId = Guid.Parse(reply.Headers.GetValues("X-Request-Id").Single());
-        var caller = logs.Require("CallerMilliseconds", "RequestId", requestId);
+        var caller = logs.Require("CallerDuration", "RequestId", requestId);
         caller["HttpStatusCode"].Should().Be(401);
         caller["HttpOutcome"].Should().Be("rejected");
         caller["SubmissionId"].Should().BeNull();
-        caller["CallerMilliseconds"].Should().BeOfType<double>();
-        logs.Has("AdmissionMilliseconds", "RequestId", requestId).Should().BeFalse();
+        caller["CallerDuration"].Should().BeOfType<TimeSpan>();
+        logs.Has("AdmissionDuration", "RequestId", requestId).Should().BeFalse();
     }
 
     [Fact]
@@ -193,12 +196,12 @@ public sealed partial class DispatchTests
         call.Query.Should().Contain(privateUpstream);
         var requestId = Guid.Parse(completed.Headers.GetValues("X-Request-Id").Single());
         var missingId = Guid.Parse(missing.Headers.GetValues("X-Request-Id").Single());
-        await Observe(() => Task.FromResult(logs.Has("CallerMilliseconds", "RequestId", requestId)));
+        await Observe(() => Task.FromResult(logs.Has("CallerDuration", "RequestId", requestId)));
         logs.Messages.Concat(logs.Entries.SelectMany(entry => entry.Values.Select(value => value?.ToString() ?? "")))
             .Should().NotContain(message =>
                 message.Contains(privateQuery) || message.Contains(privatePath) || message.Contains(privateUpstream));
-        logs.Has("CallerMilliseconds", "RequestId", missingId).Should().BeFalse();
-        logs.Require("CallerMilliseconds", "RequestId", requestId)["Endpoint"].Should().Be("/v1/chat/completions");
+        logs.Has("CallerDuration", "RequestId", missingId).Should().BeFalse();
+        logs.Require("CallerDuration", "RequestId", requestId)["Endpoint"].Should().Be("/v1/chat/completions");
         var forwarded = logs.Require("ForwardedPayloadBytes", "RequestId", requestId);
         forwarded["ForwardedPayloadBytes"].Should().Be((long)Encoding.UTF8.GetByteCount(call.Body));
         forwarded["BackendEndpoint"].Should().Be("/v1/chat/completions");

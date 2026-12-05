@@ -91,7 +91,7 @@ An error before the stream opens uses the regular HTTP status and JSON error env
 
 After the backend reports completion, the router emits one terminal usage chunk when token counts are available. For llama.cpp output with usage after each finished choice, it counts shared prompt tokens once and sums completion tokens across choices. Ambiguous usage sequences are omitted.
 
-PostgreSQL records successful streams as a bounded summary with `object: "chat.completion.stream"`, the emitted `chunk_count`, and the same token `usage` when available. The generated chunks go to the connected client. The dispatch log includes `FirstTokenMilliseconds` from the start of the backend call to the first nonempty generated delta, such as text or tool-call output.
+PostgreSQL records successful streams as a bounded summary with `object: "chat.completion.stream"`, the emitted `chunk_count`, and the same token `usage` when available. The generated chunks go to the connected client. Tokueue logs `FirstOutputLatency` once per attempt, from backend call start to the first meaningful generated delta. It emits the event as soon as the delta arrives, so it remains available if the client disconnects before the stream completes.
 
 ### Execution and recovery
 
@@ -136,7 +136,7 @@ Use `X-Tokueue-Delivery-Id` as the receiver's deduplication key and acknowledge 
 
 Start with the response's `X-Request-Id`. Admission logs associate it with the submission, accepting router instance and callback delivery ID, when present. Dispatch logs add the attempt ID, executing router instance, requested alias, resolved node and model, capabilities, outcome and token counts reported by the backend. Callback logs carry the same request, submission and delivery IDs across attempts and restarts. The sending router and callback attempt number identify each POST.
 
-The request log measures total caller time through the response, including queueing and streaming writes. Its `HttpOutcome` records disconnects, shutdowns and stream failures independently of the HTTP status. Admission, queue wait, candidate ranking, allocation, model preparation, backend inference and first generated output have separate measurements. Callback send time measures the HTTP attempt, while storage retry delays and the backoff for another POST are logged separately.
+The request log measures total caller time through the response, including queueing and streaming writes. Its `HttpOutcome` records disconnects, shutdowns and stream failures independently of the HTTP status. Admission, queue wait, candidate ranking, allocation, model preparation, backend inference and first generated output have separate measurements. `ScanRankingDuration` and `ScanAllocationDuration` measure ranking and allocation across all candidates in a scan. Selections made in that scan share those durations. Structured durations are `TimeSpan` values. The JSON console represents them as strings such as `"00:00:00.1250000"`. Callback send time measures the HTTP attempt, while storage retry delays and the backoff for another POST are logged separately.
 
 `InboundPayloadBytes` measures the admitted UTF-8 JSON object. `ForwardedPayloadBytes` is the content length sent to the backend after option filtering and model translation. The backend send and residency operation logs use structured dispatch scopes. A shared load carries the scope of the attempt that started it, while each waiting attempt reports its own model preparation time. Enable JSON console scopes to include these fields when tracing a request.
 

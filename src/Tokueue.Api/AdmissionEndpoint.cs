@@ -125,10 +125,10 @@ internal sealed class AdmissionEndpoint
 
             dispatch.Logger.LogInformation(
                 "Admitted {Mode} {Endpoint} request {RequestId} as submission {SubmissionId}, delivery {DeliveryId}, " +
-                "on {RouterInstanceId} for {ModelGroup} with capabilities {RequiredCapabilities} and {InboundPayloadBytes} bytes in {AdmissionMilliseconds} ms",
+                "on {RouterInstanceId} for {ModelGroup} with capabilities {RequiredCapabilities} and {InboundPayloadBytes} bytes in {AdmissionDuration}",
                 submission.Mode, "/v1/chat/completions", submission.RequestId, submission.Id, callback?.Id,
                 dispatch.InstanceId, submission.ModelGroup, string.Join(',', submission.RequiredCapabilities),
-                demand.InputBytes, dispatch.Clock.GetElapsedTime(started).TotalMilliseconds);
+                demand.InputBytes, dispatch.Clock.GetElapsedTime(started));
         }
         catch
         {

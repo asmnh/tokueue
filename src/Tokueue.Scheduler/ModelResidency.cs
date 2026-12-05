@@ -198,8 +198,8 @@ public sealed class ModelResidency(
         node.BeginChange(new(model.Id, ChangeKind.Load, model.Residency));
         var result = await machine.LoadModelAsync(target.BaseUrl, model.Id, token);
         logger.LogInformation(
-            "Model load request for node {NodeId} model {ModelId} returned {ManagementStatus} in {ManagementMilliseconds} ms",
-            target.NodeId, target.ModelId, result, clock.GetElapsedTime(started).TotalMilliseconds);
+            "Model load request for node {NodeId} model {ModelId} returned {ManagementStatus} in {ManagementDuration}",
+            target.NodeId, target.ModelId, result, clock.GetElapsedTime(started));
         if (result is MachineOperationResult.Unsupported or MachineOperationResult.Rejected or MachineOperationResult.DownloadPolicyDenied)
         {
             node.PendingChange = null;
@@ -247,8 +247,8 @@ public sealed class ModelResidency(
         node.BeginChange(new(model, ChangeKind.Unload, MachineResidency.Unknown));
         var result = await machine.UnloadModelAsync(target.BaseUrl, model, token);
         logger.LogInformation(
-            "Model unload request on node {NodeId} backend model {BackendModel} returned {ManagementStatus} in {ManagementMilliseconds} ms",
-            target.NodeId, model, result, clock.GetElapsedTime(started).TotalMilliseconds);
+            "Model unload request on node {NodeId} backend model {BackendModel} returned {ManagementStatus} in {ManagementDuration}",
+            target.NodeId, model, result, clock.GetElapsedTime(started));
         if (result != MachineOperationResult.Accepted)
         {
             if (result != MachineOperationResult.Unavailable)
@@ -265,8 +265,8 @@ public sealed class ModelResidency(
                 (FindModel(observation, model) is not { } occupant || !OccupiesInstance(occupant)))
             {
                 node.PendingChange = null;
-                logger.LogInformation("Model unload verified on node {NodeId} backend model {BackendModel} in {UnloadMilliseconds} ms",
-                    target.NodeId, model, clock.GetElapsedTime(started).TotalMilliseconds);
+                logger.LogInformation("Model unload verified on node {NodeId} backend model {BackendModel} in {UnloadDuration}",
+                    target.NodeId, model, clock.GetElapsedTime(started));
                 return observation;
             }
             await Task.Delay(options.PollInterval, clock, token);
@@ -287,8 +287,8 @@ public sealed class ModelResidency(
                     node.PendingChange = null;
                     var elapsed = clock.GetElapsedTime(start);
                     node.RecordLoadTime(ready, clock.GetTimestamp(), elapsed);
-                    logger.LogInformation("Model load verified on node {NodeId} model {ModelId} in {LoadMilliseconds} ms",
-                        target.NodeId, target.ModelId, elapsed.TotalMilliseconds);
+                    logger.LogInformation("Model load verified on node {NodeId} model {ModelId} in {LoadDuration}",
+                        target.NodeId, target.ModelId, elapsed);
                 }
                 return ReadyToLease(ready, observed);
             }

@@ -1069,7 +1069,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
 
             var explained = logs.Fields.Single(fields => fields.Any(field => field.Key == "CacheHit" && field.Value is true));
             explained.Select(field => field.Key).Should().Contain(
-                ["RoutingScore", "QueueAgeSeconds", "UrgencyBoost", "PreferredModel", "CacheHit",
+                ["RoutingScore", "QueueAge", "UrgencyBoost", "PreferredModel", "CacheHit",
                  "IsResident", "LoadCost", "AvailableSlots", "MemoryPressure"]);
             explained.Should().NotContain(field => Equals(field.Value, "shared-prefill") || Equals(field.Value, "different-source"));
         }
@@ -1852,7 +1852,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         {
             Messages.Enqueue(formatter(state, exception));
             if (state is IReadOnlyList<KeyValuePair<string, object?>> fields &&
-                fields.Any(field => field.Key is "RoutingScore" or "FirstTokenMilliseconds"))
+                fields.Any(field => field.Key == "RoutingScore"))
             {
                 Fields.Enqueue(fields.ToArray());
             }

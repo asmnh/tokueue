@@ -52,10 +52,10 @@ internal sealed class HttpTelemetry
                 trace.Outcome ?? OutcomeForStatus(context.Response.StatusCode);
             logger.LogInformation(
                 "HTTP {Endpoint} request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
-                "ended as {HttpOutcome} with status {HttpStatusCode} in {CallerMilliseconds} ms",
+                "ended as {HttpOutcome} with status {HttpStatusCode} in {CallerDuration}",
                 endpoint, requestId, trace.SubmissionId, instanceId, outcome,
                 statusCode,
-                clock.GetElapsedTime(started).TotalMilliseconds);
+                clock.GetElapsedTime(started));
         }
     }
 
