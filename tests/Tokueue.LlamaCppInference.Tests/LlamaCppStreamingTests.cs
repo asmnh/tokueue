@@ -66,7 +66,7 @@ public sealed class LlamaCppStreamingTests
         chunks.Select(chunk => chunk.HasOutput).Should().Equal(false, true, false, false);
         chunks.Select(chunk => chunk.Body).Should().Equal(Chunk(Role), Chunk(Content), Chunk(Stop), UsageChunk(Usage));
         outcome.Should().Be(new InferenceResponse(200,
-            """{"object":"chat.completion.stream","chunk_count":4,"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}"""));
+            """{"object":"chat.completion.stream","chunk_count":4,"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}""") { Usage = new InferenceUsage(10, 2, 12) });
         source.Disposed.Should().BeTrue();
     }
 
@@ -108,7 +108,7 @@ public sealed class LlamaCppStreamingTests
 
         var expectedUsage = TokenCounts(33, 3 + lastCompletion, total);
         result.Should().Be(new InferenceResponse(200,
-            $$$"""{"object":"chat.completion.stream","chunk_count":3,"usage":{{{expectedUsage}}}}"""));
+            $$$"""{"object":"chat.completion.stream","chunk_count":3,"usage":{{{expectedUsage}}}}""") { Usage = new InferenceUsage(33, 3 + lastCompletion, total) });
         chunks.Take(2).Select(chunk => chunk.Body).Should().Equal(Chunk(Stop), Chunk(ChoiceAt(Stop, 1)));
         chunks.Count.Should().Be(3);
         chunks.Last().HasOutput.Should().BeFalse();
@@ -127,7 +127,7 @@ public sealed class LlamaCppStreamingTests
         var (result, chunks) = await Complete(http, Request with { Body = """{"messages":[],"n":2}""" });
 
         result.Should().Be(new InferenceResponse(200,
-            """{"object":"chat.completion.stream","chunk_count":2,"usage":{"prompt_tokens":33,"completion_tokens":7,"total_tokens":40}}"""));
+            """{"object":"chat.completion.stream","chunk_count":2,"usage":{"prompt_tokens":33,"completion_tokens":7,"total_tokens":40}}""") { Usage = new InferenceUsage(33, 7, 40) });
         chunks.Last().Body.Should().Be(usageChunk);
     }
 

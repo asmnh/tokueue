@@ -1460,7 +1460,9 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         backend.CallCount.Should().Be(1);
     }
 
-    private WebApplicationFactory<Program> Start(FakeBackend backend, IInterceptor? interceptor = null) =>
+    private WebApplicationFactory<Program> Start(
+        FakeBackend backend, IInterceptor? interceptor = null, string callbackDestination = "https://callbacks.example",
+        bool deliverCallbacks = false) =>
         new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
             // The deferred host can start before WebApplicationFactory configures the bound port.
@@ -1472,13 +1474,16 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
                 {
                     ["Routing:Nodes:local:BaseUrl"] = backend.Address,
                     ["Routing:Models:local:BackendModel"] = "backend-model",
-                    ["Callbacks:Destinations:integration:Url"] = "https://callbacks.example",
+                    ["Callbacks:Destinations:integration:Url"] = callbackDestination,
                     ["Callbacks:Destinations:integration:Addresses"] = "127.0.0.1"
                 }));
 
             builder.ConfigureServices(services =>
             {
-                services.Remove(services.Single(service => service.ImplementationType == typeof(Tokueue.Api.CallbackDeliveryWorker)));
+                if (!deliverCallbacks)
+                {
+                    services.Remove(services.Single(service => service.ImplementationType == typeof(Tokueue.Api.CallbackDeliveryWorker)));
+                }
                 if (interceptor is not null)
                 {
                     services.ConfigureDbContext<TokueueDbContext>(options => options.AddInterceptors(interceptor));
@@ -1489,7 +1494,8 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     private static async Task<HttpResponseMessage> Complete(
         HttpClient client, string source = "integration", bool asynchronous = false,
         CancellationToken cancellationToken = default, string body = Body, string? expectedLatency = null,
-        string key = Key, bool oneShot = false, HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
+        string key = Key, bool oneShot = false, HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead,
+        string callbackDestination = "https://callbacks.example")
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, TestCancellation);
         deadline.CancelAfter(Deadline);
@@ -1510,7 +1516,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         if (asynchronous)
         {
             request.Headers.Add("X-Async", "true");
-            request.Headers.Add("X-CallbackUrl", "https://callbacks.example");
+            request.Headers.Add("X-CallbackUrl", callbackDestination);
         }
         return await client.SendAsync(request, completion, deadline.Token);
     }

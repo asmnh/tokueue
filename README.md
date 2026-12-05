@@ -132,6 +132,21 @@ Use `X-Tokueue-Delivery-Id` as the receiver's deduplication key and acknowledge 
 
 `"CallbackDeliveries"` retains the last failure, attempt count, last attempt time, next due time and terminal completion time. Each attempt is logged with its submission and delivery IDs and result. Operators can use those IDs to inspect retries even after a later attempt succeeds.
 
+## Request and dispatch telemetry
+
+Start with the response's `X-Request-Id`. Admission logs associate it with the submission, accepting router instance and callback delivery ID, when present. Dispatch logs add the attempt ID, executing router instance, requested alias, resolved node and model, capabilities, outcome and token counts reported by the backend. Callback logs carry the same request, submission and delivery IDs across attempts and restarts. The sending router and callback attempt number identify each POST.
+
+The request log measures total caller time through the response, including queueing and streaming writes. Its `HttpOutcome` records disconnects, shutdowns and stream failures independently of the HTTP status. Admission, queue wait, candidate ranking, allocation, model preparation, backend inference and first generated output have separate measurements. Callback send time measures the HTTP attempt, while storage retry delays and the backoff for another POST are logged separately.
+
+`InboundPayloadBytes` measures the admitted UTF-8 JSON object. `ForwardedPayloadBytes` is the content length sent to the backend after option filtering and model translation. The backend send and residency operation logs use structured dispatch scopes. A shared load carries the scope of the attempt that started it, while each waiting attempt reports its own model preparation time. Enable JSON console scopes to include these fields when tracing a request.
+
+```sh
+export Logging__Console__FormatterName=json
+export Logging__Console__FormatterOptions__IncludeScopes=true
+```
+
+Routine telemetry uses known API routes and operation names. It excludes credentials, raw prompt and response text, cache keys, recipient URLs, and request or backend query strings.
+
 ## Submission retention
 
 Retention is disabled by default. When enabled, the worker purges one batch per interval, starting after the first interval. It selects the oldest eligible submissions first, ordered by execution completion time and then ID. Each batch removes its submission rows, stored request and response data, dispatch attempts, and callback delivery records in one PostgreSQL statement. A storage error is retried at the next interval.

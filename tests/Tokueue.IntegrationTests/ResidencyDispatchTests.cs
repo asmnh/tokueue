@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using Tokueue.InferenceClient;
 using Tokueue.Scheduler;
@@ -32,7 +33,9 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             ReleaseLoad = releaseLoad,
             ReleaseInference = releaseInference
         };
-        await using var api = Start(connectionString, backend, maxSlots: 2, shareAlias: true);
+        using var logs = new TraceLogs();
+        await using var api = Start(connectionString, backend, maxSlots: 2, shareAlias: true).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         using var client = CreateClient(api);
         var first = Complete(client, "default", token);
         var second = Complete(client, "alias", token);
@@ -62,6 +65,15 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         backend.Controls.Should().BeEquivalentTo(["load:alpha", "infer:alpha", "infer:alpha"]);
         (await CountAsync(connectionString, """SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Succeeded' """, token))
             .Should().Be(2L);
+        var durations = logs.Entries.Where(entry => entry.ContainsKey("DispatchOutcome")).ToArray();
+        durations.Should().HaveCount(2);
+        durations.Should().OnlyContain(entry => entry["ModelPreparationMilliseconds"] is double);
+        var load = logs.Entries.Single(entry => entry.ContainsKey("LoadMilliseconds"));
+        load["LoadMilliseconds"].Should().BeOfType<double>();
+        var initiator = durations.Single(entry => Equals(entry["DispatchAttemptId"], load["DispatchAttemptId"]));
+        load["RequestId"].Should().Be(initiator["RequestId"]);
+        load["SubmissionId"].Should().Be(initiator["SubmissionId"]);
+        load["RouterInstanceId"].Should().Be(initiator["RouterInstanceId"]);
     }
 
     [Fact]
@@ -186,7 +198,9 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         var token = limit.Token;
         var connectionString = await postgres.CreateDatabaseAsync(token);
         var backend = new RouterBackend(connectionString);
-        await using var api = Start(connectionString, backend);
+        using var logs = new TraceLogs();
+        await using var api = Start(connectionString, backend).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         using var client = CreateClient(api);
 
         using var alpha = await Complete(client, "default", token);
@@ -202,6 +216,12 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             WHERE a."ModelId" = 'beta' AND a."Status" = 'Deferred' AND a."CompletedAt" IS NOT NULL
                 AND a."InferenceDuration" IS NULL AND s."Status" = 'Succeeded'
             """, token)).Should().Be(1L);
+        var unload = logs.Entries.Single(entry => entry.ContainsKey("UnloadMilliseconds"));
+        var betaDispatch = logs.Require("DispatchOutcome", "RequestId", Guid.Parse(beta.Headers.GetValues("X-Request-Id").Single()));
+        unload["DispatchAttemptId"].Should().Be(betaDispatch["DispatchAttemptId"]);
+        unload["UnloadMilliseconds"].Should().BeOfType<double>();
+        logs.Entries.Should().Contain(entry => entry.ContainsKey("NextAttemptAt") &&
+            entry.ContainsKey("ModelPreparationMilliseconds") && entry["ModelPreparationMilliseconds"] is double);
     }
 
     [Theory]

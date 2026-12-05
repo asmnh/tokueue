@@ -272,7 +272,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
     [Fact]
     public async Task Disconnects_during_an_outage_finish_the_HTTP_requests_and_reconcile_after_Postgres_recovers()
     {
-        using var logs = new CapturedLogs();
+        using var logs = new TraceLogs();
         await using var api = Start().WithWebHostBuilder(builder =>
             builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         using var client = api.CreateClient();
@@ -291,8 +291,9 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Synchronous' AND "Status" = 'Queued' """, 3);
         using var durable = await SubmitAsync(client);
         durable.StatusCode.Should().Be(HttpStatusCode.Created);
-        await Observe(() => Task.FromResult(
-            logs.Messages.Any(message => message.Contains("Request finished", StringComparison.Ordinal))));
+        var acceptedRequest = Guid.Parse(durable.Headers.GetValues("X-Request-Id").Single());
+        await Observe(() => Task.FromResult(logs.Has("CallerMilliseconds", "RequestId", acceptedRequest)));
+        logs.Require("CallerMilliseconds", "RequestId", acceptedRequest)["HttpOutcome"].Should().Be("accepted");
 
         await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
         DateTime firstDisconnectedBefore;
@@ -308,7 +309,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             await disconnectSecond.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => secondResponse);
             await Observe(() => Task.FromResult(
-                logs.Messages.Count(message => message.Contains("Request finished", StringComparison.Ordinal)) >= 3));
+                logs.Entries.Count(entry => Equals(entry.GetValueOrDefault("HttpOutcome"), "disconnected")) == 2));
             recoveredAfter = DateTime.UtcNow;
         }
         finally

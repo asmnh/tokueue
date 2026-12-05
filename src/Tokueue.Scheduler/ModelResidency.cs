@@ -197,8 +197,9 @@ public sealed class ModelResidency(
         var started = clock.GetTimestamp();
         node.BeginChange(new(model.Id, ChangeKind.Load, model.Residency));
         var result = await machine.LoadModelAsync(target.BaseUrl, model.Id, token);
-        logger.LogInformation("Model load request for node {NodeId} model {ModelId} returned {ManagementStatus}",
-            target.NodeId, target.ModelId, result);
+        logger.LogInformation(
+            "Model load request for node {NodeId} model {ModelId} returned {ManagementStatus} in {ManagementMilliseconds} ms",
+            target.NodeId, target.ModelId, result, clock.GetElapsedTime(started).TotalMilliseconds);
         if (result is MachineOperationResult.Unsupported or MachineOperationResult.Rejected or MachineOperationResult.DownloadPolicyDenied)
         {
             node.PendingChange = null;
@@ -245,8 +246,9 @@ public sealed class ModelResidency(
         var started = clock.GetTimestamp();
         node.BeginChange(new(model, ChangeKind.Unload, MachineResidency.Unknown));
         var result = await machine.UnloadModelAsync(target.BaseUrl, model, token);
-        logger.LogInformation("Model unload request on node {NodeId} backend model {BackendModel} returned {ManagementStatus}",
-            target.NodeId, model, result);
+        logger.LogInformation(
+            "Model unload request on node {NodeId} backend model {BackendModel} returned {ManagementStatus} in {ManagementMilliseconds} ms",
+            target.NodeId, model, result, clock.GetElapsedTime(started).TotalMilliseconds);
         if (result != MachineOperationResult.Accepted)
         {
             if (result != MachineOperationResult.Unavailable)

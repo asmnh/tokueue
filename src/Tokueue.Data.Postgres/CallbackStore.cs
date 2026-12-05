@@ -3,7 +3,8 @@ using Tokueue.Core;
 
 namespace Tokueue.Data.Postgres;
 
-public sealed record DueCallback(Guid Id, Guid SubmissionId, string Destination, string Body, int AttemptCount);
+public sealed record DueCallback(
+    Guid Id, Guid SubmissionId, string Destination, string Body, int AttemptCount, Guid RequestId, Guid AcceptingInstanceId);
 
 public sealed record CallbackDeliveryUpdate(
     DeliveryStatus Status, DateTimeOffset? NextAttemptAt, DateTimeOffset? CompletedAt, string? Error);
@@ -30,7 +31,7 @@ public sealed class CallbackStore(IDbContextFactory<TokueueDbContext> factory) :
                         (submission.Status == ExecutionStatus.Succeeded || submission.Status == ExecutionStatus.Failed)
                   orderby delivery.NextAttemptAt ?? submission.CompletedAt ?? submission.AcceptedAt, delivery.Id
                   select new DueCallback(delivery.Id, delivery.SubmissionId, delivery.Destination,
-                      submission.Outcome!, delivery.AttemptCount);
+                      submission.Outcome!, delivery.AttemptCount, submission.RequestId, submission.AcceptingInstanceId);
         return await due.FirstOrDefaultAsync(cancellationToken);
     }
 

@@ -252,8 +252,10 @@ public sealed partial class LlamaCppClient
             var usageChunk = usageJson is null ? null : new InferenceStreamChunk(usageJson, HasOutput: false);
             var count = usageChunk is null ? chunkCount : chunkCount + 1;
             return (new InferenceResponse(200, JsonSerializer.Serialize(
-                new { @object = "chat.completion.stream", chunk_count = count, usage = counters }, StreamSummaryOptions)),
-                usageChunk);
+                new { @object = "chat.completion.stream", chunk_count = count, usage = counters }, StreamSummaryOptions))
+                {
+                    Usage = counters is { } known ? new InferenceUsage(known.PromptTokens, known.CompletionTokens, known.TotalTokens) : null
+                }, usageChunk);
         }
 
         private static bool IsFinishReason(JsonElement finish) =>

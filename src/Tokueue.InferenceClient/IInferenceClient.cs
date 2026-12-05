@@ -20,8 +20,12 @@ public sealed record InferenceStreamChunk(string Body, bool HasOutput);
 
 public sealed record InferenceRequest(Uri BaseUrl, string Model, string Body, bool OneShot);
 
+public sealed record InferenceUsage(long? PromptTokens, long? CompletionTokens, long? TotalTokens);
+
 public sealed record InferenceResponse(int StatusCode, string Body)
 {
+    public InferenceUsage? Usage { get; init; }
+
     public bool IsSuccess => StatusCode is >= 200 and < 300;
 
     public static InferenceResponse Error(int statusCode, string code, string message, string? parameter = null) =>

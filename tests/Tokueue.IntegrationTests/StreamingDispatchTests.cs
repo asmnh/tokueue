@@ -94,6 +94,9 @@ public sealed partial class DispatchTests
             fields["RequestId"].Should().Be(Guid.Parse(response.Headers.GetValues("X-Request-Id").Single()));
             fields["SubmissionId"].Should().Be(await Scalar<Guid>("""SELECT "Id" FROM "Submissions" """));
             fields["DispatchAttemptId"].Should().Be(await Scalar<Guid>("""SELECT "Id" FROM "DispatchAttempts" """));
+            fields["PromptTokens"].Should().Be(3L);
+            fields["CompletionTokens"].Should().Be(2L);
+            fields["TotalTokens"].Should().Be(5L);
             var firstToken = (double)fields["FirstTokenMilliseconds"]!;
             firstToken.Should().BeGreaterThanOrEqualTo(0).And.BeLessThan((double)fields["InferenceMilliseconds"]!);
         }
@@ -127,7 +130,9 @@ public sealed partial class DispatchTests
             context.Response.ContentType = "application/json";
             await context.Response.WriteAsync(upstreamError, context.RequestAborted);
         });
-        await using var api = Start(backend);
+        using var logs = new TraceLogs();
+        await using var api = Start(backend).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         api.UseKestrel();
         using var client = api.CreateClient();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
@@ -160,6 +165,11 @@ public sealed partial class DispatchTests
                 AND s."Outcome"->'error'->>'code' = @outcome
             """, outcome: errorCode)).Should().Be(1);
         backend.CallCount.Should().Be(1);
+        var requestId = Guid.Parse(response.Headers.GetValues("X-Request-Id").Single());
+        await Observe(() => Task.FromResult(logs.Has("CallerMilliseconds", "RequestId", requestId)));
+        var caller = logs.Require("CallerMilliseconds", "RequestId", requestId);
+        caller["HttpOutcome"].Should().Be(afterOpen ? "stream_failed" : "rejected");
+        caller["HttpStatusCode"].Should().Be(afterOpen ? 200 : 422);
     }
 
     [Fact]
@@ -217,7 +227,9 @@ public sealed partial class DispatchTests
             await WriteFrameAsync(context, Chunk);
             await WaitForCancellation(context.RequestAborted);
         });
-        await using var api = Start(backend);
+        using var logs = new TraceLogs();
+        await using var api = Start(backend).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         api.UseKestrel();
         using var client = api.CreateClient();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
@@ -232,6 +244,10 @@ public sealed partial class DispatchTests
         (await reader.ReadLineAsync(deadline.Token)).Should().BeNull();
         await WaitForCancellation(call.Aborted);
         await api.DisposeAsync().AsTask().WaitAsync(deadline.Token);
+        var requestId = Guid.Parse(response.Headers.GetValues("X-Request-Id").Single());
+        var caller = logs.Require("CallerMilliseconds", "RequestId", requestId);
+        caller["HttpOutcome"].Should().Be("router_stopping");
+        caller["HttpStatusCode"].Should().Be(200);
         (await Scalar<long>(
             """
             SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
@@ -248,8 +264,9 @@ public sealed partial class DispatchTests
         await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
         var producer = new BlockedStreamProducer();
         using var broken = new BrokenStreamResponse(failure);
+        using var trace = new TraceLogs();
         await using var api = Start(backend).WithWebHostBuilder(builder =>
-            builder.ConfigureServices(services =>
+            builder.ConfigureLogging(logging => logging.AddProvider(trace)).ConfigureServices(services =>
             {
                 services.AddSingleton<IInferenceClient>(producer);
                 services.AddSingleton<IStartupFilter>(broken);
@@ -270,6 +287,8 @@ public sealed partial class DispatchTests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(deadline.Token));
             pending.IsCanceled.Should().BeTrue();
             await Assert.ThrowsAsync<HttpRequestException>(() => request);
+            await Observe(() => Task.FromResult(trace.Has("CallerMilliseconds", "HttpOutcome", "disconnected")));
+            trace.Require("CallerMilliseconds", "HttpOutcome", "disconnected")["HttpStatusCode"].Should().BeNull();
             await Observe("""
                 SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
                 WHERE s."Status" = 'Abandoned' AND a."Status" = 'Interrupted'

@@ -69,7 +69,23 @@ public sealed class LlamaCppClientTests
 
         var result = await new LlamaCppClient(http).CompleteChatAsync(request, TestContext.Current.CancellationToken);
 
-        result.Should().Be(new InferenceResponse(200, Completion));
+        result.Should().Be(new InferenceResponse(200, Completion) { Usage = new InferenceUsage(3, 1, 4) });
+    }
+
+    [Theory]
+    [InlineData("""{"prompt_tokens":0,"completion_tokens":"2","total_tokens":-1}""", 0L)]
+    [InlineData("""{"prompt_tokens":-1,"completion_tokens":2.5,"total_tokens":1e70}""", null)]
+    [InlineData("false", null)]
+    public async Task Reports_only_available_token_metrics_and_preserves_the_original_completion(string usage, long? prompt)
+    {
+        var original = Completion[..Completion.IndexOf("\"usage\"", StringComparison.Ordinal)];
+        var body = original + "\"usage\":" + usage + "}";
+        using var http = new HttpClient(new Handler((_, _) => Task.FromResult(Response(HttpStatusCode.OK, body))));
+
+        var response = await new LlamaCppClient(http).CompleteChatAsync(Request, TestContext.Current.CancellationToken);
+
+        response.Body.Should().Be(body);
+        response.Usage.Should().Be(prompt is { } count ? new InferenceUsage(count, null, null) : null);
     }
 
     [Theory]
@@ -140,7 +156,7 @@ public sealed class LlamaCppClientTests
 
         var result = await new LlamaCppClient(http).CompleteChatAsync(Request, TestContext.Current.CancellationToken);
 
-        result.Should().Be(new InferenceResponse(200, body));
+        result.Should().Be(new InferenceResponse(200, body) { Usage = new InferenceUsage(null, null, 13) });
     }
 
     [Theory]
