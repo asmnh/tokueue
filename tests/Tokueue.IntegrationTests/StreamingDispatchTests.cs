@@ -32,7 +32,7 @@ public sealed partial class DispatchTests
     public async Task Stream_sends_delayed_chunks_incrementally_and_waits_for_durable_completion_before_done()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var commit = new PauseDispatchCommit(DispatchStatus.Succeeded);
+        var commit = new PauseDispatchCommit(ExecutionStatus.Succeeded);
         using var logs = new TraceLogs();
         await using var backend = await FakeBackend.StartAsync(async (context, _) =>
         {
@@ -85,12 +85,11 @@ public sealed partial class DispatchTests
             (await reader.ReadLineAsync(deadline.Token)).Should().BeNull();
             (await Scalar<long>(
                 """
-                SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
-                WHERE s."Status" = 'Succeeded' AND a."Status" = 'Succeeded'
-                    AND s."Outcome" = a."Outcome"
-                    AND s."Outcome" = '{"object":"chat.completion.stream","chunk_count":3,
+                SELECT COUNT(*) FROM "Submissions"
+                WHERE "RequestId" = @id AND "Status" = 'Succeeded' AND "CompletedAt" IS NOT NULL
+                    AND "Outcome" = '{"object":"chat.completion.stream","chunk_count":3,
                                          "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'::jsonb
-                """)).Should().Be(1);
+                """, requestId)).Should().Be(1);
             backend.CallCount.Should().Be(1);
             var fields = logs.Require("DispatchOutcome", "RequestId", requestId);
             firstOutput["RequestId"].Should().Be(requestId);
@@ -98,7 +97,7 @@ public sealed partial class DispatchTests
             firstOutput["DispatchAttemptId"].Should().Be(fields["DispatchAttemptId"]);
             firstOutput["RouterInstanceId"].Should().Be(fields["RouterInstanceId"]);
             fields["SubmissionId"].Should().Be(await Scalar<Guid>("""SELECT "Id" FROM "Submissions" """));
-            fields["DispatchAttemptId"].Should().Be(await Scalar<Guid>("""SELECT "Id" FROM "DispatchAttempts" """));
+            fields["DispatchAttemptId"].Should().Be(logs.Require("ScanRankingDuration", "RequestId", requestId)["DispatchAttemptId"]);
             fields["PromptTokens"].Should().Be(3L);
             fields["CompletionTokens"].Should().Be(2L);
             fields["TotalTokens"].Should().Be(5L);
@@ -210,9 +209,8 @@ public sealed partial class DispatchTests
 
         (await Scalar<long>(
             """
-            SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
-            WHERE s."Status" = 'Failed' AND a."Status" = 'Failed' AND s."Outcome" = a."Outcome"
-                AND s."Outcome"->'error'->>'code' = @outcome
+            SELECT COUNT(*) FROM "Submissions"
+            WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL AND "Outcome"->'error'->>'code' = @outcome
             """, outcome: errorCode)).Should().Be(1);
         backend.CallCount.Should().Be(1);
         var requestId = Guid.Parse(response.Headers.GetValues("X-Request-Id").Single());
@@ -270,7 +268,7 @@ public sealed partial class DispatchTests
             (await ReadFrameAsync(reader, deadline.Token)).Should().Be(Chunk);
             var measured = logs.Require("FirstOutputLatency", "RequestId", requestId);
             measured["FirstOutputLatency"].Should().BeOfType<TimeSpan>();
-            measured["DispatchAttemptId"].Should().Be(await Scalar<Guid>("""SELECT "Id" FROM "DispatchAttempts" """));
+            measured["DispatchAttemptId"].Should().Be(logs.Require("ScanRankingDuration", "RequestId", requestId)["DispatchAttemptId"]);
             measured["SubmissionId"].Should().Be(await Scalar<Guid>("""SELECT "Id" FROM "Submissions" """));
             measured["RouterInstanceId"].Should().BeOfType<Guid>();
             logs.Has("DispatchOutcome", "RequestId", requestId).Should().BeFalse();
@@ -281,8 +279,7 @@ public sealed partial class DispatchTests
         var abandoned = await backend.NextAsync();
         await WaitForCancellation(abandoned.Aborted);
         await Observe("""
-            SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
-            WHERE s."Status" = 'Abandoned' AND a."Status" = 'Interrupted' AND s."Outcome" IS NULL AND a."Outcome" IS NULL
+            SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
             """, 1);
 
         using var next = await pending;
@@ -293,7 +290,7 @@ public sealed partial class DispatchTests
     }
 
     [Fact]
-    public async Task Shutdown_after_a_chunk_ends_the_open_stream_and_abandons_the_attempt()
+    public async Task Shutdown_after_a_chunk_ends_the_open_stream_and_abandons_the_submission()
     {
         await using var backend = await FakeBackend.StartAsync(async (context, _) =>
         {
@@ -324,9 +321,9 @@ public sealed partial class DispatchTests
         caller["HttpStatusCode"].Should().Be(200);
         (await Scalar<long>(
             """
-            SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
-            WHERE s."Status" = 'Abandoned' AND a."Status" = 'Interrupted'
-            """)).Should().Be(1);
+            SELECT COUNT(*) FROM "Submissions"
+            WHERE "RequestId" = @id AND "Status" = 'Abandoned' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
+            """, requestId)).Should().Be(1);
     }
 
     [Theory]
@@ -364,8 +361,8 @@ public sealed partial class DispatchTests
             await Observe(() => Task.FromResult(trace.Has("CallerDuration", "HttpOutcome", "disconnected")));
             trace.Require("CallerDuration", "HttpOutcome", "disconnected")["HttpStatusCode"].Should().BeNull();
             await Observe("""
-                SELECT COUNT(*) FROM "Submissions" s JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
-                WHERE s."Status" = 'Abandoned' AND a."Status" = 'Interrupted'
+                SELECT COUNT(*) FROM "Submissions"
+                WHERE "SourceSystem" = 'broken-sse' AND "Status" = 'Abandoned' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
                 """, 1);
             using var next = await Complete(client, cancellationToken: deadline.Token);
             next.StatusCode.Should().Be(HttpStatusCode.OK);

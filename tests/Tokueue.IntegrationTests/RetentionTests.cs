@@ -63,9 +63,7 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
             var rows = await database.Submissions.Include(item => item.Callback)
                 .ToDictionaryAsync(item => item.SourceSystem, TestCancellation);
             rows["queued-deferred"].Status.Should().Be(ExecutionStatus.Queued);
-            (await ScalarAsync<int>("""
-                SELECT "InterruptedRetries" FROM "Submissions" WHERE "SourceSystem" = 'queued-deferred'
-                """)).Should().Be(1);
+            rows["queued-deferred"].InterruptedRetries.Should().Be(1);
             foreach (var name in new[] { "sync-queued", "sync-inflight" })
             {
                 var submission = rows[name];
@@ -75,9 +73,11 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
                 submission.Outcome.Should().BeNull();
             }
             AssertInterrupted(rows["inflight-budget-used"]);
+            rows["inflight-budget-used"].InterruptedRetries.Should().Be(1);
             foreach (var name in new[] { "inflight", "inflight-without-attempt-row" })
             {
                 var submission = rows[name];
+                submission.InterruptedRetries.Should().Be(retryBudget);
                 if (retryBudget == 0)
                 {
                     AssertInterrupted(submission);
@@ -91,12 +91,6 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
                     submission.Callback!.Status.Should().Be(DeliveryStatus.WaitingForOutcome);
                 }
             }
-            (await ScalarAsync<int>("""
-                SELECT min("InterruptedRetries") FROM "Submissions"
-                WHERE "SourceSystem" IN ('inflight', 'inflight-without-attempt-row')
-                HAVING min("InterruptedRetries") = max("InterruptedRetries")
-                """)).Should().Be(retryBudget);
-
             var interruptedDelivery = rows["callback-inflight"].Callback!;
             interruptedDelivery.Status.Should().Be(DeliveryStatus.Pending);
             interruptedDelivery.AttemptCount.Should().Be(2);
@@ -450,7 +444,7 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
     private Task<string> PreservedLegacyStateAsync() => ScalarAsync<string>("""
         SELECT jsonb_build_object(
             'submissions', jsonb_agg(to_jsonb(s) - 'InterruptedRetries' ORDER BY s."Id"),
-            'deliveries', jsonb_agg(to_jsonb(d) ORDER BY d."Id") FILTER (WHERE d."Status" <> 'Delivering' AND
+            'deliveries', jsonb_agg(to_jsonb(d) ORDER BY d."Id") FILTER (WHERE d."Id" IS NOT NULL AND
                 s."SourceSystem" NOT IN ('callback-inflight', 'callback-final-inflight')))
         FROM "Submissions" s LEFT JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
         WHERE s."SourceSystem" IN ('queued-deferred', 'pending-outcome', 'delivered-old', 'exhausted-old', 'completed-sync',
