@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
@@ -18,6 +17,10 @@ internal sealed class AdmissionEndpoint
         try
         {
             var (submissionId, waiter) = await AdmitAsync(context, dispatch, waiting.Token);
+            if (context.Features.Get<HttpTelemetry>() is { } trace)
+            {
+                trace.SubmissionId = submissionId;
+            }
             if (waiter is null)
             {
                 dispatch.Scheduler.Wake();
@@ -41,7 +44,7 @@ internal sealed class AdmissionEndpoint
     private static async Task<(Guid Id, SynchronousWaiter? Waiter)> AdmitAsync(
         HttpContext context, DispatchContext dispatch, CancellationToken waiterCancellation)
     {
-        var started = Stopwatch.GetTimestamp();
+        var started = dispatch.Clock.GetTimestamp();
         var requestAborted = context.RequestAborted;
         var verifier = ApiKeyAuthentication.RequireVerifier(context.Request.Headers);
 
@@ -121,11 +124,11 @@ internal sealed class AdmissionEndpoint
             await SubmissionStore.PersistAdmissionAsync(database, submission, CancellationToken.None);
 
             dispatch.Logger.LogInformation(
-                "Admitted {Mode} {Endpoint} request {RequestId} as submission {SubmissionId} on {RouterInstanceId} for {ModelGroup} " +
-                "with capabilities {RequiredCapabilities} and {PayloadBytes} bytes in {AdmissionMilliseconds} ms",
-                submission.Mode, context.Request.Path, submission.RequestId, submission.Id, dispatch.InstanceId, submission.ModelGroup,
-                string.Join(',', submission.RequiredCapabilities), Encoding.UTF8.GetByteCount(submission.RequestBody),
-                Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+                "Admitted {Mode} {Endpoint} request {RequestId} as submission {SubmissionId}, delivery {DeliveryId}, " +
+                "on {RouterInstanceId} for {ModelGroup} with capabilities {RequiredCapabilities} and {InboundPayloadBytes} bytes in {AdmissionDuration}",
+                submission.Mode, "/v1/chat/completions", submission.RequestId, submission.Id, callback?.Id,
+                dispatch.InstanceId, submission.ModelGroup, string.Join(',', submission.RequiredCapabilities),
+                demand.InputBytes, dispatch.Clock.GetElapsedTime(started));
         }
         catch
         {
@@ -178,12 +181,15 @@ internal sealed class AdmissionEndpoint
         }
         catch (OperationCanceledException) when (waiter.Cancellation.IsCancellationRequested)
         {
-            return context.RequestAborted.IsCancellationRequested || context.Response.HasStarted
+            var disconnected = context.RequestAborted.IsCancellationRequested;
+            HttpTelemetry.SetOutcome(context, disconnected ? "disconnected" : "router_stopping");
+            return disconnected || context.Response.HasStarted
                 ? Results.Empty
                 : OpenAiError.Create(StatusCodes.Status503ServiceUnavailable, "router_stopping", "The router is shutting down.");
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException)
         {
+            HttpTelemetry.SetOutcome(context, "disconnected");
             context.Abort();
             return Results.Empty;
         }
@@ -222,6 +228,10 @@ internal sealed class AdmissionEndpoint
             return JsonResponse(result);
         }
 
+        if (!result.IsSuccess)
+        {
+            HttpTelemetry.SetOutcome(context, "stream_failed");
+        }
         await WriteEventAsync(response, result.IsSuccess ? "[DONE]" : result.Body, cancellationToken);
         return Results.Empty;
     }

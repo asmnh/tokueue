@@ -4,6 +4,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Tokueue.Core;
 using Tokueue.Data.Postgres;
+using Tokueue.Scheduler;
 using Xunit;
 
 namespace Tokueue.Api.Tests;
@@ -14,7 +15,7 @@ public sealed class CallbackDeliveryWorkerTests
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(5);
     private static readonly CallbackDeliveryOptions Options = new(3, 2,
         TimeSpan.FromMilliseconds(20), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(10));
-    private static readonly DueCallback Callback = new(Guid.NewGuid(), Guid.NewGuid(), "https://receiver.test/result", "{}", 1);
+    private static readonly DueCallback Callback = new(Guid.NewGuid(), Guid.NewGuid(), "https://receiver.test/result", "{}", 1, Guid.NewGuid(), Guid.NewGuid());
 
     [Fact]
     public async Task Storage_retries_keep_the_same_claim_and_reuse_a_known_acknowledgment_without_resending()
@@ -147,7 +148,7 @@ public sealed class CallbackDeliveryWorkerTests
             });
         using var worker = new CallbackDeliveryWorker(store.Object,
             (_, _) => throw new InvalidOperationException("Unexpected send."), Options with { PollInterval = TimeSpan.FromMinutes(1) },
-            TimeProvider.System, NullLogger<CallbackDeliveryWorker>.Instance);
+            TimeProvider.System, NullLogger<CallbackDeliveryWorker>.Instance, new SynchronousScheduler(Guid.NewGuid()));
         await worker.StartAsync(TestCancellation);
         await read.Task.WaitAsync(Timeout, TestCancellation);
         await worker.StopAsync(TestCancellation).WaitAsync(Timeout, TestCancellation);
@@ -182,7 +183,7 @@ public sealed class CallbackDeliveryWorkerTests
             sendStarted.TrySetResult();
             await releaseSend.Task.WaitAsync(cancellationToken);
             return new CallbackSendResult(CallbackSendOutcome.TimedOut);
-        }, Options with { MaxConcurrentReceivers = 1 }, TimeProvider.System, NullLogger<CallbackDeliveryWorker>.Instance);
+        }, Options with { MaxConcurrentReceivers = 1 }, TimeProvider.System, NullLogger<CallbackDeliveryWorker>.Instance, new SynchronousScheduler(Guid.NewGuid()));
         await worker.StartAsync(TestCancellation);
         try
         {
@@ -271,5 +272,5 @@ public sealed class CallbackDeliveryWorkerTests
 
     private static CallbackDeliveryWorker NewWorker(
         Mock<ICallbackDeliveryStore> store, Func<DueCallback, CancellationToken, Task<CallbackSendResult>> send) =>
-        new(store.Object, send, Options, TimeProvider.System, NullLogger<CallbackDeliveryWorker>.Instance);
+        new(store.Object, send, Options, TimeProvider.System, NullLogger<CallbackDeliveryWorker>.Instance, new SynchronousScheduler(Guid.NewGuid()));
 }

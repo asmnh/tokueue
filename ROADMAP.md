@@ -2,7 +2,7 @@
 
 The first usable release should let an OpenAI client submit a chat completion to a model group, wait while Tokueue finds eligible hardware, and receive the backend result. A caller that opts into asynchronous execution should be able to disconnect after acceptance and receive the result by callback, even across a router restart.
 
-Milestones 1 through 4 are implemented. The shared fleet scheduler runs asynchronous completions, and the callback worker delivers stored outcomes across restarts. [Current contract and setup](README.md#chat-completions-contract)
+Milestones 1 through 5 are implemented. Tokueue supports synchronous streaming, durable asynchronous execution and callbacks, public model discovery, structured telemetry, and opt-in retention. [Current contract and setup](README.md#chat-completions-contract)
 
 ## Submission contract
 
@@ -72,7 +72,7 @@ Handle the crash window between recording dispatch intent and receiving a backen
 
 Synchronous Chat Completions streams OpenAI-compatible SSE chunks, records first-token timing and cancels inference when the caller disconnects. Before the stream opens, return errors using the normal HTTP envelope. After opening, send backend errors as SSE data and close. A successful stream sends `[DONE]` after its terminal summary is durable. Asynchronous callbacks carry a single complete result, and async admission rejects `stream: true`. Authenticated `GET /v1/models` lists public routing aliases. Scope additional OpenAI endpoints separately against real client needs.
 
-Build telemetry into each milestone. Correlate request, submission, router instance, dispatch attempt and callback delivery IDs. Record what was sent using endpoint, requested alias, resolved node and model, capabilities, payload size, token counts when available and outcome. Measure admission, queue wait, scheduling, model loading/unloading, inference, time to first token, total caller latency and callback attempts separately. Keep request bodies required for execution under the submission's retention policy. Exclude credentials and raw prompt or response text from routine telemetry.
+Structured telemetry correlates request, submission, router instance, dispatch attempt and callback delivery IDs. It records endpoint, requested alias, resolved node and model, capabilities, inbound and forwarded payload sizes, available token counts and outcomes. Admission, queue wait, scheduling, model management, inference, time to first token, total caller latency and callback attempts have separate measurements. Routine telemetry excludes credentials and raw prompt or response text. [Request and dispatch telemetry](README.md#request-and-dispatch-telemetry)
 
 The periodic, batched purge is **disabled by default**. When enabled, it applies configurable ages after terminal execution and callback delivery. Queued, active and retryable records are preserved. Exhausted callbacks have a configurable inspection period. [Retention configuration](README.md#submission-retention)
 
@@ -80,7 +80,7 @@ The periodic, batched purge is **disabled by default**. When enabled, it applies
 
 ## Delivery order and future work
 
-Milestone 5 adds streaming, telemetry and retention. Apply the repository's TDD and full unit coverage requirements throughout, with PostgreSQL Testcontainers for persistence and restart tests. Keep real-model smoke tests separate from routine PR CI so contributors can run the suite without inference hardware.
+Use PostgreSQL Testcontainers for persistence and restart tests. Keep real-model smoke tests separate from routine PR CI so contributors can run the suite without inference hardware.
 
 Future operational endpoints and a dashboard can expose queue age, node health and residency, dispatch history and callback backlog from the same recorded state. Their API and UI design are deferred.
 

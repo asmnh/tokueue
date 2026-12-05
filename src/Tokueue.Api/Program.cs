@@ -37,11 +37,15 @@ builder.Services.AddSingleton<DispatchObservations>();
 builder.Services.AddSingleton<DispatchCapacity>();
 builder.Services.AddSingleton<DispatchContext>();
 builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddTransient<InferenceRequestTelemetry>();
 builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
+    .RemoveAllLoggers()
+    .AddHttpMessageHandler<InferenceRequestTelemetry>()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 // Limit each buffered catalog, properties, slot, or control reply before JSON parsing.
 builder.Services.AddHttpClient<IInferenceMachineClient, LlamaCppMachineClient>(
     client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
+    .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 builder.Services.AddSingleton(services =>
 {
@@ -77,17 +81,9 @@ var app = builder.Build();
     builder.Configuration.GetSection("Retention"), bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
 app.Services.GetRequiredService<DispatchObservations>().Publish(FleetObserver.InitialSnapshot(activeRouting));
 
-app.Use((context, next) =>
-{
-    var requestId = Guid.NewGuid().ToString();
-    context.TraceIdentifier = requestId;
-    context.Response.OnStarting(() =>
-    {
-        context.Response.Headers["X-Request-Id"] = requestId;
-        return Task.CompletedTask;
-    });
-    return next(context);
-});
+var clock = app.Services.GetRequiredService<TimeProvider>();
+var httpLogger = app.Services.GetRequiredService<ILogger<HttpTelemetry>>();
+app.Use((context, next) => HttpTelemetry.TrackAsync(context, next, instanceId, clock, httpLogger));
 
 app.MapPost("/v1/chat/completions", AdmissionEndpoint.HandleAsync);
 app.MapGet("/v1/models", ModelsEndpoint.ListAsync);

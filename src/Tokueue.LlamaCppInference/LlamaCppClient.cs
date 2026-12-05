@@ -118,12 +118,27 @@ public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
                 : statusCode is >= 400 and < 600 && IsError(body.RootElement);
             return validEnvelope && HasValidText(body.RootElement, allowNul: false)
                 ? new InferenceResponse(statusCode, json)
+                {
+                    Usage = statusCode < 300 ? ReadCompletionUsage(body.RootElement) : null
+                }
                 : InvalidBackendResponse();
         }
         catch (Exception error) when (error is JsonException or DecoderFallbackException or InvalidOperationException)
         {
             return InvalidBackendResponse();
         }
+    }
+
+    private static InferenceUsage? ReadCompletionUsage(JsonElement body)
+    {
+        if (!body.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object)
+        {
+            return null;
+        }
+
+        long? Count(string key) => TryReadInt64(usage, key, out var value) && value >= 0 ? value : null;
+        var counts = new InferenceUsage(Count("prompt_tokens"), Count("completion_tokens"), Count("total_tokens"));
+        return counts is { PromptTokens: null, CompletionTokens: null, TotalTokens: null } ? null : counts;
     }
 
     private static bool IsCompletion(JsonElement body) =>
