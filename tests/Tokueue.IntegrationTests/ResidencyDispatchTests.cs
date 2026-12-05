@@ -7,10 +7,13 @@ using AwesomeAssertions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using Tokueue.Core;
+using Tokueue.Data.Postgres;
 using Tokueue.InferenceClient;
 using Tokueue.Scheduler;
 using Xunit;
@@ -19,6 +22,65 @@ namespace Tokueue.IntegrationTests;
 
 public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>
 {
+    [Fact]
+    public async Task An_accepted_submission_restarts_safely_after_a_crash_during_model_preparation()
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = limit.Token;
+        var connectionString = await postgres.CreateDatabaseAsync(token);
+        var crash = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstBackend = new RouterBackend(connectionString) { ReleaseLoad = crash };
+        Guid submissionId;
+        Guid deliveryId;
+        await using (var first = Start(connectionString, firstBackend))
+        {
+            using var client = CreateClient(first);
+            client.DefaultRequestHeaders.Add("X-Async", "true");
+            client.DefaultRequestHeaders.Add("X-CallbackUrl", "https://callbacks.example");
+            using var accepted = await Complete(client, "default", token);
+            accepted.StatusCode.Should().Be(HttpStatusCode.Created);
+            submissionId = (await accepted.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("submission_id").GetGuid();
+            try
+            {
+                await firstBackend.LoadStarted.Task.WaitAsync(token);
+                var preparing = await ReadAsync(first);
+                preparing.Status.Should().Be(ExecutionStatus.Queued);
+                preparing.Callback!.Status.Should().Be(DeliveryStatus.WaitingForOutcome);
+                deliveryId = preparing.Callback.Id;
+                firstBackend.Controls.Should().Equal("load:alpha");
+                await first.DisposeAsync().AsTask().WaitAsync(token);
+            }
+            finally
+            {
+                crash.TrySetResult();
+            }
+        }
+
+        var secondBackend = new RouterBackend(connectionString);
+        await using var restarted = Start(connectionString, secondBackend);
+        using var restartedClient = CreateClient(restarted);
+        var completed = await ReadAsync(restarted);
+        while (completed.Status is ExecutionStatus.Queued or ExecutionStatus.Dispatching)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+            completed = await ReadAsync(restarted);
+        }
+        completed.Status.Should().Be(ExecutionStatus.Succeeded);
+        completed.Outcome.Should().Contain("fake-completion");
+        completed.Callback!.Id.Should().Be(deliveryId);
+        completed.Callback.Status.Should().Be(DeliveryStatus.Pending);
+        firstBackend.Controls.Should().Equal("load:alpha");
+        secondBackend.Controls.Should().Equal("load:alpha", "infer:alpha");
+
+        async Task<Submission> ReadAsync(WebApplicationFactory<Program> host)
+        {
+            var factory = host.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>();
+            await using var database = await factory.CreateDbContextAsync(token);
+            return await database.Submissions.AsNoTracking().Include(row => row.Callback).SingleAsync(row => row.Id == submissionId, token);
+        }
+    }
+
     [Fact]
     public async Task Two_aliases_share_one_cold_load_and_run_in_two_slots_on_the_same_physical_node()
     {
@@ -42,15 +104,17 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         try
         {
             await backend.LoadStarted.Task.WaitAsync(token);
-            while (await CountAsync(connectionString, """
-                SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Started'
-                """, token) != 2)
+            while (logs.Entries.Count(entry => entry.ContainsKey("ScanRankingDuration")) != 2)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(20), token);
             }
+            (await CountAsync(connectionString, """SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, token))
+                .Should().Be(2);
             backend.Controls.Should().Equal("load:alpha");
             releaseLoad.TrySetResult();
             await backend.ParallelInferenceStarted.Task.WaitAsync(token);
+            (await CountAsync(connectionString, """SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Dispatching' """, token))
+                .Should().Be(2);
         }
         finally
         {
@@ -63,7 +127,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         firstResponse.StatusCode.Should().Be(HttpStatusCode.OK);
         secondResponse.StatusCode.Should().Be(HttpStatusCode.OK);
         backend.Controls.Should().BeEquivalentTo(["load:alpha", "infer:alpha", "infer:alpha"]);
-        (await CountAsync(connectionString, """SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Succeeded' """, token))
+        (await CountAsync(connectionString, """SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Succeeded' """, token))
             .Should().Be(2L);
         var durations = logs.Entries.Where(entry => entry.ContainsKey("DispatchOutcome")).ToArray();
         durations.Should().HaveCount(2);
@@ -84,13 +148,15 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         var token = limit.Token;
         var connectionString = await postgres.CreateDatabaseAsync(token);
         var backend = new RouterBackend(connectionString, aliasMoved: true);
-        await using var api = Start(connectionString, backend, shareAlias: true, manualObservations: true);
+        using var logs = new TraceLogs();
+        await using var api = Start(connectionString, backend, shareAlias: true, manualObservations: true).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         using var client = CreateClient(api);
         var publisher = api.Services.GetRequiredService<DispatchObservations>();
         var pair = new DispatchPair("alias", "alias");
         publisher.Publish(new Dictionary<DispatchPair, DispatchObservation> { [pair] = new(CanonicalModel: "alpha") });
         var request = Complete(client, "alias", token);
-        while (await CountAsync(connectionString, """SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Deferred' """, token) == 0)
+        while (!logs.Has("NextAttemptAt", "ModelId", "alias"))
         {
             backend.Controls.Should().BeEmpty();
             await Task.Delay(TimeSpan.FromMilliseconds(20), token);
@@ -115,7 +181,9 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         {
             AlphaColdStartAllowed = false
         };
-        await using var api = Start(connectionString, backend, allowAlternative: true, manualObservations: true, memoryBudgetMiB: 10);
+        using var logs = new TraceLogs();
+        await using var api = Start(connectionString, backend, allowAlternative: true, manualObservations: true, memoryBudgetMiB: 10)
+            .WithWebHostBuilder(builder => builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         using var client = CreateClient(api);
         client.DefaultRequestHeaders.Add("X-SpecificModel", "local");
         var resources = new NodeCapacity(1, 10, 2,
@@ -130,11 +198,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         response.StatusCode.Should().Be(HttpStatusCode.OK);
         backend.Controls.Should().Equal("infer:beta");
-        (await CountAsync(connectionString, """
-            SELECT COUNT(*) FROM "DispatchAttempts"
-            WHERE ("ModelId" = 'local' AND "Status" = 'Deferred' AND "InferenceDuration" IS NULL)
-               OR ("ModelId" = 'beta' AND "Status" = 'Succeeded')
-            """, token)).Should().Be(2L);
+        AssertFallback(logs, response, deferredAttempts: 1);
     }
 
     [Fact]
@@ -151,7 +215,9 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             ReleaseLoad = releaseLoad,
             ReleaseInference = releaseInference
         };
-        await using var api = Start(connectionString, backend, maxSlots: 2);
+        using var logs = new TraceLogs();
+        await using var api = Start(connectionString, backend, maxSlots: 2).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         using var client = CreateClient(api);
         var alpha = Complete(client, "default", token);
         await backend.LoadStarted.Task.WaitAsync(token);
@@ -164,8 +230,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             await backend.InferenceStarted.Task.WaitAsync(token);
             await ObserveSecondQueued();
             backend.Controls.Should().Equal("load:alpha", "infer:alpha");
-            (await CountAsync(connectionString, """SELECT COUNT(*) FROM "DispatchAttempts" WHERE "ModelId" = 'beta' """, token))
-                .Should().Be(0);
+            logs.Has("ScanRankingDuration", "ModelId", "beta").Should().BeFalse();
         }
         finally
         {
@@ -190,7 +255,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
     }
 
     [Fact]
-    public async Task Cold_dispatch_commits_before_controls_and_defers_contention_without_inference()
+    public async Task Cold_dispatch_stays_queued_during_controls_and_commits_before_inference()
     {
         var cancellation = TestContext.Current.CancellationToken;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -210,18 +275,16 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         backend.Controls.Should().Equal("load:alpha", "infer:alpha", "defer-unload:alpha",
             "unload:alpha", "load:beta", "infer:beta");
-        (await CountAsync(connectionString, """
-            SELECT COUNT(*) FROM "DispatchAttempts" a
-            JOIN "Submissions" s ON a."SubmissionId" = s."Id"
-            WHERE a."ModelId" = 'beta' AND a."Status" = 'Deferred' AND a."CompletedAt" IS NOT NULL
-                AND a."InferenceDuration" IS NULL AND s."Status" = 'Succeeded'
-            """, token)).Should().Be(1L);
         var unload = logs.Entries.Single(entry => entry.ContainsKey("UnloadDuration"));
-        var betaDispatch = logs.Require("DispatchOutcome", "RequestId", Guid.Parse(beta.Headers.GetValues("X-Request-Id").Single()));
+        var betaRequest = RequestId(beta);
+        var betaDispatch = logs.Require("DispatchOutcome", "RequestId", betaRequest);
         unload["DispatchAttemptId"].Should().Be(betaDispatch["DispatchAttemptId"]);
         unload["UnloadDuration"].Should().BeOfType<TimeSpan>();
-        logs.Entries.Should().Contain(entry => entry.ContainsKey("NextAttemptAt") &&
-            entry.ContainsKey("ModelPreparationDuration") && entry["ModelPreparationDuration"] is TimeSpan);
+        var deferred = logs.Require("NextAttemptAt", "RequestId", betaRequest);
+        deferred["DispatchAttemptId"].Should().NotBe(betaDispatch["DispatchAttemptId"]);
+        deferred["ModelId"].Should().Be("beta");
+        deferred["ModelPreparationDuration"].Should().BeOfType<TimeSpan>();
+        deferred.Should().NotContainKey("InferenceDuration");
     }
 
     [Theory]
@@ -234,7 +297,9 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         var token = limit.Token;
         var connectionString = await postgres.CreateDatabaseAsync(token);
         var backend = new RouterBackend(connectionString, deferAlpha: true);
-        await using var api = Start(connectionString, backend, allowAlternative: true);
+        using var logs = new TraceLogs();
+        await using var api = Start(connectionString, backend, allowAlternative: true).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         using var client = CreateClient(api);
         client.DefaultRequestHeaders.Add("X-SpecificModel", "local");
         if (asynchronous)
@@ -248,23 +313,16 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         completed.StatusCode.Should().Be(asynchronous ? HttpStatusCode.Created : HttpStatusCode.OK);
         if (asynchronous)
         {
-            while (await CountAsync(connectionString, """
-                SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "Status" = 'Pending'
-                """, token) == 0)
+            while (!logs.Has("DispatchOutcome", "RequestId", RequestId(completed)))
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(20), token);
             }
+            (await CountAsync(connectionString, """
+                SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "Status" = 'Pending'
+                """, token)).Should().Be(1L);
         }
         backend.Controls.Should().Equal("load:alpha", "infer:beta");
-        (await CountAsync(connectionString, """
-            SELECT COUNT(*) FROM "DispatchAttempts" a
-            JOIN "Submissions" s ON a."SubmissionId" = s."Id"
-            WHERE a."ModelId" = 'local' AND a."Status" = 'Deferred' AND a."InferenceDuration" IS NULL
-                AND s."Status" = 'Succeeded'
-                AND EXISTS (SELECT 1 FROM "DispatchAttempts" b WHERE b."SubmissionId" = s."Id"
-                    AND b."ModelId" = 'beta' AND b."Status" = 'Succeeded' AND b."InferenceDuration" IS NOT NULL)
-            """, token)).Should().Be(1L);
-        (await CountAsync(connectionString, """SELECT COUNT(*) FROM "DispatchAttempts" """, token)).Should().Be(2L);
+        AssertFallback(logs, completed, deferredAttempts: 1);
     }
 
     [Theory]
@@ -282,7 +340,9 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             AlphaColdStartAllowed = inventoryChangesDuringPreparation,
             DenyAlphaLoad = true
         };
-        await using var api = Start(connectionString, backend, allowAlternative: true);
+        using var logs = new TraceLogs();
+        await using var api = Start(connectionString, backend, allowAlternative: true).WithWebHostBuilder(builder =>
+            builder.ConfigureLogging(logging => logging.AddProvider(logs)));
         using var client = CreateClient(api);
         client.DefaultRequestHeaders.Add("X-SpecificModel", "local");
 
@@ -291,16 +351,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         completed.StatusCode.Should().Be(HttpStatusCode.OK, await completed.Content.ReadAsStringAsync(token));
         backend.Controls.Should().Equal(inventoryChangesDuringPreparation
             ? ["deny-load:alpha", "infer:beta"] : ["infer:beta"]);
-        (await CountAsync(connectionString, """
-            SELECT COUNT(*) FROM "DispatchAttempts"
-            WHERE "ModelId" = 'local' AND "Status" = 'Deferred' AND "InferenceDuration" IS NULL
-            """, token)).Should().Be(deferredAttempts);
-        (await CountAsync(connectionString, """
-            SELECT COUNT(*) FROM "DispatchAttempts"
-            WHERE "ModelId" = 'beta' AND "Status" = 'Succeeded' AND "InferenceDuration" IS NOT NULL
-            """, token)).Should().Be(1);
-        (await CountAsync(connectionString, """SELECT COUNT(*) FROM "DispatchAttempts" """, token))
-            .Should().Be(deferredAttempts + 1);
+        AssertFallback(logs, completed, deferredAttempts);
     }
 
     [Theory]
@@ -324,7 +375,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         body.RootElement.GetProperty("error").GetProperty("code").GetString().Should().Be(code);
         backend.Controls.Should().Equal("load:alpha");
         (await CountAsync(connectionString, """
-            SELECT COUNT(*) FROM "DispatchAttempts" WHERE "InferenceDuration" IS NULL
+            SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL
             """, token)).Should().Be(1L);
         if (rejectLoad)
         {
@@ -335,7 +386,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
     }
 
     [Fact]
-    public async Task Disconnect_during_preparation_abandons_the_attempt_without_issuing_inference()
+    public async Task Disconnect_during_preparation_abandons_the_submission_without_issuing_inference()
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         limit.CancelAfter(TimeSpan.FromSeconds(10));
@@ -353,9 +404,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
             await caller.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
             while (await CountAsync(connectionString, """
-                SELECT COUNT(*) FROM "DispatchAttempts" a
-                JOIN "Submissions" s ON a."SubmissionId" = s."Id"
-                WHERE a."Status" = 'Interrupted' AND s."Status" = 'Abandoned' AND a."InferenceDuration" IS NULL
+                SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
                 """, token) == 0)
             {
                 await Task.Delay(TimeSpan.FromMilliseconds(20), token);
@@ -369,6 +418,27 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         using var followup = await Complete(client, "default", token);
         followup.StatusCode.Should().Be(HttpStatusCode.OK);
         backend.Controls.Should().Equal("load:alpha", "infer:alpha");
+    }
+
+    private static Guid RequestId(HttpResponseMessage response) => Guid.Parse(response.Headers.GetValues("X-Request-Id").Single());
+
+    private static void AssertFallback(TraceLogs logs, HttpResponseMessage response, int deferredAttempts)
+    {
+        var requestId = RequestId(response);
+        var resolved = logs.Require("DispatchOutcome", "RequestId", requestId);
+        resolved["ModelId"].Should().Be("beta");
+        resolved["ResponseStatusCode"].Should().Be(200);
+        resolved["InferenceDuration"].Should().BeOfType<TimeSpan>();
+        var deferred = logs.Entries.Where(entry => Equals(entry.GetValueOrDefault("RequestId"), requestId) &&
+            entry.ContainsKey("NextAttemptAt")).ToArray();
+        deferred.Should().HaveCount(deferredAttempts);
+        foreach (var attempt in deferred)
+        {
+            attempt["ModelId"].Should().Be("local");
+            attempt["SubmissionId"].Should().Be(resolved["SubmissionId"]);
+            attempt["DispatchAttemptId"].Should().NotBe(resolved["DispatchAttemptId"]);
+            attempt.Should().NotContainKey("InferenceDuration");
+        }
     }
 
     private static WebApplicationFactory<Program> Start(
@@ -481,7 +551,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         public async Task<MachineOperationResult> LoadModelAsync(Uri baseUrl, string model, CancellationToken token)
         {
-            await VerifyClaimAsync(model == "alpha" ? "local" : "beta", token);
+            await VerifyQueuedDuringPreparationAsync(token);
             if (DenyAlphaLoad && model == "alpha")
             {
                 Controls.Enqueue($"deny-load:{model}");
@@ -507,7 +577,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         public async Task<MachineOperationResult> UnloadModelAsync(Uri baseUrl, string model, CancellationToken token)
         {
-            await VerifyClaimAsync(model == "alpha" ? "beta" : "local", token);
+            await VerifyQueuedDuringPreparationAsync(token);
             if (Interlocked.Exchange(ref rejectUnload, 0) != 0)
             {
                 Controls.Enqueue($"defer-unload:{model}");
@@ -520,6 +590,8 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         public async Task<InferenceResponse> CompleteChatAsync(InferenceRequest request, CancellationToken token)
         {
+            (await CountAsync(connectionString, """SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Dispatching' """, token))
+                .Should().BeGreaterThan(0);
             LastInferenceModel = request.Model;
             states[request.Model].Should().Be(MachineResidency.Loaded);
             Controls.Enqueue($"infer:{request.Model}");
@@ -538,18 +610,10 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
                 """);
         }
 
-        private async Task VerifyClaimAsync(string model, CancellationToken token)
+        private async Task VerifyQueuedDuringPreparationAsync(CancellationToken token)
         {
-            await using var database = new NpgsqlConnection(connectionString);
-            await database.OpenAsync(token);
-            await using var command = new NpgsqlCommand("""
-                SELECT COUNT(*) FROM "DispatchAttempts" a
-                JOIN "Submissions" s ON a."SubmissionId" = s."Id"
-                WHERE (a."ModelId" = @model OR (@model = 'local' AND a."ModelId" = 'alias'))
-                    AND a."Status" = 'Started' AND s."Status" = 'Dispatching'
-                """, database);
-            command.Parameters.AddWithValue("model", model);
-            ((long)(await command.ExecuteScalarAsync(token))!).Should().BeGreaterThan(0);
+            (await CountAsync(connectionString, """SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, token))
+                .Should().BeGreaterThan(0);
         }
     }
 }

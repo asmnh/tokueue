@@ -113,6 +113,50 @@ public sealed partial class DispatchTests
         }
     }
 
+    [Fact]
+    public async Task An_unstored_streaming_result_ends_with_a_storage_error_and_no_done()
+    {
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var backend = await FakeBackend.StartAsync(async (context, _) =>
+        {
+            context.Response.ContentType = "text/event-stream; charset=utf-8";
+            await WriteFrameAsync(context, Chunk);
+            await finish.Task.WaitAsync(Deadline, context.RequestAborted);
+            await WriteFrameAsync(context, Finish);
+            await WriteFrameAsync(context, Usage);
+            await WriteFrameAsync(context, "[DONE]");
+        });
+        await using var api = Start(backend);
+        api.UseKestrel();
+        using var client = api.CreateClient();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestCancellation);
+        deadline.CancelAfter(Deadline);
+        using var response = await Complete(client, body: StreamingBody, cancellationToken: deadline.Token,
+            completion: HttpCompletionOption.ResponseHeadersRead);
+        response.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(deadline.Token));
+        (await ReadFrameAsync(reader, deadline.Token)).Should().Be(Chunk);
+
+        await postgres.DisableConnectionsAsync(connectionString, deadline.Token);
+        try
+        {
+            finish.TrySetResult();
+            (await ReadFrameAsync(reader, deadline.Token)).Should().Be(Finish);
+            (await ReadFrameAsync(reader, deadline.Token)).Should().Be(Usage);
+            using var error = JsonDocument.Parse((await ReadFrameAsync(reader, deadline.Token))!);
+            error.RootElement.GetProperty("error").GetProperty("code").GetString().Should().Be("storage_unavailable");
+            (await reader.ReadLineAsync(deadline.Token)).Should().BeNull();
+        }
+        finally
+        {
+            await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
+        }
+        await Observe("""
+            SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Failed' AND "Outcome"->'error'->>'code' = 'storage_unavailable'
+            """, 1);
+        backend.CallCount.Should().Be(1);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

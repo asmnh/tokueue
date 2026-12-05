@@ -8,12 +8,13 @@ public enum DispatchCompletion
 {
     Committed,
     Abandoned,
-    InvalidOutcome
+    InvalidOutcome,
+    StorageUnavailable
 }
 
 public sealed record OutstandingSubmission(
     QueuedSubmission Submission, ExecutionStatus Status, SubmissionMode Mode, Guid Owner, DateTimeOffset? NextAttemptAt,
-    string ModelGroup, Capability[] RequiredCapabilities, InferenceDemand? Demand)
+    string ModelGroup, Capability[] RequiredCapabilities, InferenceDemand? Demand, int InterruptedRetries)
 {
     public bool CanDispatch(Guid instanceId, DateTimeOffset now) =>
         Status == ExecutionStatus.Queued && (Mode == SubmissionMode.Asynchronous || Owner == instanceId) &&
@@ -37,7 +38,7 @@ public static class DispatchStore
                 submission.InputBytes.HasValue && submission.EstimatedPromptTokens.HasValue
                     ? new InferenceDemand(submission.InputBytes.Value, submission.EstimatedPromptTokens.Value,
                         submission.RequestedCompletionTokens)
-                    : null))
+                    : null, submission.InterruptedRetries))
             .ToArrayAsync(cancellationToken);
 
     public static Task<string?> ReadLegacyPayloadAsync(TokueueDbContext database, Guid submissionId, CancellationToken cancellationToken) =>

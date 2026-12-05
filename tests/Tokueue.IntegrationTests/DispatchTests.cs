@@ -251,7 +251,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Asynchronous_outcome_storage_retries_keep_the_same_result_attempt_and_delivery(bool loseAcknowledgment)
+    public async Task Asynchronous_outcome_storage_failure_preserves_a_committed_result_or_queues_an_error(bool loseAcknowledgment)
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var acknowledgement = new LoseDispatchCommitAcknowledgment(DispatchStatus.Succeeded);
@@ -277,7 +277,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         try
         {
             release.TrySetResult();
-            await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains("Dispatch storage failed"))));
+            await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains(loseAcknowledgment ? "Dispatch storage failed for complete" : "Dispatch storage failed for confirm"))));
         }
         finally
         {
@@ -290,8 +290,9 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         await Observe(async () => await Scalar<long>("""
             SELECT COUNT(*) FROM "CallbackDeliveries" c JOIN "Submissions" s ON c."SubmissionId" = s."Id"
             WHERE c."Id" = @id AND c."Status" = 'Pending' AND c."AttemptCount" = 0 AND c."NextAttemptAt" = s."CompletedAt"
-                AND s."Status" = 'Succeeded' AND s."Outcome" = @outcome::jsonb
-            """, delivery, Completion) == 1);
+                AND ((s."Status" = 'Succeeded' AND s."Outcome" = @outcome::jsonb)
+                    OR (@outcome = 'null' AND s."Status" = 'Failed' AND s."Outcome"->'error'->>'code' = 'storage_unavailable'))
+            """, delivery, loseAcknowledgment ? Completion : "null") == 1);
         (await Scalar<Guid>("""SELECT "Id" FROM "DispatchAttempts" WHERE "SubmissionId" = @id """, submission)).Should().Be(attempt);
         (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(1);
         backend.CallCount.Should().Be(1);
@@ -1201,7 +1202,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     }
 
     [Fact]
-    public async Task Result_waits_for_PostgreSQL_to_recover_without_redispatching()
+    public async Task An_unstored_synchronous_result_returns_503_and_only_a_new_submission_can_retry()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var backend = await FakeBackend.StartAsync(async _ =>
@@ -1209,31 +1210,36 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
             await release.Task.WaitAsync(Deadline, TestCancellation);
             return (200, Completion);
         });
-        using var logs = new DispatchLogs();
-        await using var api = Start(backend).WithWebHostBuilder(builder => builder.ConfigureLogging(logging => logging.AddProvider(logs)));
+        await using var api = Start(backend);
         using var client = api.CreateClient();
-        var pending = Complete(client, cancellationToken: TestCancellation);
+        var pending = Complete(client, "first-call", cancellationToken: TestCancellation);
         await backend.NextAsync();
 
         await postgres.DisableConnectionsAsync(connectionString, TestCancellation);
         try
         {
             release.TrySetResult();
-            await Observe(() => Task.FromResult(logs.Messages.Any(message => message.Contains("Dispatch storage failed for complete"))));
+            using var response = await pending;
+            response.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            (await ReadErrorCode(response)).Should().Be("storage_unavailable");
             api.Services.GetRequiredService<DispatchCapacity>().IsReserved(new Uri(backend.Address), "backend-model")
                 .Should().BeFalse();
             api.Services.GetRequiredService<SynchronousScheduler>().Wake();
-            pending.IsCompleted.Should().BeFalse();
             backend.CallCount.Should().Be(1);
         }
         finally
         {
             await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
         }
-        using var response = await pending;
-        response.StatusCode.Should().Be(HttpStatusCode.OK);
-        backend.CallCount.Should().Be(1);
-        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Succeeded' """)).Should().Be(1);
+
+        await Observe("""
+            SELECT COUNT(*) FROM "Submissions"
+            WHERE "SourceSystem" = 'first-call' AND "Status" = 'Failed'
+                AND "Outcome"->'error'->>'code' = 'storage_unavailable'
+            """, 1);
+        using var retry = await Complete(client, "manual-retry", cancellationToken: TestCancellation);
+        retry.StatusCode.Should().Be(HttpStatusCode.OK);
+        backend.CallCount.Should().Be(2);
     }
 
     [Theory]
