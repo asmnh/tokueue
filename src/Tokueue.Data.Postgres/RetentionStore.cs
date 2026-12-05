@@ -12,8 +12,7 @@ public sealed class RetentionStore(IDbContextFactory<TokueueDbContext> factory)
         var eligible = database.Submissions
             .Where(item => item.NextAttemptAt == null && item.CompletedAt != null &&
                 (item.Status == ExecutionStatus.Succeeded || item.Status == ExecutionStatus.Failed ||
-                    (item.Status == ExecutionStatus.Abandoned && item.Mode == SubmissionMode.Synchronous)) &&
-                !database.DispatchAttempts.Any(attempt => attempt.SubmissionId == item.Id && attempt.Status == DispatchStatus.Started))
+                    (item.Status == ExecutionStatus.Abandoned && item.Mode == SubmissionMode.Synchronous)))
             .Where(item => (item.Mode == SubmissionMode.Synchronous && item.Callback == null && item.CompletedAt <= fulfilledCutoff) ||
                 (item.Mode == SubmissionMode.Asynchronous && item.Callback != null && item.Callback.NextAttemptAt == null &&
                     ((item.Callback.Status == DeliveryStatus.Delivered && item.CompletedAt <= fulfilledCutoff &&
@@ -24,7 +23,7 @@ public sealed class RetentionStore(IDbContextFactory<TokueueDbContext> factory)
             .Take(batchSize)
             .Select(item => item.Id);
 
-        // Select and delete inside one statement. The existing foreign keys cascade only the selected submissions' child rows.
+        // Select and delete inside one statement. The foreign key cascades only the selected submissions' callbacks.
         return await database.Submissions.Where(item => eligible.Contains(item.Id)).ExecuteDeleteAsync(cancellationToken);
     }
 }
