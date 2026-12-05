@@ -74,7 +74,7 @@ Add synchronous Chat Completions streaming with OpenAI-compatible SSE chunks, fi
 
 Build telemetry into each milestone. Correlate request, submission, router instance, dispatch attempt and callback delivery IDs. Record what was sent using endpoint, requested alias, resolved node and model, capabilities, payload size, token counts when available and outcome. Measure admission, queue wait, scheduling, model loading/unloading, inference, time to first token, total caller latency and callback attempts separately. Keep request bodies required for execution under the submission's retention policy. Exclude credentials and raw prompt or response text from routine telemetry.
 
-Add a periodic, batched purge of fulfilled submissions and stored asynchronous responses. Ship it **disabled by default**. When enabled, apply a configurable retention interval after terminal execution and delivery. Preserve queued, active and retryable records. Define retention for exhausted callback attempts so operators can inspect the failure.
+The periodic, batched purge is **disabled by default**. When enabled, it applies configurable ages after terminal execution and callback delivery. Queued, active and retryable records are preserved. Exhausted callbacks have a configurable inspection period. [Retention configuration](README.md#submission-retention)
 
 **Acceptance.** A streaming-capable client consumes a real response and disconnecting releases resources. Trace one synchronous call and one retried callback end to end. A slow callback increases delivery latency without changing recorded inference time. With purge disabled, old rows survive. With purge enabled, only eligible terminal data expires.
 

@@ -7,10 +7,12 @@ namespace Tokueue.Api;
 
 internal static class DatabaseStartup
 {
-    public static async Task<(RoutingConfiguration Routing, CallbackDestinationPolicy Callbacks, CallbackDeliveryOptions Delivery)> InitializeAsync(
+    public static async Task<(RoutingConfiguration Routing, CallbackDestinationPolicy Callbacks, CallbackDeliveryOptions Delivery,
+        RetentionOptions Retention)> InitializeAsync(
         IDbContextFactory<TokueueDbContext> factory,
         IConfigurationSection routingSettings,
         IConfigurationSection callbackSettings,
+        IConfigurationSection retentionSettings,
         string? bootstrapVerifier,
         Guid instanceId,
         ILogger logger,
@@ -23,7 +25,10 @@ internal static class DatabaseStartup
             setting => setting.Key, setting => setting.Value, cancellationToken);
         static bool IsCallback(KeyValuePair<string, string> option) =>
             option.Key.StartsWith("Callbacks:", StringComparison.OrdinalIgnoreCase);
-        var routing = RoutingConfiguration.Load(routingSettings, overrides.Where(option => !IsCallback(option)));
+        static bool IsRetention(KeyValuePair<string, string> option) =>
+            option.Key.StartsWith("Retention:", StringComparison.OrdinalIgnoreCase);
+        var routing = RoutingConfiguration.Load(routingSettings, overrides.Where(option => !IsCallback(option) && !IsRetention(option)));
+        var retention = RetentionOptions.Load(retentionSettings, overrides.Where(IsRetention));
         static bool IsDelivery(KeyValuePair<string, string> option) =>
             option.Key.StartsWith("Callbacks:Delivery:", StringComparison.OrdinalIgnoreCase);
         var callbacks = CallbackDestinationPolicy.Load(callbackSettings, overrides.Where(option => IsCallback(option) && !IsDelivery(option)));
@@ -68,6 +73,6 @@ internal static class DatabaseStartup
             "failed {InterruptedCount} interrupted asynchronous submissions, requeued {RequeuedCount}, " +
             "and recovered {RecoveredCount} callbacks at startup",
             instanceId, abandoned, recovery.Failed, recovery.Requeued, recovered);
-        return (routing, callbacks, delivery);
+        return (routing, callbacks, delivery, retention);
     }
 }

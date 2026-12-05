@@ -119,6 +119,22 @@ Use `X-Tokueue-Delivery-Id` as the receiver's deduplication key and acknowledge 
 
 `"CallbackDeliveries"` retains the last failure, attempt count, last attempt time, next due time and terminal completion time. Each attempt is logged with its submission and delivery IDs and result. Operators can use those IDs to inspect retries even after a later attempt succeeds.
 
+## Submission retention
+
+Retention is disabled by default. When enabled, the worker purges one batch per interval, starting after the first interval. It selects the oldest eligible submissions first, ordered by execution completion time and then ID. Each batch removes its submission rows, stored request and response data, dispatch attempts, and callback delivery records in one PostgreSQL statement. A storage error is retried at the next interval.
+
+Synchronous submissions become eligible after their successful, failed, or abandoned execution has aged past the configured retention period. An asynchronous submission becomes eligible only after both execution and callback delivery have reached the applicable age. Delivered callbacks use `FulfilledDays`, and exhausted callbacks use `ExhaustedDays` so operators have time to inspect failures. Queued work, active attempts, pending or delivering callbacks, and scheduled retries are preserved.
+
+Set these fields in `Retention`. Precedence is file defaults, environment or command-line settings, then values in `"RoutingOverrides"`. For example, set `Retention__Enabled=true` in the environment. Restart Tokueue to activate changes.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `Enabled` | `false` | Activates periodic deletion. |
+| `FulfilledDays` | 7 | Age in days for terminal synchronous submissions and delivered asynchronous results, from 1 to 3650. |
+| `ExhaustedDays` | 30 | Age in days for asynchronous results with exhausted callbacks, from 1 to 3650. |
+| `BatchSize` | 500 | Maximum number of submissions deleted per interval, from 1 to 5000. |
+| `PollIntervalSeconds` | 3600 | Seconds between purge opportunities, from 1 to 86400. |
+
 ## Routing configuration
 
 Tokueue validates the effective routing configuration on startup. File defaults come first, followed by ASP.NET runtime configuration (environment variables and command-line overrides), then persisted values from `"RoutingOverrides"`. Unknown routing fields and malformed setting structures prevent startup across all three layers, including inside disabled groups. A disabled group can be staged without valid membership. The PostgreSQL connection and bootstrap settings come directly from ASP.NET configuration. Restart the router to activate changed settings.
