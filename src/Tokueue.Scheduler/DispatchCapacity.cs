@@ -12,6 +12,7 @@ public sealed class DispatchCapacity
 {
     private readonly Lock gate = new();
     private readonly Dictionary<string, List<Lease>> byNode = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> reservationVersions = new(StringComparer.Ordinal);
     private readonly HashSet<(string Node, string Model)> evicting = [];
 
     public DispatchAllocation[] Allocate(
@@ -43,6 +44,7 @@ public sealed class DispatchCapacity
 
                 current.Add(lease);
                 byNode[lease.Node] = current;
+                reservationVersions[lease.Node] = reservationVersions.GetValueOrDefault(lease.Node) + 1;
                 submissions.Add(candidate.Submission.Id);
                 allocated.Add(new DispatchAllocation(candidate, lease));
             }
@@ -66,6 +68,14 @@ public sealed class DispatchCapacity
     }
 
     internal IEnumerable<Lease> ForecastLeases => byNode.Values.SelectMany(leases => leases);
+
+    internal long? IdleVersion(string physicalNode)
+    {
+        lock (gate)
+        {
+            return byNode.ContainsKey(physicalNode) ? null : reservationVersions.GetValueOrDefault(physicalNode);
+        }
+    }
 
     public bool IsReserved(Uri node, string canonicalModel)
     {

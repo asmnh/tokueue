@@ -14,7 +14,10 @@ public sealed record MachineObservation(
     MachineMode Mode,
     MachineAvailability Availability,
     int? MaxResidentModels,
-    IReadOnlyList<MachineModel> Models);
+    IReadOnlyList<MachineModel> Models)
+{
+    public bool UsesAutomaticMemoryEviction { get; init; }
+}
 
 public sealed record MachineModel(
     string Id,

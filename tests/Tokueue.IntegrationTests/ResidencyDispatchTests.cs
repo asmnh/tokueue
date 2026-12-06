@@ -23,6 +23,61 @@ namespace Tokueue.IntegrationTests;
 public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>
 {
     [Fact]
+    public async Task The_idle_router_restores_the_model_with_the_most_recent_dispatches()
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = limit.Token;
+        var connectionString = await postgres.CreateDatabaseAsync(token);
+        var backend = new RouterBackend(connectionString, allowIdleControls: true);
+        await using var api = Start(connectionString, backend).WithWebHostBuilder(builder => builder.ConfigureAppConfiguration(
+            (_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Routing:Residency:IdleCheckIntervalMs"] = "500"
+            })));
+        using var client = CreateClient(api);
+
+        // These rows would make beta win if old, foreign-host, or unsent assignments counted.
+        var factory = api.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>();
+        await using (var database = await factory.CreateDbContextAsync(token))
+        {
+            var now = DateTimeOffset.UtcNow;
+            foreach (var (rig, assignedAt, sent) in new[]
+            {
+                ("local", now.AddHours(-25), true), ("other", now.AddHours(-1), true), ("local", now.AddHours(-1), false)
+            })
+            {
+                for (var index = 0; index < 3; index++)
+                {
+                    database.StatusExecutions.Add(new StatusExecution
+                    {
+                        Id = Guid.NewGuid(), Rig = rig, Model = "beta", ModelGroup = "second",
+                        AssignedAt = assignedAt, DispatchedAt = sent ? assignedAt : null
+                    });
+                }
+            }
+            await database.SaveChangesAsync(token);
+        }
+
+        foreach (var group in new[] { "default", "default", "second" })
+        {
+            using var completed = await Complete(client, group, token);
+            completed.StatusCode.Should().Be(HttpStatusCode.OK);
+        }
+
+        while (!backend.Controls.Contains("unload:beta"))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+        }
+        while (backend.Controls.Count(step => step == "load:alpha") < 2)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+        }
+        backend.Controls.Should().Equal("load:alpha", "infer:alpha", "infer:alpha", "defer-unload:alpha",
+            "unload:alpha", "load:beta", "infer:beta", "unload:beta", "load:alpha");
+    }
+
+    [Fact]
     public async Task An_accepted_submission_restarts_safely_after_a_crash_during_model_preparation()
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -608,7 +663,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
     private sealed class RouterBackend(
         string connectionString, bool deferAlpha = false, bool rejectAlpha = false, int readyContextTokens = 1024,
-        int slots = 1, int? residentLimit = null, bool aliasMoved = false, bool betaLoaded = false)
+        int slots = 1, int? residentLimit = null, bool aliasMoved = false, bool betaLoaded = false, bool allowIdleControls = false)
         : IInferenceMachineClient, IInferenceClient
     {
         private readonly ConcurrentDictionary<string, MachineResidency> states = new(StringComparer.Ordinal)
@@ -713,6 +768,10 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         private async Task VerifyQueuedDuringPreparationAsync(CancellationToken token)
         {
+            if (allowIdleControls)
+            {
+                return;
+            }
             (await CountAsync(connectionString, """SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, token))
                 .Should().BeGreaterThan(0);
         }

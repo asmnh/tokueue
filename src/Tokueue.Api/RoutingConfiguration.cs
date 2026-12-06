@@ -36,7 +36,7 @@ public sealed record RoutingConfiguration(
         {
             ["Observation"] = new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes" }
                 .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
-            ["Residency"] = new[] { "PreparationTimeoutMs", "PollIntervalMs", "LoadSampleMaxAgeMs" }
+            ["Residency"] = new[] { "PreparationTimeoutMs", "PollIntervalMs", "LoadSampleMaxAgeMs", "IdleCheckIntervalMs" }
                 .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
             ["Downloads"] = new[] { "Enabled" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
             ["AsyncExecution"] = new[] { "MaxInterruptedRetries" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase)
@@ -170,7 +170,11 @@ public sealed record RoutingConfiguration(
     private static ResidencyOptions ReadResidency(IConfigurationSection section) =>
         new(TimeSpan.FromMilliseconds(ReadInt(section, "PreparationTimeoutMs") ?? ResidencyDefaults.PreparationTimeout.TotalMilliseconds),
             TimeSpan.FromMilliseconds(ReadInt(section, "PollIntervalMs") ?? ResidencyDefaults.PollInterval.TotalMilliseconds),
-            TimeSpan.FromMilliseconds(ReadInt(section, "LoadSampleMaxAgeMs") ?? ResidencyDefaults.LoadSampleMaxAge.TotalMilliseconds));
+            TimeSpan.FromMilliseconds(ReadInt(section, "LoadSampleMaxAgeMs") ?? ResidencyDefaults.LoadSampleMaxAge.TotalMilliseconds))
+        {
+            IdleCheckInterval = TimeSpan.FromMilliseconds(
+                ReadInt(section, "IdleCheckIntervalMs") ?? ResidencyDefaults.IdleCheckInterval.TotalMilliseconds)
+        };
 
     private static int? ReadInt(IConfigurationSection section, string field, int minimum = 1)
     {
