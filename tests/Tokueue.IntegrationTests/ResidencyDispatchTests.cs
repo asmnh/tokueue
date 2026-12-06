@@ -420,6 +420,92 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         backend.Controls.Should().Equal("load:alpha", "infer:alpha");
     }
 
+    [Fact]
+    public async Task Highest_priority_dispatches_first_when_the_rig_recovers_after_cancellation()
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = limit.Token;
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var connectionString = await postgres.CreateDatabaseAsync(token);
+        var releaseInference = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProbe = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inferredPrompts = new ConcurrentQueue<string>();
+        var pauseNextProbe = 0;
+        var backend = new RouterBackend(connectionString)
+        {
+            ReleaseInference = releaseInference,
+            OnInference = request =>
+            {
+                using var body = JsonDocument.Parse(request.Body);
+                inferredPrompts.Enqueue(body.RootElement.GetProperty("messages")[0].GetProperty("content").GetString()!);
+            },
+            BeforeObserve = async cancellationToken =>
+            {
+                if (Interlocked.Exchange(ref pauseNextProbe, 0) != 0)
+                {
+                    probeStarted.TrySetResult();
+                    await releaseProbe.Task.WaitAsync(cancellationToken);
+                }
+            }
+        };
+        using var logs = new TraceLogs();
+        await using var api = Start(connectionString, backend, manualObservations: true).WithWebHostBuilder(builder =>
+        {
+            builder.ConfigureLogging(logging => logging.AddProvider(logs));
+            builder.ConfigureTestServices(services => services.AddSingleton<TimeProvider>(new FixedClock(DateTimeOffset.UtcNow)));
+        });
+        using var client = CreateClient(api);
+        using var urgentClient = CreateClient(api);
+        urgentClient.DefaultRequestHeaders.Add("X-ExpectedLatency", "immediate");
+        urgentClient.DefaultRequestHeaders.Add("X-Async", "true");
+        urgentClient.DefaultRequestHeaders.Add("X-CallbackUrl", "https://callbacks.example");
+
+        var publisher = api.Services.GetRequiredService<DispatchObservations>();
+        var pair = new DispatchPair("local", "local");
+        var available = new Dictionary<DispatchPair, DispatchObservation> { [pair] = new(CanonicalModel: "alpha") };
+        publisher.Publish(available);
+        var blocker = Complete(client, "default", caller.Token, prompt: "blocker");
+        await backend.InferenceStarted.Task.WaitAsync(token);
+        var conversation = Complete(client, "default", token, prompt: "conversation");
+        using var immediate = await Complete(urgentClient, "default", token, prompt: "immediate");
+        immediate.StatusCode.Should().Be(HttpStatusCode.Created);
+        var urgentId = RequestId(immediate);
+        while (await CountAsync(connectionString, """SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, token) < 2)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+        }
+
+        Interlocked.Exchange(ref pauseNextProbe, 1);
+        await caller.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => blocker);
+        await probeStarted.Task.WaitAsync(token);
+        publisher.Publish(new Dictionary<DispatchPair, DispatchObservation> { [pair] = new(CanDispatch: false) });
+        releaseInference.SetResult();
+        releaseProbe.SetResult();
+        while (!logs.Has("NextAttemptAt", "RequestId", urgentId))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+        }
+
+        publisher.Publish(available);
+        while (inferredPrompts.Count < 2)
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+        }
+        inferredPrompts.Take(2).Should().Equal("blocker", "immediate");
+
+        using var completed = await conversation;
+        completed.StatusCode.Should().Be(HttpStatusCode.OK);
+        while (!logs.Has("DispatchOutcome", "RequestId", urgentId))
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(20), token);
+        }
+
+        inferredPrompts.Should().Equal("blocker", "immediate", "conversation");
+    }
+
     private static Guid RequestId(HttpResponseMessage response) => Guid.Parse(response.Headers.GetValues("X-Request-Id").Single());
 
     private static void AssertFallback(TraceLogs logs, HttpResponseMessage response, int deferredAttempts)
@@ -507,13 +593,18 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
     }
 
     private static Task<HttpResponseMessage> Complete(
-        HttpClient client, string model, CancellationToken token, int? maxCompletionTokens = null) =>
+        HttpClient client, string model, CancellationToken token, int? maxCompletionTokens = null, string prompt = "Hello.") =>
         client.PostAsJsonAsync("/v1/chat/completions", new
         {
             model,
-            messages = new[] { new { role = "user", content = "Hello." } },
+            messages = new[] { new { role = "user", content = prompt } },
             max_completion_tokens = maxCompletionTokens
         }, token);
+
+    private sealed class FixedClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
 
     private sealed class RouterBackend(
         string connectionString, bool deferAlpha = false, bool rejectAlpha = false, int readyContextTokens = 1024,
@@ -538,8 +629,16 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         public bool AlphaColdStartAllowed { get; init; } = true;
         public bool DenyAlphaLoad { get; init; }
 
-        public Task<MachineObservation> ObserveAsync(Uri baseUrl, CancellationToken cancellationToken) =>
-            Task.FromResult(new MachineObservation(DateTimeOffset.UtcNow, MachineMode.Router, MachineAvailability.Ready,
+        public Func<CancellationToken, Task>? BeforeObserve { get; init; }
+        public Action<InferenceRequest>? OnInference { get; init; }
+
+        public async Task<MachineObservation> ObserveAsync(Uri baseUrl, CancellationToken cancellationToken)
+        {
+            if (BeforeObserve is { } beforeObserve)
+            {
+                await beforeObserve(cancellationToken);
+            }
+            return new MachineObservation(DateTimeOffset.UtcNow, MachineMode.Router, MachineAvailability.Ready,
                 residentLimit ?? (deferAlpha ? 2 : 1), states.Select(entry =>
                 {
                     string[] aliases = entry.Key == (aliasMoved ? "beta" : "alpha") ? ["alpha-alias"] : [];
@@ -547,7 +646,8 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
                         ? new MachineModel(entry.Key, aliases, entry.Value, slots, 0, readyContextTokens)
                         : new MachineModel(entry.Key, aliases, entry.Value,
                             ColdStartAllowed: entry.Key != "alpha" || AlphaColdStartAllowed);
-                }).ToArray()));
+                }).ToArray());
+        }
 
         public async Task<MachineOperationResult> LoadModelAsync(Uri baseUrl, string model, CancellationToken token)
         {
@@ -590,6 +690,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
         public async Task<InferenceResponse> CompleteChatAsync(InferenceRequest request, CancellationToken token)
         {
+            OnInference?.Invoke(request);
             (await CountAsync(connectionString, """SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Dispatching' """, token))
                 .Should().BeGreaterThan(0);
             LastInferenceModel = request.Model;
