@@ -284,6 +284,27 @@ Open `/status` for live routing, queue waits, source cohorts, and fleet performa
 
 Live views poll every two seconds and keep the last successful snapshot visible with its age during outages. History and performance refresh at bucket boundaries. The API returns timestamps as ISO 8601 instants and times or durations in seconds. Null means unknown or inapplicable. A storage outage returns a structured `/health` response and HTTP 503 from data endpoints when they depend on PostgreSQL. Unsupported filters return HTTP 400.
 
+### Dashboard development
+
+The dashboard source is in `src/Tokueue.Status.Web`. Vue single-file components render the dashboard. The Pinia store owns API snapshots, shared filters, request cancellation, and polling. The Vue app uses the existing public status endpoints.
+
+Install Node.js 24 LTS or newer for local builds. `dotnet build` and `dotnet publish` restore the locked npm dependencies and build the dashboard automatically. The Dockerfile builds the dashboard in a temporary Node stage, publishes with the .NET SDK, and packages the compiled assets in the Kestrel runtime image.
+
+For frontend hot reload, run the API with the database and bootstrap configuration above. The Vite development server proxies status API requests to the local Kestrel instance.
+
+```sh
+dotnet run --project src/Tokueue.Api --no-launch-profile --urls http://127.0.0.1:5080
+```
+
+In a second terminal, start Vite and open `/status/` on the address it prints. Set `TOKUEUE_STATUS_API_ORIGIN` before starting Vite if Kestrel uses a different address.
+
+```sh
+npm ci --prefix src/Tokueue.Status.Web
+npm run dev --prefix src/Tokueue.Status.Web
+```
+
+Run the dashboard unit tests with `npm test --prefix src/Tokueue.Status.Web`.
+
 ### Queue forecast
 
 Wait measures admission to inference dispatch, including model preparation. The estimate projects the current queue with a new request of the selected latency class and group, without assuming request-specific prompt size, capabilities, preferences, or cache affinity for that new request. An unfiltered arrival considers all enabled groups. Mode narrows the reported cohort. Both modes compete for the same resources. Existing queued work keeps its actual eligibility and scheduler score inputs.

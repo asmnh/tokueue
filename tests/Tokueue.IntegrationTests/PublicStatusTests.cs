@@ -315,6 +315,22 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
                 Assert.False(write.IsSuccessStatusCode);
             }
 
+            using var shell = await client.GetAsync("/status", cancellation);
+            Assert.Equal("no-cache", shell.Headers.CacheControl?.ToString());
+            var html = await shell.Content.ReadAsStringAsync(cancellation);
+            Assert.Contains("id=\"app\"", html);
+            var assetUrls = System.Text.RegularExpressions.Regex.Matches(html, """(?:src|href)="(/status/assets/[^"]+)(?=")""")
+                .Select(match => match.Groups[1].Value).ToArray();
+            Assert.Contains(assetUrls, path => path.EndsWith(".js", StringComparison.Ordinal));
+            Assert.Contains(assetUrls, path => path.EndsWith(".css", StringComparison.Ordinal));
+            foreach (var assetUrl in assetUrls)
+            {
+                using var asset = await client.GetAsync(assetUrl, cancellation);
+                Assert.Equal(HttpStatusCode.OK, asset.StatusCode);
+                Assert.Contains("immutable", asset.Headers.CacheControl!.ToString());
+                Assert.NotEqual("text/html", asset.Content.Headers.ContentType?.MediaType);
+            }
+
             var body = new { model = "default", messages = new[] { new { role = "user", content = privatePrompt } }, prompt_cache_key = privateCache };
             using var anonymous = await client.PostAsJsonAsync("/v1/chat/completions", body, cancellation);
             Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);

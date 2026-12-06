@@ -8,11 +8,25 @@ internal static class StatusEndpoints
 {
     public static void MapPublicStatus(this WebApplication app)
     {
-        app.UseStaticFiles();
-        app.MapGet("/status", (IWebHostEnvironment environment) =>
+        app.UseStaticFiles(new StaticFileOptions
+        {
+            OnPrepareResponse = asset =>
+            {
+                if (asset.Context.Request.Path.StartsWithSegments("/status/assets"))
+                {
+                    asset.Context.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
+                }
+                else if (asset.Context.Request.Path.StartsWithSegments("/status"))
+                {
+                    asset.Context.Response.Headers.CacheControl = "no-cache";
+                }
+            }
+        });
+        app.MapMethods("/status", [HttpMethods.Get, HttpMethods.Head], (HttpContext http, IWebHostEnvironment environment) =>
         {
             IFileInfo page = environment.WebRootFileProvider.GetFileInfo("status/index.html");
-            return Results.Stream(page.CreateReadStream(), "text/html; charset=utf-8");
+            http.Response.Headers.CacheControl = "no-cache";
+            return page.Exists ? Results.Stream(page.CreateReadStream(), "text/html; charset=utf-8") : Results.NotFound();
         }).AllowAnonymous();
 
         var api = app.MapGroup("/api/status/v1").AllowAnonymous();

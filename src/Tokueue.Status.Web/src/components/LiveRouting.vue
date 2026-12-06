@@ -1,0 +1,106 @@
+<script setup>
+import { computed } from 'vue'
+import { useStatusStore } from '../stores/status.js'
+import { count, elapsed } from '../format.js'
+import { modelKey, sourceLabels } from '../routing.js'
+import RoutingMap from './RoutingMap.vue'
+
+const status = useStatusStore()
+const live = computed(() => status.live.data)
+const routes = computed(() => status.route)
+const sources = computed(() => sourceLabels(live.value, routes.value.source))
+const rig = computed(() => live.value?.rigs.find(item => item.rig === routes.value.rig))
+const residents = computed(() => rig.value?.models.filter(model => ['resident', 'loading', 'sleeping'].includes(model.state)) ?? [])
+const modelOptions = computed(() => (live.value?.rigs ?? [])
+  .filter(item => !routes.value.rig || item.rig === routes.value.rig)
+  .flatMap(item => item.models.map(model => ({
+    value: modelKey(item.rig, model.model),
+    label: item.rig + ' / ' + model.model,
+  }))))
+const requests = computed(() => status.running.data?.requests ?? [])
+const filtered = computed(() => routes.value.source || routes.value.rig || routes.value.model)
+
+function chooseModel(value) {
+  if (!value) {
+    status.selectRoute({ model: '' })
+    return
+  }
+  const [rigId, model] = JSON.parse(value)
+  status.selectRoute({ rig: rigId, model })
+}
+
+function chooseNode(node) {
+  if (node.kind === 'model') {
+    status.selectRoute({ rig: node.rig, model: node.selected ? '' : node.value })
+  } else {
+    status.selectRoute({ [node.kind]: node.selected ? '' : node.value, ...(node.kind === 'rig' && { model: '' }) })
+  }
+}
+</script>
+
+<template>
+  <section id="routing" aria-labelledby="routing-title">
+    <div class="section-title">
+      <h2 id="routing-title">Live routing</h2>
+      <ul class="legend">
+        <li><i class="swatch running"></i>Running</li><li><i class="swatch preparing"></i>Preparing</li>
+        <li><i class="swatch queued"></i>Queued</li><li><i class="swatch idle"></i>Idle</li>
+      </ul>
+    </div>
+    <div class="panel map-panel">
+      <div class="map-filters">
+        <label>Source
+          <select id="route-source" aria-label="Source app" :value="routes.source" @change="status.selectRoute({ source: $event.target.value })">
+            <option value="">All sources</option><option v-for="source in sources" :key="source" :value="source">{{ source }}</option>
+          </select>
+        </label>
+        <label>Rig
+          <select id="route-rig" aria-label="Route rig" :value="routes.rig" @change="status.selectRoute({ rig: $event.target.value, model: '' })">
+            <option value="">All rigs</option><option v-for="item in live?.rigs" :key="item.rig" :value="item.rig">{{ item.rig }}</option>
+          </select>
+        </label>
+        <label>Model
+          <select id="route-model" aria-label="Model on rig" :value="routes.model ? modelKey(routes.rig, routes.model) : ''" @change="chooseModel($event.target.value)">
+            <option value="">All models</option><option v-for="item in modelOptions" :key="item.value" :value="item.value">{{ item.label }}</option>
+          </select>
+        </label>
+        <button id="clear-route" type="button" class="quiet" :disabled="!filtered" @click="status.clearRoute()">Clear selection</button>
+      </div>
+      <RoutingMap :live="live" :filter="routes" @select="chooseNode" />
+      <div v-if="rig" id="rig-inspector" class="rig-inspector">
+        <strong>{{ rig.rig }} · </strong>Slots {{ count(rig.slots.busy) }} / {{ count(rig.slots.capacity) }} busy
+        · {{ count(rig.slots.reserved) }} reserved · Observed {{ elapsed(rig.observation.ageSeconds) }} ago
+        <div>{{ residents.length ? residents.map(model => `${model.model} (${model.state})`).join(' · ') : 'No resident or loading models observed' }}</div>
+      </div>
+    </div>
+    <div class="subheading">
+      <h3>Active requests</h3>
+      <span id="request-count">
+        <template v-if="status.running.error && status.running.data">Last request list · refresh unavailable</template>
+        <template v-else-if="status.running.data">{{ count(requests.length) }}{{ status.running.data.truncated ? '+ requests' : requests.length === 1 ? ' request' : ' requests' }}</template>
+      </span>
+    </div>
+    <div class="table-wrap panel" tabindex="0" aria-label="Active requests table">
+      <table class="requests">
+        <thead><tr>
+          <th>Source</th><th>Latency</th><th>Mode</th><th>Requested group</th><th>Rig</th><th>Model</th><th>Phase</th>
+          <th>Queue wait</th><th>Execution</th><th>Input est.</th><th>Output limit</th><th>First token</th><th>Generated</th><th>Live tok/s</th>
+        </tr></thead>
+        <tbody id="requests">
+          <tr v-for="(item, index) in requests" :key="index">
+            <td>{{ item.source }}</td><td>{{ item.latencyClass }}</td><td>{{ item.mode }}</td><td>{{ item.modelGroup }}</td>
+            <td>{{ item.rig }}</td><td>{{ item.model }}</td><td><span :class="['phase', item.phase]">{{ item.phase }}</span></td>
+            <td>{{ elapsed(item.queueWaitSeconds) }}</td><td>{{ elapsed(item.executionSeconds) }}</td><td>{{ count(item.estimatedInputTokens) }}</td>
+            <td>{{ count(item.requestedOutputLimit) }}</td><td>{{ elapsed(item.firstTokenSeconds) }}</td>
+            <td>{{ count(item.generatedTokens) }}</td><td>{{ count(item.outputTokensPerSecond) }}</td>
+          </tr>
+          <tr v-if="!requests.length">
+            <td class="empty" colspan="14">
+              {{ status.running.error && !status.running.data ? 'Request list unavailable.' : status.running.data ? 'No active requests match this selection.' : 'Waiting for active requests' }}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+</template>

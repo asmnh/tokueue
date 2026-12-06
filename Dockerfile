@@ -1,8 +1,16 @@
+FROM --platform=$BUILDPLATFORM node:24-alpine AS status-ui
+WORKDIR /status-ui
+COPY src/Tokueue.Status.Web/package.json src/Tokueue.Status.Web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY src/Tokueue.Status.Web/ ./
+RUN npm run build
+
 FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /source
 COPY global.json Directory.Build.props Directory.Packages.props ./
 COPY src/ src/
-RUN dotnet publish src/Tokueue.Api -c Release -o /app/publish -p:UseAppHost=false
+COPY --from=status-ui /status-ui/dist/ src/Tokueue.Api/wwwroot/status/
+RUN dotnet publish src/Tokueue.Api -c Release -o /app/publish -p:UseAppHost=false -p:BuildStatusUi=false
 
 FROM mcr.microsoft.com/dotnet/aspnet:11.0
 WORKDIR /app
