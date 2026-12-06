@@ -205,7 +205,8 @@ public sealed partial class ModelResidency(
         return Preparation.Deferred;
     }
 
-    private async Task<Preparation> LoadAsync(Node node, DispatchTarget target, MachineModel model, CancellationToken token)
+    private async Task<Preparation> LoadAsync(
+        Node node, DispatchTarget target, MachineModel model, CancellationToken token, Func<bool>? stillInterested = null)
     {
         token.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
@@ -220,14 +221,15 @@ public sealed partial class ModelResidency(
         }
         return result switch
         {
-            MachineOperationResult.Accepted => await WaitForLoadAsync(node, target, model.Id, started, token),
+            MachineOperationResult.Accepted => await WaitForLoadAsync(node, target, model.Id, started, token, stillInterested),
             MachineOperationResult.Unavailable or MachineOperationResult.DownloadPolicyDenied => Preparation.Deferred,
-            MachineOperationResult.Rejected => await ClassifyRejectionAsync(node, target, model.Id, token),
+            MachineOperationResult.Rejected => await ClassifyRejectionAsync(node, target, model.Id, token, stillInterested),
             _ => Preparation.Failed
         };
     }
 
-    private async Task<Preparation> ClassifyRejectionAsync(Node node, DispatchTarget target, string modelId, CancellationToken token)
+    private async Task<Preparation> ClassifyRejectionAsync(
+        Node node, DispatchTarget target, string modelId, CancellationToken token, Func<bool>? stillInterested)
     {
         var observed = await machine.ObserveAsync(target.BaseUrl, token);
         var model = FindModel(observed, modelId);
@@ -241,7 +243,7 @@ public sealed partial class ModelResidency(
         }
         if (model.Residency == MachineResidency.Loading)
         {
-            return await WaitForLoadAsync(node, target, model.Id, null, token);
+            return await WaitForLoadAsync(node, target, model.Id, null, token, stillInterested);
         }
         if (!CanStartCold(model) || observed.Mode != MachineMode.Router)
         {
@@ -254,7 +256,8 @@ public sealed partial class ModelResidency(
             : Preparation.Failed;
     }
 
-    private async Task<MachineObservation?> EvictAsync(Node node, DispatchTarget target, string model, CancellationToken token)
+    private async Task<MachineObservation?> EvictAsync(
+        Node node, DispatchTarget target, string model, CancellationToken token, Func<bool>? stillInterested = null)
     {
         token.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
@@ -272,7 +275,7 @@ public sealed partial class ModelResidency(
             return null;
         }
 
-        while (true)
+        while (stillInterested?.Invoke() != false)
         {
             var observation = await machine.ObserveAsync(target.BaseUrl, token);
             if (observation.Availability == MachineAvailability.Ready &&
@@ -285,12 +288,13 @@ public sealed partial class ModelResidency(
             }
             await Task.Delay(options.PollInterval, clock, token);
         }
+        return null;
     }
 
     private async Task<Preparation> WaitForLoadAsync(
-        Node node, DispatchTarget target, string model, long? started, CancellationToken token)
+        Node node, DispatchTarget target, string model, long? started, CancellationToken token, Func<bool>? stillInterested = null)
     {
-        while (true)
+        while (stillInterested?.Invoke() != false)
         {
             var observed = await machine.ObserveAsync(target.BaseUrl, token);
             var ready = FindModel(observed, model);
@@ -319,6 +323,7 @@ public sealed partial class ModelResidency(
             }
             await Task.Delay(options.PollInterval, clock, token);
         }
+        return Preparation.Deferred;
     }
 
     private void ReconcilePendingChange(Node node, MachineObservation observation)
@@ -440,6 +445,8 @@ public sealed partial class ModelResidency(
         private long activityVersion;
         public long? IdleSince { get; set; }
         public (long Pins, long Reservations)? LastIdleVersion { get; set; }
+        public Task IdleCheck { get; set; } = Task.CompletedTask;
+        public long ObservedActivityVersion;
 
         public long? IdleVersion()
         {

@@ -89,9 +89,8 @@ public sealed class FleetObserver(
                     }
                 }
 
-                if (idleModels is not null && targets.Length > 0 && idleCheck.IsCompleted)
+                if (idleModels is not null && targets.Length > 0)
                 {
-                    await idleCheck;
                     idleCheck = idleModels.CheckAsync(physical.BaseUrl, observation, targets, stoppingToken);
                 }
             }

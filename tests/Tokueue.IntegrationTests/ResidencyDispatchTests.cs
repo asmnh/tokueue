@@ -56,10 +56,15 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
                     });
                 }
             }
+            database.StatusExecutions.Add(new StatusExecution
+            {
+                Id = Guid.NewGuid(), Rig = "local", Model = "local", ModelGroup = "default",
+                AssignedAt = now.AddHours(-25), DispatchedAt = now.AddHours(-23)
+            });
             await database.SaveChangesAsync(token);
         }
 
-        foreach (var group in new[] { "default", "default", "second" })
+        foreach (var group in new[] { "default", "second" })
         {
             using var completed = await Complete(client, group, token);
             completed.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -73,7 +78,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
         {
             await Task.Delay(TimeSpan.FromMilliseconds(20), token);
         }
-        backend.Controls.Should().Equal("load:alpha", "infer:alpha", "infer:alpha", "defer-unload:alpha",
+        backend.Controls.Should().Equal("load:alpha", "infer:alpha", "defer-unload:alpha",
             "unload:alpha", "load:beta", "infer:beta", "unload:beta", "load:alpha");
     }
 

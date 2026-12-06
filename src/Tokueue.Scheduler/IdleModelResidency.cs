@@ -7,49 +7,60 @@ public sealed record ModelUsage(DispatchTarget Target, long Executions, DateTime
 
 public sealed partial class ModelResidency
 {
-    // Called by the observer once per physical endpoint, with at most one check in flight.
-    public async Task ReconcileIdleAsync(Uri address, MachineObservation observation,
+    // Called by one probe loop per physical endpoint. Keep tracking activity while a check runs.
+    public Task ReconcileIdleAsync(Uri address, MachineObservation observation,
         Func<CancellationToken, Task<ModelUsage[]>> readUsage, CancellationToken stoppingToken)
     {
         var physical = DispatchTarget.PhysicalNodeKey(address);
         if (!nodes.TryGetValue(physical, out var node))
         {
-            return;
+            return Task.CompletedTask;
         }
 
         var activity = IdleVersion(node, physical);
-        if (activity is null || !IsIdleRouter(node, observation))
+        if (activity is null || !IsIdleRouter(node, observation, allowLoading: !node.IdleCheck.IsCompleted))
         {
             node.IdleSince = null;
-            return;
+            Interlocked.Increment(ref node.ObservedActivityVersion);
+            return node.IdleCheck;
         }
         if (node.IdleSince is not long since || node.LastIdleVersion != activity)
         {
             node.IdleSince = clock.GetTimestamp();
             node.LastIdleVersion = activity;
-            return;
+            return node.IdleCheck;
         }
-        if (clock.GetElapsedTime(since) < options.IdleCheckInterval)
+        if (clock.GetElapsedTime(since) < options.IdleCheckInterval || !node.IdleCheck.IsCompleted ||
+            !IsIdleRouter(node, observation))
         {
-            return;
+            return node.IdleCheck;
         }
 
         node.IdleSince = clock.GetTimestamp();
+        var observedActivity = Volatile.Read(ref node.ObservedActivityVersion);
+        bool StillIdle() => IdleVersion(node, physical) == activity &&
+            Volatile.Read(ref node.ObservedActivityVersion) == observedActivity;
+        node.IdleCheck = RunIdleCheckAsync(node, address, physical, readUsage, StillIdle, stoppingToken);
+        return node.IdleCheck;
+    }
+
+    private async Task RunIdleCheckAsync(Node node, Uri address, string physical,
+        Func<CancellationToken, Task<ModelUsage[]>> readUsage, Func<bool> stillIdle, CancellationToken stoppingToken)
+    {
         using var limit = new CancellationTokenSource(options.PreparationTimeout, clock);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, stoppingToken);
         var token = deadline.Token;
-        bool StillIdle() => IdleVersion(node, physical) == activity;
         try
         {
             var usage = await readUsage(token);
-            if (usage.Length == 0 || !StillIdle() || !node.Management.Wait(0, token))
+            if (usage.Length == 0 || !stillIdle() || !node.Management.Wait(0, token))
             {
                 return;
             }
 
             try
             {
-                await PreloadAsync(node, address, usage, StillIdle, token);
+                await PreloadAsync(node, address, usage, stillIdle, token);
             }
             finally
             {
@@ -71,65 +82,99 @@ public sealed partial class ModelResidency
         node.IdleVersion() is long pins && (capacity is null ? 0L : capacity.IdleVersion(physical)) is long reservations
             ? (pins, reservations) : null;
 
-    private static bool IsIdleRouter(Node node, MachineObservation observation) =>
+    private static bool IsIdleRouter(Node node, MachineObservation observation, bool allowLoading = false) =>
         observation is { Availability: MachineAvailability.Ready, Mode: MachineMode.Router, UsesAutomaticMemoryEviction: false } &&
         (observation.MaxResidentModels > 0 || observation.MaxResidentModels == 0 && node.MemoryBudgetMiB is not null) &&
-        observation.Models.Where(OccupiesInstance).All(IsIdle);
+        observation.Models.Where(OccupiesInstance).All(model => IsIdle(model) ||
+            (allowLoading && model.Residency == MachineResidency.Loading));
 
     private async Task PreloadAsync(Node node, Uri address, ModelUsage[] usage, Func<bool> stillIdle, CancellationToken token)
     {
         var observation = await machine.ObserveAsync(address, token);
         ReconcilePendingChange(node, observation);
-        if (!IsIdleRouter(node, observation) || node.PendingChange is not null)
+        if (node.PendingChange is not null)
         {
             return;
         }
 
-        var desired = SelectPreloads(node, observation, usage);
-        var retain = desired.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
-        foreach (var (id, target) in desired)
+        var failed = new HashSet<string>(StringComparer.Ordinal);
+        while (stillIdle() && IsIdleRouter(node, observation))
         {
-            while (true)
+            var failureCount = failed.Count;
+            var desired = SelectPreloads(node, observation, usage, failed);
+            var retain = desired.Select(item => item.Id).ToHashSet(StringComparer.Ordinal);
+            foreach (var (id, target) in desired)
             {
-                if (!stillIdle() || !IsIdleRouter(node, observation) ||
-                    FindModel(observation, target.BackendModel) is not { } model || model.Id != id)
-                {
-                    return;
-                }
-                if (IsReady(model))
-                {
-                    break;
-                }
-                if (!CanStartCold(model) || PlanEvictions(node, address, observation, model, retain)
-                        is not { Status: ResidencyStatus.Ready } plan)
-                {
-                    break;
-                }
-                if (plan.Evict.Count == 0)
-                {
-                    if (!stillIdle() || await LoadAsync(node, target, model, token) is not
-                        { Status: ResidencyStatus.Ready, Observation: { } loaded })
-                    {
-                        return;
-                    }
-                    observation = loaded;
-                    continue;
-                }
-
-                var victim = plan.Evict[0];
-                using var eviction = capacity?.TryBeginEviction(address, victim.Id);
-                if (!stillIdle() || node.IsPinned(victim) || capacity is not null && eviction is null ||
-                    await EvictAsync(node, target, victim.Id, token) is not { } latest)
+                var (latest, loadFailed) = await PreloadModelAsync(node, target, id, observation, retain, stillIdle, token);
+                if (latest is null)
                 {
                     return;
                 }
                 observation = latest;
+                if (loadFailed)
+                {
+                    failed.Add(id);
+                    break;
+                }
+            }
+            if (failed.Count == failureCount)
+            {
+                return;
             }
         }
     }
 
+    private async Task<(MachineObservation? Observation, bool LoadFailed)> PreloadModelAsync(
+        Node node, DispatchTarget target, string id, MachineObservation observation, HashSet<string> retain,
+        Func<bool> stillIdle, CancellationToken token)
+    {
+        while (stillIdle() && IsIdleRouter(node, observation))
+        {
+            if (FindModel(observation, target.BackendModel) is not { } model || model.Id != id || IsReady(model))
+            {
+                return (observation, false);
+            }
+            if (!CanPreload(model) || PlanEvictions(node, target.BaseUrl, observation, model, retain)
+                    is not { Status: ResidencyStatus.Ready } plan)
+            {
+                return (observation, false);
+            }
+            if (plan.Evict.Count == 0)
+            {
+                if (!stillIdle())
+                {
+                    break;
+                }
+                var result = await LoadAsync(node, target, model, token, stillIdle);
+                if (result is { Status: ResidencyStatus.Ready, Observation: { } loaded })
+                {
+                    return (loaded, false);
+                }
+                if (node.PendingChange is not null || !stillIdle())
+                {
+                    break;
+                }
+                // Replan around this definitive failure using current inventory.
+                return (await machine.ObserveAsync(target.BaseUrl, token), true);
+            }
+
+            var victim = plan.Evict[0];
+            using var eviction = capacity?.TryBeginEviction(target.BaseUrl, victim.Id);
+            if (!stillIdle() || node.IsPinned(victim) || capacity is not null && eviction is null ||
+                await EvictAsync(node, target, victim.Id, token, stillIdle) is not { } latest)
+            {
+                break;
+            }
+            observation = latest;
+        }
+        return (null, false);
+    }
+
+    private static bool CanPreload(MachineModel model) =>
+        model is { Residency: MachineResidency.Registered, ColdStartAllowed: true };
+
     private static List<(string Id, DispatchTarget Target)> SelectPreloads(
-        Node node, MachineObservation observation, ModelUsage[] usage)
+        Node node, MachineObservation observation, ModelUsage[] usage, HashSet<string> failed)
     {
         var occupied = observation.Models.Where(OccupiesInstance).ToArray();
         if (node.MemoryBudgetMiB is not null && occupied.Any(model => node.Estimate(model) is null))
@@ -143,8 +188,8 @@ public sealed partial class ModelResidency
         long remaining = node.MemoryBudgetMiB ?? int.MaxValue;
         var ranked = usage.Where(entry => entry.Executions > 0)
             .Select(entry => (Usage: entry, Model: FindModel(observation, entry.Target.BackendModel)))
-            .Where(item => item.Model is not null && node.IsKnown(item.Model) &&
-                (IsReady(item.Model) || CanStartCold(item.Model)))
+            .Where(item => item.Model is not null && node.IsKnown(item.Model) && !failed.Contains(item.Model.Id) &&
+                (IsReady(item.Model) || CanPreload(item.Model)))
             .GroupBy(item => item.Model!.Id, StringComparer.Ordinal)
             .OrderByDescending(group => group.Sum(item => item.Usage.Executions))
             .ThenByDescending(group => group.Max(item => item.Usage.LastDispatchedAt))

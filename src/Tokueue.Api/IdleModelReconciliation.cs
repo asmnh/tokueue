@@ -22,8 +22,7 @@ public sealed class IdleModelReconciliation(
         var start = now - TimeSpan.FromDays(1);
         await using var database = await factory.CreateDbContextAsync(token);
         var usage = await database.StatusExecutions
-            .Where(item => item.AssignedAt >= start && item.AssignedAt <= now &&
-                item.DispatchedAt != null && rigs.Contains(item.Rig))
+            .Where(item => item.DispatchedAt >= start && item.DispatchedAt <= now && rigs.Contains(item.Rig))
             .GroupBy(item => new { item.Rig, item.Model })
             .Select(group => new
             {
