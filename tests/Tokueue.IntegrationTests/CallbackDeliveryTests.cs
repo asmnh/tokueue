@@ -23,7 +23,7 @@ using Xunit;
 
 namespace Tokueue.IntegrationTests;
 
-public sealed class CallbackDeliveryTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>, IAsyncLifetime
+public sealed partial class CallbackDeliveryTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>, IAsyncLifetime
 {
     private static CancellationToken TestCancellation => TestContext.Current.CancellationToken;
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);

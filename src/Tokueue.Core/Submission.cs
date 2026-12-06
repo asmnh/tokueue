@@ -44,6 +44,7 @@ public sealed class Submission
     public int? EstimatedPromptTokens { get; set; }
     public int? RequestedCompletionTokens { get; set; }
     public DateTimeOffset AcceptedAt { get; init; }
+    public int InterruptedRetries { get; set; }
     public DateTimeOffset? NextAttemptAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }
     public string? Outcome { get; set; }
