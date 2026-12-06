@@ -597,15 +597,11 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             DELETE FROM "CallbackDeliveries" d USING "Submissions" s WHERE d."SubmissionId" = s."Id" AND s."Mode" = 'Synchronous';
             UPDATE "CallbackDeliveries" d SET "Status" = 'Pending', "AttemptCount" = 2, "NextAttemptAt" = now() + interval '1 minute'
             FROM "Submissions" s WHERE d."SubmissionId" = s."Id" AND s."Status" = 'Succeeded';
-            INSERT INTO "DispatchAttempts" ("Id", "SubmissionId", "ExecutingInstanceId", "NodeId", "ModelId", "Status", "StartedAt")
-            SELECT gen_random_uuid(), "Id", "AcceptingInstanceId", 'local', 'local', 'Started', now() FROM "Submissions"
-            WHERE "Status" = 'Dispatching';
             """);
 
         const string snapshot = """
             SELECT jsonb_build_object(
                 'submissions', (SELECT jsonb_agg(to_jsonb(s) ORDER BY "Id") FROM "Submissions" s),
-                'attempts', (SELECT jsonb_agg(to_jsonb(a) ORDER BY "Id") FROM "DispatchAttempts" a),
                 'deliveries', (SELECT jsonb_agg(to_jsonb(d) ORDER BY "Id") FROM "CallbackDeliveries" d))
             """;
         const string unaffectedSnapshot = """
@@ -614,8 +610,6 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             )
             SELECT jsonb_build_object(
                 'submissions', (SELECT jsonb_agg(to_jsonb(s) ORDER BY "Id") FROM preserved s),
-                'attempts', (SELECT jsonb_agg(to_jsonb(a) ORDER BY a."Id") FROM "DispatchAttempts" a
-                    JOIN preserved s ON s."Id" = a."SubmissionId"),
                 'deliveries', (SELECT jsonb_agg(to_jsonb(d) ORDER BY d."Id") FROM "CallbackDeliveries" d
                     JOIN preserved s ON s."Id" = d."SubmissionId"))
             """;
@@ -625,18 +619,12 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             CREATE FUNCTION refuse_abandon() RETURNS trigger LANGUAGE plpgsql AS $$
             BEGIN
                 IF NOT EXISTS (
-                    SELECT 1 FROM "DispatchAttempts"
-                    WHERE "SubmissionId" = NEW."Id" AND "Status" = 'Interrupted' AND "CompletedAt" IS NOT NULL
-                ) THEN
-                    RAISE EXCEPTION 'Dispatch attempt was not interrupted before updating the submission';
-                END IF;
-                IF NOT EXISTS (
                     SELECT 1 FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
                     WHERE s."Mode" = 'Asynchronous' AND s."Status" = 'Failed' AND d."Status" = 'Pending'
                 ) THEN
                     RAISE EXCEPTION 'Asynchronous recovery did not run in the same transaction';
                 END IF;
-                RAISE EXCEPTION 'Interruption after updating the dispatch attempt';
+                RAISE EXCEPTION 'Interruption after recovering asynchronous work';
             END;
             $$;
             CREATE TRIGGER reject_abandon BEFORE UPDATE OF "Status" ON "Submissions"
@@ -646,7 +634,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         await using (var interrupted = Start(null))
         {
             var error = Assert.Throws<PostgresException>(() => interrupted.CreateClient());
-            error.MessageText.Should().Be("Interruption after updating the dispatch attempt");
+            error.MessageText.Should().Be("Interruption after recovering asynchronous work");
         }
         (await Scalar<string>(snapshot)).Should().Be(beforeRecovery);
         await Execute("""DROP TRIGGER reject_abandon ON "Submissions"; DROP FUNCTION refuse_abandon() """);
@@ -664,17 +652,12 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
                 AND "CompletedAt" = '2026-01-01T00:00:00Z'::timestamptz AND "NextAttemptAt" IS NULL
                 AND "Outcome" = '{"id":"prior-sync","choices":[]}'::jsonb
             """)).Should().Be(1);
-        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Interrupted' AND "CompletedAt" IS NOT NULL """))
-            .Should().Be(2);
-        (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" WHERE "Status" = 'Started' AND "CompletedAt" IS NULL """))
-            .Should().Be(0);
         (await Scalar<long>(
             """
             SELECT COUNT(*) FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
-                JOIN "DispatchAttempts" a ON a."SubmissionId" = s."Id"
             WHERE s."Mode" = 'Asynchronous' AND s."Status" = 'Failed'
-                AND s."Outcome"->'error'->>'code' = 'execution_interrupted' AND a."Outcome" = s."Outcome"
-                AND a."ResponseStatusCode" = 503 AND s."CompletedAt" = a."CompletedAt" AND s."NextAttemptAt" IS NULL
+                AND s."Outcome"->'error'->>'code' = 'execution_interrupted'
+                AND s."CompletedAt" IS NOT NULL AND s."NextAttemptAt" IS NULL
                 AND d."Status" = 'Pending' AND d."NextAttemptAt" = s."CompletedAt" AND d."AttemptCount" = 0
             """)).Should().Be(1);
         (await Scalar<long>(
@@ -709,15 +692,10 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
 
         const string claim = """
             UPDATE "Submissions" SET "Status" = 'Dispatching', "NextAttemptAt" = NULL;
-            INSERT INTO "DispatchAttempts" ("Id", "SubmissionId", "ExecutingInstanceId", "NodeId", "ModelId", "Status", "StartedAt")
-                SELECT gen_random_uuid(), "Id", "AcceptingInstanceId", 'local', 'local', 'Started', now() FROM "Submissions";
             """;
         const string finish = """
             UPDATE "Submissions"
                 SET "Status" = 'Succeeded', "CompletedAt" = '2026-01-01T00:00:00Z'::timestamptz, "Outcome" = '{"choices":[]}'::jsonb;
-            UPDATE "DispatchAttempts"
-                SET "Status" = 'Succeeded', "CompletedAt" = '2026-01-01T00:00:00Z'::timestamptz,
-                    "Outcome" = '{"choices":[]}'::jsonb, "ResponseStatusCode" = 200;
             UPDATE "CallbackDeliveries" SET "Status" = 'Pending', "NextAttemptAt" = '2026-01-01T00:00:00Z'::timestamptz;
             """;
         if (terminalWrite)
@@ -766,25 +744,24 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
         if (terminalWrite && commit)
         {
             (await Scalar<long>("""
-                SELECT COUNT(*) FROM "Submissions" s, "DispatchAttempts" a, "CallbackDeliveries" d
-                WHERE s."Status" = 'Succeeded' AND a."Status" = 'Succeeded' AND d."Status" = 'Pending'
-                    AND s."Outcome" = '{"choices":[]}'::jsonb AND a."Outcome" = s."Outcome"
+                SELECT COUNT(*) FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
+                WHERE s."Status" = 'Succeeded' AND d."Status" = 'Pending'
+                    AND s."Outcome" = '{"choices":[]}'::jsonb
                     AND d."NextAttemptAt" = '2026-01-01T00:00:00Z'::timestamptz
                 """)).Should().Be(1);
         }
         else if (terminalWrite || commit)
         {
             (await Scalar<long>("""
-                SELECT COUNT(*) FROM "Submissions" s, "DispatchAttempts" a, "CallbackDeliveries" d
-                WHERE s."Status" = 'Failed' AND a."Status" = 'Interrupted' AND d."Status" = 'Pending'
-                    AND s."Outcome"->'error'->>'code' = 'execution_interrupted' AND a."Outcome" = s."Outcome"
+                SELECT COUNT(*) FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
+                WHERE s."Status" = 'Failed' AND d."Status" = 'Pending'
+                    AND s."Outcome"->'error'->>'code' = 'execution_interrupted'
                     AND d."NextAttemptAt" = s."CompletedAt"
                 """)).Should().Be(1);
         }
         else
         {
             (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """)).Should().Be(1);
-            (await Scalar<long>("""SELECT COUNT(*) FROM "DispatchAttempts" """)).Should().Be(0);
             (await Scalar<long>("""SELECT COUNT(*) FROM "CallbackDeliveries" WHERE "Status" = 'WaitingForOutcome' """)).Should().Be(1);
         }
     }

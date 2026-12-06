@@ -16,7 +16,7 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261205153711_SubmissionRecovery";
+    public override string LastMigrationId => "20261205155342_RetireDispatchAttempts";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -67,52 +67,6 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
                 b.HasIndex("Status", "NextAttemptAt");
 
                 b.ToTable("CallbackDeliveries");
-            });
-
-        modelBuilder.Entity("Tokueue.Core.DispatchAttempt", b =>
-            {
-                b.Property<Guid>("Id")
-                    .ValueGeneratedOnAdd()
-                    .HasColumnType("uuid");
-
-                b.Property<DateTimeOffset?>("CompletedAt")
-                    .HasColumnType("timestamp with time zone");
-
-                b.Property<Guid>("ExecutingInstanceId")
-                    .HasColumnType("uuid");
-
-                b.Property<TimeSpan?>("InferenceDuration")
-                    .HasColumnType("interval");
-
-                b.Property<string>("ModelId")
-                    .IsRequired()
-                    .HasColumnType("text");
-
-                b.Property<string>("NodeId")
-                    .IsRequired()
-                    .HasColumnType("text");
-
-                b.Property<string>("Outcome")
-                    .HasColumnType("jsonb");
-
-                b.Property<int?>("ResponseStatusCode")
-                    .HasColumnType("integer");
-
-                b.Property<DateTimeOffset>("StartedAt")
-                    .HasColumnType("timestamp with time zone");
-
-                b.Property<string>("Status")
-                    .IsRequired()
-                    .HasColumnType("text");
-
-                b.Property<Guid>("SubmissionId")
-                    .HasColumnType("uuid");
-
-                b.HasKey("Id");
-
-                b.HasIndex("SubmissionId");
-
-                b.ToTable("DispatchAttempts");
             });
 
         modelBuilder.Entity("Tokueue.Core.Submission", b =>
@@ -259,15 +213,6 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
                 b.HasOne("Tokueue.Core.Submission", null)
                     .WithOne("Callback")
                     .HasForeignKey("Tokueue.Core.CallbackDelivery", "SubmissionId")
-                    .OnDelete(DeleteBehavior.Cascade)
-                    .IsRequired();
-            });
-
-        modelBuilder.Entity("Tokueue.Core.DispatchAttempt", b =>
-            {
-                b.HasOne("Tokueue.Core.Submission", null)
-                    .WithMany()
-                    .HasForeignKey("SubmissionId")
                     .OnDelete(DeleteBehavior.Cascade)
                     .IsRequired();
             });

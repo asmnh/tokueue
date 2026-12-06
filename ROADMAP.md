@@ -2,9 +2,7 @@
 
 The first usable release should let an OpenAI client submit a chat completion to a model group, wait while Tokueue finds eligible hardware, and receive the backend result. A caller that opts into asynchronous execution should be able to disconnect after acceptance and receive the result by callback, even across a router restart.
 
-Milestones 1 through 5 are implemented. Tokueue supports synchronous streaming, durable asynchronous execution and callbacks, public model discovery, structured telemetry, and opt-in retention. [Current contract and setup](README.md#chat-completions-contract)
-
-Milestone 6 is planned. It moves per-attempt dispatch tracking into the singleton scheduler and defines how to recover accepted submissions when an inference result is lost.
+Milestones 1 through 6 are implemented. Tokueue supports synchronous streaming, durable asynchronous execution and callbacks, public model discovery, structured telemetry, opt-in retention, and recovery from durable submission and callback state. [Current contract and setup](README.md#chat-completions-contract)
 
 ## Submission contract
 
@@ -84,7 +82,7 @@ The periodic, batched purge is **disabled by default**. When enabled, it applies
 
 Keep the durable promise made by an async `201 Created`: after a restart the caller can still receive a result or an explicit error at the original callback. The scheduler can forget which candidates it tried. PostgreSQL must distinguish work that is safe to start from work that may already have reached llama.cpp.
 
-**Planned PRs, in order**
+**Delivered changes**
 
 1. **Move live dispatch bookkeeping into the scheduler.** Reserve a submission in memory before preparing its model so a second scan cannot select it. Track node and model selection, capacity, per-node deferrals, attempt IDs and timings in process. Emit attempt details in correlated logs. Release machine capacity when inference ends and prevent reselection while the submission awaits a terminal decision. Preserve cancellation on sync disconnect and abandonment of earlier instances’ sync submissions.
 2. **Recover from submission and callback state.** Keep the admitted request, routing inputs, identity, accepting instance and timestamps on the submission. Commit the async submission and its callback destination and delivery ID before returning `201`. Leave the submission `Queued` during model preparation. Immediately before inference, commit a conditional transition to `Dispatching` and confirm it before sending. Store the terminal success or error once on the submission and make its callback pending in the same transaction. Keep delivery state, attempt count, last error, due and completion times on the callback. Add a durable per-submission interrupted-retry count and backfill it before recovery first uses it.

@@ -10,7 +10,6 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
     public DbSet<DatabaseInitialization> DatabaseInitializations => Set<DatabaseInitialization>();
     public DbSet<RoutingOverride> RoutingOverrides => Set<RoutingOverride>();
     public DbSet<Submission> Submissions => Set<Submission>();
-    public DbSet<DispatchAttempt> DispatchAttempts => Set<DispatchAttempt>();
     public DbSet<CallbackDelivery> CallbackDeliveries => Set<CallbackDelivery>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -37,13 +36,6 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
             entity.Property(submission => submission.Outcome).HasColumnType("jsonb");
             entity.HasOne<ApiKey>().WithMany().HasForeignKey(submission => submission.ApiKeyId).OnDelete(DeleteBehavior.Restrict);
             entity.HasIndex(submission => new { submission.Status, submission.NextAttemptAt });
-        });
-
-        builder.Entity<DispatchAttempt>(entity =>
-        {
-            entity.Property(attempt => attempt.Status).HasConversion<string>();
-            entity.Property(attempt => attempt.Outcome).HasColumnType("jsonb");
-            entity.HasOne<Submission>().WithMany().HasForeignKey(attempt => attempt.SubmissionId);
         });
 
         builder.Entity<CallbackDelivery>(entity =>

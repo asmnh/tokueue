@@ -40,11 +40,6 @@ public sealed partial class CallbackDeliveryTests
         var destination = Destination(receiver, "/receive");
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var nodes = new Mock<IInferenceMachineClient>();
-        nodes.Setup(client => client.ObserveAsync(It.IsAny<Uri>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => new MachineObservation(DateTimeOffset.UtcNow, MachineMode.Fixed, MachineAvailability.Ready, 1,
-                [new MachineModel("local", [], MachineResidency.Loaded, TotalSlots: 1, BusySlots: 0, ContextTokens: 2048)]));
-        var inference = new Mock<IInferenceClient>();
         inference.Setup(client => client.CompleteChatAsync(It.IsAny<InferenceRequest>(), It.IsAny<CancellationToken>()))
             .Returns(async (InferenceRequest _, CancellationToken cancellationToken) =>
             {
@@ -121,8 +116,6 @@ public sealed partial class CallbackDeliveryTests
             builder.ConfigureLogging(logging => logging.AddProvider(logs));
             builder.ConfigureServices(services =>
             {
-                services.AddSingleton(nodes.Object);
-                services.AddSingleton(inference.Object);
                 if (interceptor is not null)
                 {
                     services.ConfigureDbContext<TokueueDbContext>(options => options.AddInterceptors(interceptor));
@@ -131,15 +124,14 @@ public sealed partial class CallbackDeliveryTests
         });
     }
 
-    private sealed class LoseOutcomeAcknowledgment(Func<Task> disableDatabase) : DbTransactionInterceptor
+    private sealed class LoseOutcomeAcknowledgment(Func<Task> disableDatabase) : DispatchTransactionInterceptor(ExecutionStatus.Succeeded)
     {
         private int activated;
 
         public override async Task TransactionCommittedAsync(
             DbTransaction transaction, TransactionEndEventData eventData, CancellationToken cancellationToken = default)
         {
-            if (eventData.Context!.ChangeTracker.Entries<DispatchAttempt>().Any(attempt => attempt.Entity.Status == DispatchStatus.Succeeded) &&
-                Interlocked.Exchange(ref activated, 1) == 0)
+            if (TakeTransition(eventData.TransactionId) && Interlocked.Exchange(ref activated, 1) == 0)
             {
                 await disableDatabase();
                 throw new NpgsqlException("Lost the committed inference result acknowledgment.");

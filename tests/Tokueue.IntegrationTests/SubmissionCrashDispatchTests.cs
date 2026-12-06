@@ -24,7 +24,7 @@ public sealed partial class DispatchTests
         bool replyReceived, int priorCalls)
     {
         var beforeSend = new PauseAfterMarkerCommit();
-        var afterReply = new PauseDispatchCommit(DispatchStatus.Succeeded);
+        var afterReply = new PauseDispatchCommit(ExecutionStatus.Succeeded);
         var paused = replyReceived ? afterReply.Started.Task : beforeSend.Committed.Task;
         await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
         Guid submission;
@@ -293,7 +293,7 @@ public sealed partial class DispatchTests
         backend.CallCount.Should().Be(1);
     }
 
-    private sealed class FailMarkerCommit : DbTransactionInterceptor
+    private sealed class FailMarkerCommit() : DispatchTransactionInterceptor(ExecutionStatus.Dispatching)
     {
         private int count;
         public int Count => Volatile.Read(ref count);
@@ -302,8 +302,7 @@ public sealed partial class DispatchTests
             DbTransaction transaction, TransactionEventData eventData, InterceptionResult result,
             CancellationToken cancellationToken = default)
         {
-            if (eventData.Context!.ChangeTracker.Entries<DispatchAttempt>().Any(attempt => attempt.Entity.Status == DispatchStatus.Started) &&
-                Interlocked.Increment(ref count) <= 2)
+            if (TakeTransition(eventData.TransactionId) && Interlocked.Increment(ref count) <= 2)
             {
                 throw new Npgsql.NpgsqlException("The marker failed before COMMIT while PostgreSQL was still reachable.");
             }
@@ -311,7 +310,7 @@ public sealed partial class DispatchTests
         }
     }
 
-    private sealed class PauseAfterMarkerCommit : DbTransactionInterceptor
+    private sealed class PauseAfterMarkerCommit() : DispatchTransactionInterceptor(ExecutionStatus.Dispatching)
     {
         public TaskCompletionSource Committed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -319,7 +318,7 @@ public sealed partial class DispatchTests
         public override async Task TransactionCommittedAsync(
             DbTransaction transaction, TransactionEndEventData eventData, CancellationToken cancellationToken = default)
         {
-            if (eventData.Context!.ChangeTracker.Entries<DispatchAttempt>().Any(attempt => attempt.Entity.Status == DispatchStatus.Started))
+            if (TakeTransition(eventData.TransactionId))
             {
                 Committed.TrySetResult();
                 await Resume.Task.WaitAsync(Deadline, cancellationToken);
@@ -327,7 +326,7 @@ public sealed partial class DispatchTests
         }
     }
 
-    private sealed class LoseDatabaseAtMarker(bool committed, Func<Task> disable) : DbTransactionInterceptor
+    private sealed class LoseDatabaseAtMarker(bool committed, Func<Task> disable) : DispatchTransactionInterceptor(ExecutionStatus.Dispatching)
     {
         private int activated;
         public TaskCompletionSource Offline { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -338,7 +337,7 @@ public sealed partial class DispatchTests
         {
             if (!committed)
             {
-                await DisableAtMarkerAsync(eventData);
+                await DisableAtMarkerAsync(eventData.TransactionId);
             }
             return result;
         }
@@ -346,16 +345,15 @@ public sealed partial class DispatchTests
         public override async Task TransactionCommittedAsync(
             DbTransaction transaction, TransactionEndEventData eventData, CancellationToken cancellationToken = default)
         {
-            if (committed && await DisableAtMarkerAsync(eventData))
+            if (committed && await DisableAtMarkerAsync(eventData.TransactionId))
             {
                 throw new Npgsql.NpgsqlException("Lost the committed dispatch marker acknowledgment.");
             }
         }
 
-        private async Task<bool> DisableAtMarkerAsync(DbContextEventData eventData)
+        private async Task<bool> DisableAtMarkerAsync(Guid transactionId)
         {
-            if (!eventData.Context!.ChangeTracker.Entries<DispatchAttempt>().Any(attempt => attempt.Entity.Status == DispatchStatus.Started) ||
-                Interlocked.Exchange(ref activated, 1) != 0)
+            if (!TakeTransition(transactionId) || Interlocked.Exchange(ref activated, 1) != 0)
             {
                 return false;
             }

@@ -9,10 +9,10 @@ using Xunit;
 
 namespace Tokueue.IntegrationTests;
 
-public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>
+public sealed class SubmissionStoreTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>
 {
     [Fact]
-    public async Task A_pre_migration_asynchronous_row_can_defer_and_finish_with_the_original_delivery()
+    public async Task A_pre_migration_asynchronous_row_can_dispatch_and_finish_with_the_original_delivery()
     {
         var token = TestContext.Current.CancellationToken;
         var connectionString = await postgres.CreateDatabaseAsync(token);
@@ -45,45 +45,38 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
         (await DispatchStore.ReadLegacyPayloadAsync(database, id, token)).Should().Be(payload);
         var demand = new InferenceDemand(64, 15, 20);
         await DispatchStore.SetDemandAsync(database, id, demand, token);
-        (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which.Demand.Should().Be(demand);
+        var current = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
+        current.Demand.Should().Be(demand);
         (await DispatchStore.ReadLegacyPayloadAsync(database, id, token)).Should().BeNull();
+        (await SubmissionStore.ReadQueuedPayloadAsync(database, current, token)).Should().Be(payload);
 
-        var first = Attempt(id, runningInstance, now.AddSeconds(1));
-        (await DispatchStore.ClaimAsync(database, first, token, token)).Should().BeNull();
-        (await DispatchStore.ClaimAsync(database, first, token, token, mode: SubmissionMode.Asynchronous)).Should().NotBeNull();
-        (await DispatchStore.ClaimAsync(database, first, token, token)).Should().BeNull();
-        (await DispatchStore.ClaimAsync(database, first, token, token, stillEligible: () => false)).Should().BeNull();
-        (await DispatchStore.ClaimAsync(database, first, token, token, stillEligible: () => false, mode: SubmissionMode.Asynchronous))
-            .Should().NotBeNull();
-        (await DispatchStore.ReadPayloadAsync(database, first, token, SubmissionMode.Asynchronous)).Should().Be(payload);
-        var due = now.AddSeconds(5);
-        (await DispatchStore.DeferAsync(database, first, now.AddSeconds(2), token, token, SubmissionMode.Asynchronous)).Should().BeTrue();
-        (await DispatchStore.DeferAsync(database, first, now.AddSeconds(2), token, token)).Should().BeFalse();
-        var deferred = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
-        deferred.CanDispatch(runningInstance, now.AddSeconds(2)).Should().BeTrue();
-        deferred.NextAttemptAt.Should().BeNull();
+        var wrongMode = current with { Mode = SubmissionMode.Synchronous };
+        var start = now.AddSeconds(1);
+        (await SubmissionStore.ReadQueuedPayloadAsync(database, wrongMode, token)).Should().BeNull();
+        (await SubmissionStore.MarkDispatchingAsync(database, wrongMode, start, token, token)).Should().BeFalse();
+        (await SubmissionStore.MarkDispatchingAsync(database, current, start, token, token)).Should().BeTrue();
+        (await SubmissionStore.MarkDispatchingAsync(database, current, start, token, token)).Should().BeFalse();
+        (await SubmissionStore.ReadQueuedPayloadAsync(database, current, token)).Should().BeNull();
         (await database.CallbackDeliveries.AsNoTracking().SingleAsync(token)).Status.Should().Be(DeliveryStatus.WaitingForOutcome);
 
-        var next = Attempt(id, runningInstance, due);
-        (await DispatchStore.ClaimAsync(database, next, token, token, mode: SubmissionMode.Asynchronous)).Should().NotBeNull();
-        database.ChangeTracker.Clear();
-        (await DispatchStore.ReadPayloadAsync(database, first, token, SubmissionMode.Asynchronous)).Should().BeNull();
-        first.Status = DispatchStatus.Succeeded;
-        first.Outcome = "{}";
-        first.CompletedAt = due.AddSeconds(1);
-        (await DispatchStore.CompleteAsync(database, first, token, token, SubmissionMode.Asynchronous)).Should().Be(DispatchCompletion.Abandoned);
-        next.Status = DispatchStatus.Succeeded;
-        next.Outcome = "{}";
-        next.CompletedAt = due.AddSeconds(2);
-        (await DispatchStore.CompleteAsync(database, next, token, token, SubmissionMode.Asynchronous)).Should().Be(DispatchCompletion.Committed);
-        (await DispatchStore.CompleteAsync(database, next, token, token)).Should().Be(DispatchCompletion.Abandoned);
-        (await DispatchStore.CompleteAsync(database, next, token, token, SubmissionMode.Asynchronous)).Should().Be(DispatchCompletion.Committed);
+        var completedAt = start.AddSeconds(1);
+        (await SubmissionStore.CompleteExecutionAsync(database, wrongMode, ExecutionStatus.Dispatching,
+            ExecutionStatus.Succeeded, "{}", completedAt, token, token)).Should().Be(DispatchCompletion.Abandoned);
+        (await SubmissionStore.CompleteExecutionAsync(database, current, ExecutionStatus.Queued,
+            ExecutionStatus.Succeeded, "{}", completedAt, token, token)).Should().Be(DispatchCompletion.Abandoned);
+        (await SubmissionStore.CompleteExecutionAsync(database, current, ExecutionStatus.Dispatching,
+            ExecutionStatus.Succeeded, "{}", completedAt, token, token)).Should().Be(DispatchCompletion.Committed);
+        (await SubmissionStore.CompleteExecutionAsync(database, current, ExecutionStatus.Dispatching,
+            ExecutionStatus.Failed, "{\"unexpected\":true}", completedAt.AddSeconds(1), token, token)).Should().Be(DispatchCompletion.Abandoned);
 
         var callback = await database.CallbackDeliveries.AsNoTracking().SingleAsync(token);
         callback.Id.Should().Be(deliveryId);
         callback.Status.Should().Be(DeliveryStatus.Pending);
-        callback.NextAttemptAt.Should().BeCloseTo(next.CompletedAt!.Value, TimeSpan.FromMilliseconds(1));
-        (await database.Submissions.AsNoTracking().SingleAsync(token)).AcceptingInstanceId.Should().Be(accepted);
+        callback.NextAttemptAt.Should().BeCloseTo(completedAt, TimeSpan.FromMilliseconds(1));
+        var stored = await database.Submissions.AsNoTracking().SingleAsync(token);
+        stored.AcceptingInstanceId.Should().Be(accepted);
+        stored.Outcome.Should().Be("{}");
+        stored.CompletedAt.Should().Be(callback.NextAttemptAt);
     }
 
     [Fact]
@@ -109,7 +102,6 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
         var stored = await database.Submissions.AsNoTracking().SingleAsync(token);
         stored.AcceptingInstanceId.Should().Be(accepted);
         stored.Status.Should().Be(ExecutionStatus.Failed);
-        (await database.DispatchAttempts.CountAsync(token)).Should().Be(0);
         var pending = await database.CallbackDeliveries.AsNoTracking().SingleAsync(token);
         pending.Id.Should().Be(delivery.Id);
         pending.Status.Should().Be(DeliveryStatus.Pending);
@@ -117,42 +109,41 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
     }
 
     [Fact]
-    public async Task Deferral_finishes_only_the_claimed_attempt_and_requeues_without_storing_a_delay()
+    public async Task An_unsent_marker_can_requeue_only_the_current_execution()
     {
         var token = TestContext.Current.CancellationToken;
-        var (connectionString, owner, id) = await SeedAsync(token);
+        var (connectionString, owner, _) = await SeedAsync(token);
         await using var database = OpenContext(connectionString);
         var now = DateTimeOffset.UnixEpoch;
+        var current = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
+        var staleRetry = current with { InterruptedRetries = current.InterruptedRetries + 1 };
+        var wrongOwner = current with { Owner = Guid.NewGuid() };
+        var delay = TimeSpan.FromSeconds(3);
+        var retryRequestedAt = now.AddSeconds(1);
+        var retryAt = retryRequestedAt + delay;
 
-        var first = Attempt(id, owner, now);
-        (await DispatchStore.ClaimAsync(database, first, token, token)).Should().NotBeNull();
-        var deferredAt = now.AddSeconds(1);
-
-        var unknown = Attempt(id, owner, now);
-        (await DispatchStore.DeferAsync(database, unknown, deferredAt, token, token)).Should().BeFalse();
-        (await DispatchStore.DeferAsync(database, first, deferredAt, new CancellationToken(true), token))
-            .Should().BeFalse();
-        (await database.Submissions.AsNoTracking().SingleAsync(token)).Status.Should().Be(ExecutionStatus.Dispatching);
-        (await DispatchStore.DeferAsync(database, first, deferredAt, token, token)).Should().BeTrue();
-        (await DispatchStore.DeferAsync(database, first, deferredAt.AddSeconds(10), token, token)).Should().BeTrue();
+        (await SubmissionStore.MarkDispatchingAsync(database, wrongOwner, now, token, token)).Should().BeFalse();
+        (await SubmissionStore.MarkDispatchingAsync(database, staleRetry, now, token, token)).Should().BeFalse();
+        (await SubmissionStore.MarkDispatchingAsync(database, current, now, token, token)).Should().BeTrue();
+        (await SubmissionStore.ReadSettledStatusAsync(database, current, token)).Should().Be(ExecutionStatus.Dispatching);
+        (await SubmissionStore.RequeueUnsentAsync(database, staleRetry, now, delay, token)).Should().BeFalse();
+        (await SubmissionStore.RequeueUnsentAsync(database, current, now, delay, token)).Should().BeTrue();
+        (await SubmissionStore.RequeueUnsentAsync(database, current, retryRequestedAt, delay, token)).Should().BeTrue();
 
         var stored = await database.Submissions.AsNoTracking().SingleAsync(token);
         stored.Status.Should().Be(ExecutionStatus.Queued);
-        stored.NextAttemptAt.Should().BeNull();
+        stored.NextAttemptAt.Should().Be(retryAt);
         stored.Outcome.Should().BeNull();
         stored.CompletedAt.Should().BeNull();
-        var storedAttempt = await database.DispatchAttempts.AsNoTracking().SingleAsync(token);
-        storedAttempt.Status.Should().Be(DispatchStatus.Deferred);
-        storedAttempt.CompletedAt.Should().Be(deferredAt);
-        storedAttempt.InferenceDuration.Should().BeNull();
+        stored.InterruptedRetries.Should().Be(current.InterruptedRetries);
 
+        (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle()
+            .Which.CanDispatch(owner, retryAt.AddSeconds(-1)).Should().BeFalse();
+        (await SubmissionStore.MarkDispatchingAsync(database, current, retryAt.AddSeconds(-1), token, token)).Should().BeFalse();
         var ready = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
-        ready.CanDispatch(owner, deferredAt).Should().BeTrue();
-        ready.CanDispatch(Guid.NewGuid(), deferredAt).Should().BeFalse();
-        var second = Attempt(id, owner, deferredAt);
-        (await DispatchStore.ClaimAsync(database, second, token, token)).Should().NotBeNull();
-        (await DispatchStore.DeferAsync(database, first, deferredAt.AddSeconds(1), token, token)).Should().BeTrue();
-        (await database.Submissions.AsNoTracking().SingleAsync(token)).Status.Should().Be(ExecutionStatus.Dispatching);
+        ready.CanDispatch(owner, retryAt).Should().BeTrue();
+        ready.CanDispatch(Guid.NewGuid(), retryAt).Should().BeFalse();
+        (await SubmissionStore.MarkDispatchingAsync(database, ready, retryAt, token, token)).Should().BeTrue();
     }
 
     [Fact]
@@ -172,41 +163,40 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
     }
 
     [Fact]
-    public async Task A_disconnect_during_deferral_rolls_back_the_submission_and_attempt_updates()
+    public async Task A_disconnect_during_the_dispatch_marker_write_rolls_back_the_transition()
     {
         var token = TestContext.Current.CancellationToken;
         using var caller = new CancellationTokenSource();
-        var (connectionString, owner, id) = await SeedAsync(token);
+        var (connectionString, _, _) = await SeedAsync(token);
         var options = new DbContextOptionsBuilder<TokueueDbContext>().UseNpgsql(connectionString)
-            .AddInterceptors(new CancelAfterDeferring(caller)).Options;
+            .AddInterceptors(new CancelAfterMarkingDispatching(caller)).Options;
         await using var database = new TokueueDbContext(options);
         var now = DateTimeOffset.UtcNow;
-        var attempt = Attempt(id, owner, now);
-        (await DispatchStore.ClaimAsync(database, attempt, caller.Token, token)).Should().NotBeNull();
+        var current = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
 
-        (await DispatchStore.DeferAsync(database, attempt, now, caller.Token, token)).Should().BeFalse();
-        (await database.Submissions.AsNoTracking().SingleAsync(token)).Status.Should().Be(ExecutionStatus.Dispatching);
-        (await database.DispatchAttempts.AsNoTracking().SingleAsync(token)).Status.Should().Be(DispatchStatus.Started);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            SubmissionStore.MarkDispatchingAsync(database, current, now, caller.Token, token));
+        var stored = await database.Submissions.AsNoTracking().SingleAsync(token);
+        stored.Status.Should().Be(ExecutionStatus.Queued);
+        stored.NextAttemptAt.Should().Be(current.NextAttemptAt);
     }
 
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Changed_feasibility_waits_for_an_unresolved_commit_before_reconciling_the_durable_result(bool claim)
+    public async Task Reconciliation_waits_for_an_unresolved_marker_or_terminal_write(bool claim)
     {
         const string outcome = """{"error":{"code":"model_not_eligible"}}""";
         var token = TestContext.Current.CancellationToken;
         var (connectionString, owner, id) = await SeedAsync(token);
-        var attempt = Attempt(id, owner, DateTimeOffset.UnixEpoch);
         await using var original = OpenContext(connectionString);
+        var current = (await DispatchStore.ReadOutstandingAsync(original, token)).Should().ContainSingle().Which;
         await using var transaction = await original.Database.BeginTransactionAsync(token);
         if (claim)
         {
             await original.Database.ExecuteSqlAsync($"""
                 UPDATE "Submissions" SET "Status" = 'Dispatching', "NextAttemptAt" = NULL WHERE "Id" = {id}
                 """, token);
-            original.DispatchAttempts.Add(attempt);
-            await original.SaveChangesAsync(token);
         }
         else
         {
@@ -242,8 +232,8 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
         (await reconciliation).Should().BeTrue();
 
         async Task<bool> ReconcileAsync() => claim
-            ? (await DispatchStore.ClaimAsync(retryDatabase, attempt, token, token, stillEligible: () => false))?.Id == attempt.Id
-            : await DispatchStore.RefuseQueuedAsync(retryDatabase, owner, id, outcome, attempt.StartedAt,
+            ? await SubmissionStore.ReadSettledStatusAsync(retryDatabase, current, token) == ExecutionStatus.Dispatching
+            : await DispatchStore.RefuseQueuedAsync(retryDatabase, owner, id, outcome, DateTimeOffset.UnixEpoch,
                 () => false, token, token);
     }
 
@@ -289,12 +279,12 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
     private static TokueueDbContext OpenContext(string connectionString) =>
         new(new DbContextOptionsBuilder<TokueueDbContext>().UseNpgsql(connectionString).Options);
 
-    private sealed class CancelAfterDeferring(CancellationTokenSource caller) : DbCommandInterceptor
+    private sealed class CancelAfterMarkingDispatching(CancellationTokenSource caller) : DbCommandInterceptor
     {
         public override async ValueTask<int> NonQueryExecutedAsync(
             DbCommand command, CommandExecutedEventData eventData, int result, CancellationToken cancellationToken = default)
         {
-            if (command.CommandText.StartsWith("UPDATE \"DispatchAttempts\"", StringComparison.Ordinal))
+            if (result > 0 && DispatchTransactionInterceptor.IsSubmissionTransition(command, ExecutionStatus.Dispatching))
             {
                 await caller.CancelAsync();
             }
@@ -302,14 +292,4 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
         }
     }
 
-    private static DispatchAttempt Attempt(Guid submission, Guid owner, DateTimeOffset start) => new()
-    {
-        Id = Guid.NewGuid(),
-        SubmissionId = submission,
-        ExecutingInstanceId = owner,
-        NodeId = "local",
-        ModelId = "local",
-        StartedAt = start,
-        Status = DispatchStatus.Started
-    };
 }

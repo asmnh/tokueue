@@ -101,6 +101,8 @@ public sealed partial class DispatchTests
             await Observe(() => Task.FromResult(logs.Has("DispatchOutcome", "RequestId", asyncRequest)));
             var completed = logs.Require("DispatchOutcome", "RequestId", asyncRequest);
             inferenceDuration = (TimeSpan)completed["InferenceDuration"]!;
+            inferenceDuration.Should().BeGreaterThan(TimeSpan.Zero);
+            completed["DispatchAttemptId"].Should().Be(logs.Require("ScanRankingDuration", "RequestId", asyncRequest)["DispatchAttemptId"]);
             completed["SubmissionId"].Should().Be(asyncSubmission);
             completed["RouterInstanceId"].Should().Be(dispatchRouter);
             Volatile.Read(ref received).Should().Be(0);
@@ -136,9 +138,8 @@ public sealed partial class DispatchTests
             second["BackoffDuration"].Should().BeNull();
             second["CallbackOutcome"].Should().Be(DeliveryStatus.Delivered);
             logs.Require("DispatchOutcome", "RequestId", asyncRequest)["InferenceDuration"].Should().Be(inferenceDuration);
-            (await Scalar<TimeSpan>(
-                """SELECT "InferenceDuration" FROM "DispatchAttempts" WHERE "SubmissionId" = @id """, id: asyncSubmission))
-                .Should().BeCloseTo(inferenceDuration, TimeSpan.FromMicroseconds(1));
+            (await Scalar<string>("""SELECT "Status" FROM "Submissions" WHERE "Id" = @id """, id: asyncSubmission))
+                .Should().Be("Succeeded");
             backend.CallCount.Should().Be(2);
             logs.Entries.SelectMany(entry => entry.Values.OfType<string>()).Should().NotContain(value =>
                 value.Contains(privatePrompt) || value.Contains(privateResponse) || value.Contains(Key) ||
