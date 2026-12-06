@@ -57,10 +57,11 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
             .Should().NotBeNull();
         (await DispatchStore.ReadPayloadAsync(database, first, token, SubmissionMode.Asynchronous)).Should().Be(payload);
         var due = now.AddSeconds(5);
-        (await DispatchStore.DeferAsync(database, first, now.AddSeconds(2), due, token, token, SubmissionMode.Asynchronous)).Should().BeTrue();
-        (await DispatchStore.DeferAsync(database, first, now.AddSeconds(2), due, token, token)).Should().BeFalse();
+        (await DispatchStore.DeferAsync(database, first, now.AddSeconds(2), token, token, SubmissionMode.Asynchronous)).Should().BeTrue();
+        (await DispatchStore.DeferAsync(database, first, now.AddSeconds(2), token, token)).Should().BeFalse();
         var deferred = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
-        deferred.CanDispatch(runningInstance, due.AddSeconds(-1)).Should().BeFalse();
+        deferred.CanDispatch(runningInstance, now.AddSeconds(2)).Should().BeTrue();
+        deferred.NextAttemptAt.Should().BeNull();
         (await database.CallbackDeliveries.AsNoTracking().SingleAsync(token)).Status.Should().Be(DeliveryStatus.WaitingForOutcome);
 
         var next = Attempt(id, runningInstance, due);
@@ -116,7 +117,7 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
     }
 
     [Fact]
-    public async Task Deferral_finishes_only_the_claimed_attempt_and_delays_the_next_claim()
+    public async Task Deferral_finishes_only_the_claimed_attempt_and_requeues_without_storing_a_delay()
     {
         var token = TestContext.Current.CancellationToken;
         var (connectionString, owner, id) = await SeedAsync(token);
@@ -126,19 +127,18 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
         var first = Attempt(id, owner, now);
         (await DispatchStore.ClaimAsync(database, first, token, token)).Should().NotBeNull();
         var deferredAt = now.AddSeconds(1);
-        var retryAt = now.AddSeconds(3);
 
         var unknown = Attempt(id, owner, now);
-        (await DispatchStore.DeferAsync(database, unknown, deferredAt, retryAt, token, token)).Should().BeFalse();
-        (await DispatchStore.DeferAsync(database, first, deferredAt, retryAt, new CancellationToken(true), token))
+        (await DispatchStore.DeferAsync(database, unknown, deferredAt, token, token)).Should().BeFalse();
+        (await DispatchStore.DeferAsync(database, first, deferredAt, new CancellationToken(true), token))
             .Should().BeFalse();
         (await database.Submissions.AsNoTracking().SingleAsync(token)).Status.Should().Be(ExecutionStatus.Dispatching);
-        (await DispatchStore.DeferAsync(database, first, deferredAt, retryAt, token, token)).Should().BeTrue();
-        (await DispatchStore.DeferAsync(database, first, deferredAt, retryAt.AddSeconds(10), token, token)).Should().BeTrue();
+        (await DispatchStore.DeferAsync(database, first, deferredAt, token, token)).Should().BeTrue();
+        (await DispatchStore.DeferAsync(database, first, deferredAt.AddSeconds(10), token, token)).Should().BeTrue();
 
         var stored = await database.Submissions.AsNoTracking().SingleAsync(token);
         stored.Status.Should().Be(ExecutionStatus.Queued);
-        stored.NextAttemptAt.Should().Be(retryAt);
+        stored.NextAttemptAt.Should().BeNull();
         stored.Outcome.Should().BeNull();
         stored.CompletedAt.Should().BeNull();
         var storedAttempt = await database.DispatchAttempts.AsNoTracking().SingleAsync(token);
@@ -146,15 +146,12 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
         storedAttempt.CompletedAt.Should().Be(deferredAt);
         storedAttempt.InferenceDuration.Should().BeNull();
 
-        (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle()
-            .Which.CanDispatch(owner, retryAt.AddSeconds(-1)).Should().BeFalse();
-        (await DispatchStore.ClaimAsync(database, Attempt(id, owner, retryAt.AddSeconds(-1)), token, token)).Should().BeNull();
         var ready = (await DispatchStore.ReadOutstandingAsync(database, token)).Should().ContainSingle().Which;
-        ready.CanDispatch(owner, retryAt).Should().BeTrue();
-        ready.CanDispatch(Guid.NewGuid(), retryAt).Should().BeFalse();
-        var second = Attempt(id, owner, retryAt);
+        ready.CanDispatch(owner, deferredAt).Should().BeTrue();
+        ready.CanDispatch(Guid.NewGuid(), deferredAt).Should().BeFalse();
+        var second = Attempt(id, owner, deferredAt);
         (await DispatchStore.ClaimAsync(database, second, token, token)).Should().NotBeNull();
-        (await DispatchStore.DeferAsync(database, first, retryAt, retryAt.AddSeconds(1), token, token)).Should().BeTrue();
+        (await DispatchStore.DeferAsync(database, first, deferredAt.AddSeconds(1), token, token)).Should().BeTrue();
         (await database.Submissions.AsNoTracking().SingleAsync(token)).Status.Should().Be(ExecutionStatus.Dispatching);
     }
 
@@ -187,7 +184,7 @@ public sealed class DispatchDeferralTests(AdmissionPostgres postgres) : IClassFi
         var attempt = Attempt(id, owner, now);
         (await DispatchStore.ClaimAsync(database, attempt, caller.Token, token)).Should().NotBeNull();
 
-        (await DispatchStore.DeferAsync(database, attempt, now, now, caller.Token, token)).Should().BeFalse();
+        (await DispatchStore.DeferAsync(database, attempt, now, caller.Token, token)).Should().BeFalse();
         (await database.Submissions.AsNoTracking().SingleAsync(token)).Status.Should().Be(ExecutionStatus.Dispatching);
         (await database.DispatchAttempts.AsNoTracking().SingleAsync(token)).Status.Should().Be(DispatchStatus.Started);
     }
