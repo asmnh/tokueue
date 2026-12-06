@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Tokueue.Api;
+using Tokueue.Api.Status;
 using Tokueue.Data.Postgres;
 using Tokueue.InferenceClient;
 using Tokueue.LlamaCppInference;
@@ -14,6 +15,7 @@ RoutingConfiguration? activeRouting = null;
 CallbackDestinationPolicy? activeCallbacks = null;
 CallbackDeliveryOptions? activeDelivery = null;
 RetentionOptions? activeRetention = null;
+StatusSettings? activeStatus = null;
 builder.Services.AddSingleton(_ => activeRouting ?? throw new InvalidOperationException("Routing startup has not completed."));
 builder.Services.AddSingleton(_ => activeCallbacks ?? throw new InvalidOperationException("Callback startup has not completed."));
 builder.Services.AddSingleton(_ => activeDelivery ?? throw new InvalidOperationException("Callback startup has not completed."));
@@ -35,6 +37,12 @@ builder.Services.AddHostedService(services => services.GetRequiredService<Synchr
 builder.Services.AddSingleton(new SynchronousScheduler(instanceId));
 builder.Services.AddSingleton<DispatchObservations>();
 builder.Services.AddSingleton<DispatchCapacity>();
+builder.Services.AddSingleton<DispatchStatus>();
+builder.Services.AddSingleton(_ => activeStatus ?? throw new InvalidOperationException("Status startup has not completed."));
+builder.Services.AddSingleton<PublicStatus>();
+builder.Services.AddSingleton<FleetMeasurements>();
+builder.Services.AddHostedService(services => services.GetRequiredService<FleetMeasurements>());
+builder.Services.AddSingleton<Action<StatusSlots>>(services => services.GetRequiredService<FleetMeasurements>().ObserveSlots);
 builder.Services.AddSingleton<DispatchContext>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddTransient<InferenceRequestTelemetry>();
@@ -58,7 +66,7 @@ builder.Services.AddSingleton(services =>
         .ToArray();
     return new ModelResidency(services.GetRequiredService<IInferenceMachineClient>(), policies, configuration.Residency,
         services.GetRequiredService<TimeProvider>(), services.GetRequiredService<ILogger<ModelResidency>>(),
-        services.GetRequiredService<DispatchCapacity>());
+        services.GetRequiredService<DispatchCapacity>(), services.GetRequiredService<FleetMeasurements>().ObserveLoad);
 });
 builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddSingleton<IAsynchronousRouting, AsynchronousRouting>();
@@ -75,10 +83,10 @@ builder.Services.AddSingleton<PurgeRetentionBatch>(services => services.GetRequi
 builder.Services.AddHostedService<RetentionWorker>();
 
 var app = builder.Build();
-(activeRouting, activeCallbacks, activeDelivery, activeRetention) = await DatabaseStartup.InitializeAsync(
+(activeRouting, activeCallbacks, activeDelivery, activeRetention, activeStatus) = await DatabaseStartup.InitializeAsync(
     app.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>(),
     builder.Configuration.GetSection("Routing"), builder.Configuration.GetSection("Callbacks"),
-    builder.Configuration.GetSection("Retention"), bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
+    builder.Configuration.GetSection("Retention"), builder.Configuration.GetSection("Status"), bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
 app.Services.GetRequiredService<DispatchObservations>().Publish(FleetObserver.InitialSnapshot(activeRouting));
 
 var clock = app.Services.GetRequiredService<TimeProvider>();
@@ -87,6 +95,7 @@ app.Use((context, next) => HttpTelemetry.TrackAsync(context, next, instanceId, c
 
 app.MapPost("/v1/chat/completions", AdmissionEndpoint.HandleAsync);
 app.MapGet("/v1/models", ModelsEndpoint.ListAsync);
+app.MapPublicStatus();
 
 await app.RunAsync();
 

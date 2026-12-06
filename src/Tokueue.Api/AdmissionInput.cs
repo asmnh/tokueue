@@ -26,6 +26,8 @@ public sealed record AdmissionInput(
     string? CallbackUrl,
     bool Streaming)
 {
+    public string? PublicSource { get; init; }
+
     public static AdmissionInput Parse(JsonElement body, IHeaderDictionary headers)
     {
         if (body.ValueKind != JsonValueKind.Object)
@@ -70,6 +72,7 @@ public sealed record AdmissionInput(
         }
 
         var source = Header(headers, "X-SourceSystem");
+        var explicitSource = !string.IsNullOrEmpty(source);
         if (string.IsNullOrEmpty(source))
         {
             source = headers.UserAgent.ToString().Trim();
@@ -81,7 +84,10 @@ public sealed record AdmissionInput(
             group!, specificModel, latency, oneShot, oneShot ? null : StringValue(body, "prompt_cache_key"),
             capabilities.Distinct().ToArray(),
             source.Length == 0 ? "unknown" : source,
-            ReadCallback(headers), streaming);
+            ReadCallback(headers), streaming)
+        {
+            PublicSource = StatusLabel.Source(source, explicitSource)
+        };
     }
 
     public static void ValidateForExecution(JsonElement body, bool asynchronous = false)

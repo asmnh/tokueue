@@ -179,6 +179,7 @@ public sealed partial class LlamaCppClient
         private readonly Dictionary<int, bool> choices = [];
         private long chunkCount;
         private string? id;
+        private double? decodeTokensPerSecond;
         private readonly UsageFrames usage = new();
         private bool previousChunkFinishedOneChoice;
 
@@ -228,6 +229,11 @@ public sealed partial class LlamaCppClient
                 previousChunkFinishedOneChoice = choiceCountInChunk == 1 && finished;
             }
 
+            if (choiceCount == 1 && AllChoicesFinished)
+            {
+                decodeTokensPerSecond ??= ReadDecodeRate(body);
+            }
+
             if (reportedUsage is { } counters)
             {
                 var usageOnly = choiceCountInChunk == 0;
@@ -256,7 +262,8 @@ public sealed partial class LlamaCppClient
             return (new InferenceResponse(200, JsonSerializer.Serialize(
                 new { @object = "chat.completion.stream", chunk_count = count, usage = counters }, StreamSummaryOptions))
                 {
-                    Usage = counters is { } known ? new InferenceUsage(known.PromptTokens, known.CompletionTokens, known.TotalTokens) : null
+                    Usage = counters is { } known ? new InferenceUsage(known.PromptTokens, known.CompletionTokens, known.TotalTokens) : null,
+                    DecodeTokensPerSecond = decodeTokensPerSecond
                 }, usageChunk);
         }
 

@@ -1,4 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <BuildStatusUi Condition="'$(BuildStatusUi)' == ''">true</BuildStatusUi>
+    <StatusUiProject>$(MSBuildProjectDirectory)/../Tokueue.Status.Web</StatusUiProject>
+    <StatusUiOutput>$(MSBuildProjectDirectory)/wwwroot/status</StatusUiOutput>
+    <DefaultItemExcludes>$(DefaultItemExcludes);wwwroot/status/**</DefaultItemExcludes>
+  </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="Tokueue.Api.Tests" />
     <ProjectReference Include="../Tokueue.Core/Tokueue.Core.csproj" />
@@ -7,4 +13,26 @@
     <ProjectReference Include="../Tokueue.LlamaCppInference/Tokueue.LlamaCppInference.csproj" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" PrivateAssets="all" />
   </ItemGroup>
+
+  <Target Name="RestoreStatusUi"
+          Condition="'$(BuildStatusUi)' == 'true' and '$(DesignTimeBuild)' != 'true'"
+          Inputs="$(StatusUiProject)/package.json;$(StatusUiProject)/package-lock.json"
+          Outputs="$(StatusUiProject)/node_modules/.tokueue-restored">
+    <Exec Command="npm ci --no-audit --no-fund" WorkingDirectory="$(StatusUiProject)" />
+    <Touch Files="$(StatusUiProject)/node_modules/.tokueue-restored" AlwaysCreate="true" />
+  </Target>
+
+  <Target Name="BuildStatusUi" DependsOnTargets="RestoreStatusUi"
+          Condition="'$(BuildStatusUi)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <Exec Command="npm run build -- --outDir &quot;$(StatusUiOutput)&quot;" WorkingDirectory="$(StatusUiProject)" />
+  </Target>
+
+  <Target Name="IncludeStatusUiAssets" BeforeTargets="ResolveProjectStaticWebAssets"
+          DependsOnTargets="BuildStatusUi">
+    <Error Condition="'$(DesignTimeBuild)' != 'true' and !Exists('$(StatusUiOutput)/index.html')"
+           Text="The Tokueue status bundle is missing. Build the Vue app before disabling BuildStatusUi." />
+    <ItemGroup>
+      <Content Include="wwwroot/status/**/*" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 </Project>

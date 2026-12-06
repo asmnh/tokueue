@@ -43,6 +43,9 @@ public sealed class SubmissionRecoveryTests(AdmissionPostgres postgres) : IClass
         callback.Destination.Should().Be(submission.Callback.Destination);
         callback.Status.Should().Be(DeliveryStatus.Pending);
         callback.NextAttemptAt.Should().Be(later);
+        var measured = await database.StatusAdmissions.AsNoTracking().SingleAsync(TestCancellation);
+        measured.SubmissionId.Should().Be(submission.Id);
+        measured.Outcome.Should().Be(ExecutionStatus.Failed);
     }
 
     [Fact]
@@ -78,6 +81,13 @@ public sealed class SubmissionRecoveryTests(AdmissionPostgres postgres) : IClass
         var delivery = await database.CallbackDeliveries.AsNoTracking().SingleAsync(TestCancellation);
         delivery.Id.Should().Be(callback);
         delivery.Status.Should().Be(DeliveryStatus.Pending);
+        var retained = await database.StatusAdmissions.AsNoTracking().SingleAsync(TestCancellation);
+        retained.SubmissionId.Should().Be(id);
+        retained.AcceptedAt.Should().Be(Now);
+        retained.Source.Should().StartWith("legacy-");
+        retained.Outcome.Should().Be(ExecutionStatus.Failed);
+        (await database.StatusExecutions.CountAsync(TestCancellation)).Should().Be(0);
+        (await database.StatusCoverage.SingleAsync(TestCancellation)).CollectionStartedAt.Should().BeAfter(Now);
     }
 
     [Fact]

@@ -10,6 +10,16 @@ internal sealed class DispatchDeferrals
     public IReadOnlyList<DispatchTarget> AvailableTargets(Guid submissionId, IReadOnlyList<DispatchTarget> targets) =>
         deferredUntil.Count == 0 ? targets : targets.Where(target => !deferredUntil.ContainsKey((submissionId, target.Pair))).ToArray();
 
+    public IReadOnlyDictionary<DispatchPair, DateTimeOffset>? Snapshot(Guid submissionId, IReadOnlyList<DispatchTarget> targets)
+    {
+        if (deferredUntil.Count == 0)
+        {
+            return null;
+        }
+        return targets.Where(target => deferredUntil.ContainsKey((submissionId, target.Pair)))
+            .ToDictionary(target => target.Pair, target => deferredUntil[(submissionId, target.Pair)]);
+    }
+
     public void Prune(DateTimeOffset now, IEnumerable<Guid> outstanding)
     {
         if (deferredUntil.Count == 0)

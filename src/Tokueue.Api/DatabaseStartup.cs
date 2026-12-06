@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Tokueue.Core;
+using Tokueue.Api.Status;
 using Tokueue.Data.Postgres;
 using Tokueue.InferenceClient;
 
@@ -8,11 +9,12 @@ namespace Tokueue.Api;
 internal static class DatabaseStartup
 {
     public static async Task<(RoutingConfiguration Routing, CallbackDestinationPolicy Callbacks, CallbackDeliveryOptions Delivery,
-        RetentionOptions Retention)> InitializeAsync(
+        RetentionOptions Retention, StatusSettings Status)> InitializeAsync(
         IDbContextFactory<TokueueDbContext> factory,
         IConfigurationSection routingSettings,
         IConfigurationSection callbackSettings,
         IConfigurationSection retentionSettings,
+        IConfigurationSection statusSettings,
         string? bootstrapVerifier,
         Guid instanceId,
         ILogger logger,
@@ -27,7 +29,11 @@ internal static class DatabaseStartup
             option.Key.StartsWith("Callbacks:", StringComparison.OrdinalIgnoreCase);
         static bool IsRetention(KeyValuePair<string, string> option) =>
             option.Key.StartsWith("Retention:", StringComparison.OrdinalIgnoreCase);
-        var routing = RoutingConfiguration.Load(routingSettings, overrides.Where(option => !IsCallback(option) && !IsRetention(option)));
+        static bool IsStatus(KeyValuePair<string, string> option) =>
+            option.Key.Equals("Status:TimeZone", StringComparison.OrdinalIgnoreCase);
+        var status = StatusSettings.Load(statusSettings, overrides.SingleOrDefault(IsStatus).Value);
+        var routing = RoutingConfiguration.Load(routingSettings,
+            overrides.Where(option => !IsCallback(option) && !IsRetention(option) && !IsStatus(option)));
         var retention = RetentionOptions.Load(retentionSettings, overrides.Where(IsRetention));
         static bool IsDelivery(KeyValuePair<string, string> option) =>
             option.Key.StartsWith("Callbacks:Delivery:", StringComparison.OrdinalIgnoreCase);
@@ -67,6 +73,6 @@ internal static class DatabaseStartup
             "failed {InterruptedCount} interrupted asynchronous submissions, requeued {RequeuedCount}, " +
             "and recovered {RecoveredCount} callbacks at startup",
             instanceId, abandoned, recovery.Failed, recovery.Requeued, recovered);
-        return (routing, callbacks, delivery, retention);
+        return (routing, callbacks, delivery, retention, status);
     }
 }

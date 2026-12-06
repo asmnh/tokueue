@@ -6,3 +6,7 @@
 .DS_Store
 .env
 appsettings.Development.json
+
+src/Tokueue.Api/wwwroot/status/
+src/Tokueue.Status.Web/dist/
+src/Tokueue.Status.Web/node_modules/
