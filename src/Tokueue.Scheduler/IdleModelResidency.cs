@@ -18,7 +18,7 @@ public sealed partial class ModelResidency
         }
 
         var activity = IdleVersion(node, physical);
-        if (activity is null || !IsIdleRouter(node, observation, allowLoading: !node.IdleCheck.IsCompleted))
+        if (activity is null || !IsIdleRouter(node, observation, node.IdleLoadingModel))
         {
             node.IdleSince = null;
             Interlocked.Increment(ref node.ObservedActivityVersion);
@@ -82,11 +82,11 @@ public sealed partial class ModelResidency
         node.IdleVersion() is long pins && (capacity is null ? 0L : capacity.IdleVersion(physical)) is long reservations
             ? (pins, reservations) : null;
 
-    private static bool IsIdleRouter(Node node, MachineObservation observation, bool allowLoading = false) =>
+    private static bool IsIdleRouter(Node node, MachineObservation observation, string? idleLoadingModel = null) =>
         observation is { Availability: MachineAvailability.Ready, Mode: MachineMode.Router, UsesAutomaticMemoryEviction: false } &&
         (observation.MaxResidentModels > 0 || observation.MaxResidentModels == 0 && node.MemoryBudgetMiB is not null) &&
         observation.Models.Where(OccupiesInstance).All(model => IsIdle(model) ||
-            (allowLoading && model.Residency == MachineResidency.Loading));
+            (model.Residency == MachineResidency.Loading && model.Id == idleLoadingModel));
 
     private async Task PreloadAsync(Node node, Uri address, ModelUsage[] usage, Func<bool> stillIdle, CancellationToken token)
     {
@@ -145,7 +145,16 @@ public sealed partial class ModelResidency
                 {
                     break;
                 }
-                var result = await LoadAsync(node, target, model, token, stillIdle);
+                Preparation result;
+                node.IdleLoadingModel = model.Id;
+                try
+                {
+                    result = await LoadAsync(node, target, model, token, stillIdle);
+                }
+                finally
+                {
+                    node.IdleLoadingModel = null;
+                }
                 if (result is { Status: ResidencyStatus.Ready, Observation: { } loaded })
                 {
                     return (loaded, false);

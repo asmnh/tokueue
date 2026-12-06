@@ -447,6 +447,7 @@ public sealed partial class ModelResidency(
         public (long Pins, long Reservations)? LastIdleVersion { get; set; }
         public Task IdleCheck { get; set; } = Task.CompletedTask;
         public long ObservedActivityVersion;
+        public volatile string? IdleLoadingModel;
 
         public long? IdleVersion()
         {

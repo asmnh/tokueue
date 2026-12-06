@@ -140,8 +140,10 @@ public sealed class ModelResidencyTests
         fake.Controls.Should().Equal("node:unload:alpha", "node:load:beta");
     }
 
-    [Fact]
-    public async Task Busy_slots_seen_during_the_telemetry_read_restart_the_idle_window()
+    [Theory]
+    [InlineData(MachineResidency.Loaded)]
+    [InlineData(MachineResidency.Loading)]
+    public async Task External_activity_seen_during_the_telemetry_read_restarts_the_idle_window(MachineResidency residency)
     {
         var fake = new Machine(("node", 1, [Warm("alpha"), Cold("beta")]));
         var clock = new TestClock();
@@ -159,7 +161,7 @@ public sealed class ModelResidencyTests
         var check = Check();
         await reading.Task.WaitAsync(Cancellation);
 
-        fake.Set(beta.BaseUrl, Warm("alpha") with { BusySlots = 1 });
+        fake.Set(beta.BaseUrl, Warm("alpha") with { Residency = residency, BusySlots = 1 });
         var busyProbe = Check();
         fake.Set(beta.BaseUrl, Warm("alpha"));
         var quietProbe = Check();
@@ -170,6 +172,39 @@ public sealed class ModelResidencyTests
         clock.Advance(TimeSpan.FromMinutes(15));
         await Check();
         fake.Controls.Should().Equal("node:unload:alpha", "node:load:beta");
+    }
+
+    [Fact]
+    public async Task Probing_the_idle_checks_own_load_allows_it_to_prepare_the_next_model()
+    {
+        var fake = new Machine(("node", 2, [Cold("alpha"), Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var alpha = Target("alpha");
+        var loading = Signal();
+        var release = Signal();
+        fake.OnLoad = async (address, model, token) =>
+        {
+            if (model == "alpha")
+            {
+                fake.Set(address, Cold(model) with { Residency = MachineResidency.Loading });
+                loading.TrySetResult();
+                await release.Task.WaitAsync(token);
+            }
+            fake.Set(address, Warm(model));
+            return MachineOperationResult.Accepted;
+        };
+        Task Check() => CheckIdle(manager, fake, alpha, _ => Task.FromResult<ModelUsage[]>(
+            [new(alpha, 2, DateTimeOffset.UnixEpoch), new(Target("beta"), 1, DateTimeOffset.UnixEpoch)]));
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var check = Check();
+        await loading.Task.WaitAsync(Cancellation);
+        var loadingProbe = Check();
+        release.SetResult();
+        await Task.WhenAll(check, loadingProbe).WaitAsync(Cancellation);
+
+        fake.Controls.Should().Equal("node:load:alpha", "node:load:beta");
     }
 
     [Theory]
