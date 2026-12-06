@@ -23,7 +23,7 @@ public sealed class FleetDispatch(
     private static readonly InferenceResponse StorageUnavailable = InferenceResponse.Error(503, "storage_unavailable",
         "The router could not confirm durable inference state. You can submit a new request.");
     private readonly CacheAffinity affinity = new();
-    private readonly Dictionary<Guid, Task<DispatchDeferral?>> reserved = new();
+    private readonly Dictionary<Guid, (Task<DispatchDeferral?> Task, DispatchCapacity.Lease? Lease)> reserved = new();
     private readonly DispatchDeferrals deferrals = new();
     private Task? legacyMeasurement;
     private Task? asynchronousRefusal;
@@ -38,13 +38,15 @@ public sealed class FleetDispatch(
             while (!lifetime.IsCancellationRequested)
             {
                 await scheduler.WaitForWorkAsync(lifetime.Token);
-                foreach (var (id, task) in reserved.Where(job => job.Value.IsCompleted).ToArray())
+                // Release a deferred attempt's slot in the same scan that makes its submission eligible again.
+                foreach (var (id, (task, lease)) in reserved.Where(job => job.Value.Task.IsCompleted).ToArray())
                 {
                     if (await task is { } deferral)
                     {
                         deferrals.Add(id, deferral.Pair, deferral.RetryAt);
                     }
                     reserved.Remove(id);
+                    lease?.Dispose();
                 }
 
                 if (clock.GetUtcNow() < nextScan)
@@ -74,10 +76,14 @@ public sealed class FleetDispatch(
             await lifetime.CancelAsync();
             try
             {
-                await Task.WhenAll(reserved.Values.Append<Task>(periodicWake));
+                await Task.WhenAll(reserved.Values.Select(work => work.Task).Append<Task>(periodicWake));
             }
             finally
             {
+                foreach (var (_, lease) in reserved.Values)
+                {
+                    lease?.Dispose();
+                }
                 await residency.DrainAsync();
             }
         }
@@ -202,15 +208,15 @@ public sealed class FleetDispatch(
         CancellationToken caller, DispatchCapacity.Lease? lease)
     {
         var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var work = RunAsync(start.Task, execute, stoppingToken, caller, lease);
-        reserved.Add(id, work);
+        var work = RunAsync(start.Task, execute, stoppingToken, caller);
+        reserved.Add(id, (work, lease));
         work.GetAwaiter().OnCompleted(scheduler.Wake);
         start.SetResult();
         return work;
     }
 
     private static async Task<DispatchDeferral?> RunAsync(Task start, Func<Task<DispatchDeferral?>> execute,
-        CancellationToken stoppingToken, CancellationToken caller, DispatchCapacity.Lease? lease)
+        CancellationToken stoppingToken, CancellationToken caller)
     {
         await start;
         try
@@ -220,10 +226,6 @@ public sealed class FleetDispatch(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested || caller.IsCancellationRequested)
         {
             return null;
-        }
-        finally
-        {
-            lease?.Dispose();
         }
     }
 
@@ -325,8 +327,7 @@ public sealed class FleetDispatch(
         var observation = observations.Snapshot.GetValueOrDefault(target.Pair);
         if (observation?.CanRun(demand, clock.GetUtcNow()) == false || !lease.CanPrepare(observation))
         {
-            ReleaseCapacity(lease);
-            return Defer(attemptId, target.Pair, work);
+            return Defer(attemptId, target.Pair, work, observation);
         }
 
         var score = selected.Score;
@@ -359,8 +360,7 @@ public sealed class FleetDispatch(
                  !lease.TryStart(observation, prepared.TotalSlots, prepared.BusySlots))))
         {
             prepared.Lease?.Dispose();
-            ReleaseCapacity(lease);
-            return Defer(attemptId, target.Pair, work, preparationDuration);
+            return Defer(attemptId, target.Pair, work, observation, preparationDuration);
         }
 
         InferenceResponse response;
@@ -371,7 +371,7 @@ public sealed class FleetDispatch(
         var dispatched = prepared.Status == ResidencyStatus.Ready;
         if (dispatched)
         {
-            MarkerDecision marker;
+            var marker = MarkerDecision.Skipped;
             (InferenceResponse Response, StatusExecutionResult Measurement)? sent = null;
             try
             {
@@ -405,7 +405,10 @@ public sealed class FleetDispatch(
             }
             finally
             {
-                ReleaseCapacity(lease);
+                if (marker != MarkerDecision.Deferred)
+                {
+                    ReleaseCapacity(lease);
+                }
             }
 
             if (sent is not { } result)
@@ -413,7 +416,7 @@ public sealed class FleetDispatch(
                 if (marker == MarkerDecision.Deferred)
                 {
                     await RequeueUnsentAsync(work, attemptId, TimeSpan.Zero, stoppingToken);
-                    return Defer(attemptId, target.Pair, work, preparationDuration);
+                    return Defer(attemptId, target.Pair, work, observation, preparationDuration);
                 }
                 if (marker == MarkerDecision.StorageUnavailable)
                 {
@@ -530,9 +533,12 @@ public sealed class FleetDispatch(
         scheduler.Wake();
     }
 
-    private DispatchDeferral Defer(Guid attemptId, DispatchPair pair, DispatchWork work, TimeSpan? preparationDuration = null)
+    private DispatchDeferral Defer(Guid attemptId, DispatchPair pair, DispatchWork work,
+        DispatchObservation? observation, TimeSpan? preparationDuration = null)
     {
-        var retryAt = clock.GetUtcNow() + RetryDelay;
+        var now = clock.GetUtcNow();
+        // Ranking already excludes a blocked target until the fleet observation makes it runnable.
+        var retryAt = observation?.CanRun(work.Request.Demand, now) == false ? now : now + RetryDelay;
         logger.LogInformation(
             "Deferred attempt {DispatchAttemptId} for request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
             "for node {NodeId} and model {ModelId} before inference, with preparation {ModelPreparationDuration}. " +
