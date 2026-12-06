@@ -121,7 +121,7 @@ internal sealed class AdmissionEndpoint
         try
         {
             // Once persistence starts, wait for the acknowledgment before reconciling a disconnect.
-            await SubmissionStore.PersistAdmissionAsync(database, submission, CancellationToken.None);
+            await SubmissionStore.PersistAdmissionAsync(database, submission, CancellationToken.None, input.PublicSource);
 
             dispatch.Logger.LogInformation(
                 "Admitted {Mode} {Endpoint} request {RequestId} as submission {SubmissionId}, delivery {DeliveryId}, " +

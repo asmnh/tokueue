@@ -8,22 +8,26 @@ namespace Tokueue.Data.Postgres;
 public static class SubmissionStore
 {
     public static async Task PersistAdmissionAsync(
-        TokueueDbContext database, Submission submission, CancellationToken cancellationToken)
+        TokueueDbContext database, Submission submission, CancellationToken cancellationToken, string? publicSource = null)
     {
-        await using var transaction = submission.Mode == SubmissionMode.Synchronous
-            ? await database.Database.BeginTransactionAsync(cancellationToken)
-            : null;
-        if (transaction is not null)
+        await using var transaction = await database.Database.BeginTransactionAsync(cancellationToken);
+        if (submission.Mode == SubmissionMode.Synchronous)
         {
             await LockAdmissionsAsync(database, [submission.Id], cancellationToken);
         }
 
+        // Supply the display-safe source before the trigger's legacy fallback runs. Both rows commit together.
+        if (publicSource is not null)
+        {
+            await database.Database.ExecuteSqlAsync($"""
+                INSERT INTO "StatusAdmissions" ("SubmissionId", "AcceptedAt", "Source", "Outcome")
+                VALUES ({submission.Id}, {submission.AcceptedAt}, {publicSource}, {submission.Status.ToString()})
+                ON CONFLICT ("SubmissionId") DO NOTHING
+                """, cancellationToken);
+        }
         database.Submissions.Add(submission);
         await database.SaveChangesAsync(cancellationToken);
-        if (transaction is not null)
-        {
-            await transaction.CommitAsync(cancellationToken);
-        }
+        await transaction.CommitAsync(cancellationToken);
     }
 
     public static Task<string?> ReadQueuedPayloadAsync(
@@ -33,7 +37,7 @@ public static class SubmissionStore
 
     public static async Task<bool> MarkDispatchingAsync(
         TokueueDbContext database, OutstandingSubmission row, DateTimeOffset now,
-        CancellationToken caller, CancellationToken cancellationToken)
+        CancellationToken caller, CancellationToken cancellationToken, StatusExecution? measurement = null)
     {
         caller.ThrowIfCancellationRequested();
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
@@ -47,6 +51,11 @@ public static class SubmissionStore
             return false;
         }
 
+        if (measurement is not null)
+        {
+            database.StatusExecutions.Add(measurement);
+            await database.SaveChangesAsync(cancellationToken);
+        }
         caller.ThrowIfCancellationRequested();
         await transaction.CommitAsync(cancellationToken);
         return true;
@@ -63,7 +72,7 @@ public static class SubmissionStore
 
     public static async Task<bool> RequeueUnsentAsync(
         TokueueDbContext database, OutstandingSubmission row, DateTimeOffset now, TimeSpan delay,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Guid? unsentAttemptId = null)
     {
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
         await LockExecutionAsync(database, row.Submission.Id, cancellationToken);
@@ -73,6 +82,10 @@ public static class SubmissionStore
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(submission => submission.Status, ExecutionStatus.Queued)
                 .SetProperty(submission => submission.NextAttemptAt, dueAt), cancellationToken);
+        if (unsentAttemptId is { } id && changed == 1)
+        {
+            await database.StatusExecutions.Where(item => item.Id == id && item.DispatchedAt == null).ExecuteDeleteAsync(cancellationToken);
+        }
         await transaction.CommitAsync(cancellationToken);
         return changed == 1;
     }
@@ -80,7 +93,7 @@ public static class SubmissionStore
     public static async Task<DispatchCompletion> CompleteExecutionAsync(
         TokueueDbContext database, OutstandingSubmission row, ExecutionStatus? expectedStatus, ExecutionStatus terminalStatus,
         string outcome, DateTimeOffset completedAt, CancellationToken caller,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, StatusExecutionResult? measurement = null)
     {
         caller.ThrowIfCancellationRequested();
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
@@ -106,6 +119,18 @@ public static class SubmissionStore
         if (changed == 0)
         {
             return DispatchCompletion.Abandoned;
+        }
+
+        if (measurement is not null)
+        {
+            await database.StatusExecutions.Where(item => item.Id == measurement.Id).ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.DispatchedAt, measurement.DispatchedAt)
+                .SetProperty(item => item.FinishedAt, measurement.FinishedAt)
+                .SetProperty(item => item.QueueSeconds, measurement.QueueSeconds)
+                .SetProperty(item => item.ExecutionSeconds, measurement.ExecutionSeconds)
+                .SetProperty(item => item.FirstTokenSeconds, measurement.FirstTokenSeconds)
+                .SetProperty(item => item.OutputTokens, measurement.OutputTokens)
+                .SetProperty(item => item.DecodeTokensPerSecond, measurement.DecodeTokensPerSecond), cancellationToken);
         }
 
         if (row.Mode == SubmissionMode.Asynchronous)

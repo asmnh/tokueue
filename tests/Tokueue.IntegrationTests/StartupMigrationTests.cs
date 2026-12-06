@@ -57,14 +57,19 @@ public class StartupMigrationTests
             migrations.Should().ContainSingle(id => id.EndsWith("_InitialBaseline"));
             migrations.Should().ContainSingle(id => id.EndsWith("_Admission"));
             migrations.Should().ContainSingle(id => id.EndsWith("_SynchronousDispatch"));
+            migrations.Should().ContainSingle(id => id.EndsWith("_PublicStatus"));
             migrations.Should().OnlyHaveUniqueItems();
+            var historyText = await client.GetStringAsync("/api/status/v1/history", cancellationToken);
+            using var history = System.Text.Json.JsonDocument.Parse(historyText);
+            history.RootElement.GetProperty("timeZone").GetString().Should().Be(start == 0 ? "UTC" : "Europe/Warsaw");
             if (start == 0)
             {
                 await reader.DisposeAsync();
                 await using var persistRouting = new NpgsqlCommand(
                     """
                     INSERT INTO "RoutingOverrides" ("Key", "Value")
-                    VALUES ('Routing:Downloads:Enabled', 'true'), ('Routing:Observation:PollIntervalMs', '1900')
+                    VALUES ('Routing:Downloads:Enabled', 'true'), ('Routing:Observation:PollIntervalMs', '1900'),
+                        ('Status:TimeZone', 'Europe/Warsaw')
                     """, connection);
                 await persistRouting.ExecuteNonQueryAsync(cancellationToken);
             }

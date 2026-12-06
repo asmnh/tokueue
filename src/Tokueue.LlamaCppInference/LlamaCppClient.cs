@@ -119,7 +119,9 @@ public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
             return validEnvelope && HasValidText(body.RootElement, allowNul: false)
                 ? new InferenceResponse(statusCode, json)
                 {
-                    Usage = statusCode < 300 ? ReadCompletionUsage(body.RootElement) : null
+                    Usage = statusCode < 300 ? ReadCompletionUsage(body.RootElement) : null,
+                    DecodeTokensPerSecond = statusCode < 300 && body.RootElement.GetProperty("choices").GetArrayLength() == 1
+                        ? ReadDecodeRate(body.RootElement) : null
                 }
                 : InvalidBackendResponse();
         }
@@ -127,6 +129,19 @@ public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
         {
             return InvalidBackendResponse();
         }
+    }
+
+    private static double? ReadDecodeRate(JsonElement body)
+    {
+        if (!body.TryGetProperty("timings", out var timing) || timing.ValueKind != JsonValueKind.Object ||
+            !TryReadInt64(timing, "predicted_n", out var tokens) || tokens <= 0 ||
+            !timing.TryGetProperty("predicted_ms", out var duration) || duration.ValueKind != JsonValueKind.Number ||
+            !duration.TryGetDouble(out var milliseconds) || milliseconds <= 0 || !double.IsFinite(milliseconds))
+        {
+            return null;
+        }
+        var rate = tokens / (milliseconds / 1000);
+        return double.IsFinite(rate) ? rate : null;
     }
 
     private static InferenceUsage? ReadCompletionUsage(JsonElement body)

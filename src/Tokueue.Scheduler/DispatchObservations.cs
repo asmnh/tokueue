@@ -26,7 +26,11 @@ public sealed record DispatchObservation(
     long ResidencyGeneration = 0,
     bool FixedModelMismatch = false,
     NodeCapacity? Resources = null,
-    string? CanonicalModel = null)
+    string? CanonicalModel = null,
+    bool IsLoading = false,
+    bool CanPrepareWhenFree = false,
+    bool MachineReady = false,
+    bool IsSleeping = false)
 {
     public bool CanRun(InferenceDemand demand, DateTimeOffset now) =>
         IsFresh(now) && CanDispatch is not false && !FixedModelMismatch && AvailableSlots is not <= 0 && demand.FitsContext(ContextTokens);

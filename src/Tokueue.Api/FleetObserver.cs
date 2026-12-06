@@ -1,4 +1,6 @@
 using Tokueue.InferenceClient;
+using Tokueue.Core;
+using Tokueue.Data.Postgres;
 using Tokueue.Scheduler;
 
 namespace Tokueue.Api;
@@ -8,7 +10,8 @@ public sealed class FleetObserver(
     IInferenceMachineClient machineClient,
     DispatchObservations publisher,
     TimeProvider clock,
-    ILogger<FleetObserver> logger) : BackgroundService
+    ILogger<FleetObserver> logger,
+    Action<StatusSlots>? observeSlots = null) : BackgroundService
 {
     private readonly Lock publicationLock = new();
     private readonly Dictionary<DispatchPair, DispatchObservation> latest = new();
@@ -41,6 +44,7 @@ public sealed class FleetObserver(
         var models = nodes.ToDictionary(node => node.Key,
             node => routing.Models.Where(model => model.Value.Nodes.Contains(node.Key, StringComparer.OrdinalIgnoreCase)).ToArray());
         var physicalModels = models.Values.SelectMany(configured => configured).Distinct().ToArray();
+        long? sampledMinute = null;
         using var timer = new PeriodicTimer(routing.Observation.PollInterval, clock);
         do
         {
@@ -66,8 +70,32 @@ public sealed class FleetObserver(
                 }
                 publisher.Publish(latest);
             }
+
+            var minute = observation.ObservedAt.UtcTicks / TimeSpan.TicksPerMinute;
+            if (sampledMinute != minute)
+            {
+                sampledMinute = minute;
+                var busy = ObservedBusy(observation);
+                foreach (var id in models.Keys)
+                {
+                    observeSlots?.Invoke(new StatusSlots(observation.ObservedAt, StatusLabel.Routing(id, "rig"),
+                        physical.MaxSlots, busy is { } count ? Math.Min(physical.MaxSlots, count) : null));
+                }
+            }
         }
         while (await timer.WaitForNextTickAsync(stoppingToken));
+    }
+
+    private static int? ObservedBusy(MachineObservation observation)
+    {
+        if (observation.Availability != MachineAvailability.Ready)
+        {
+            return null;
+        }
+        var active = observation.Models.Where(model => model.Residency is
+            MachineResidency.Loaded or MachineResidency.Unknown).ToArray();
+        return active.All(model => model.BusySlots.HasValue)
+            ? (int)Math.Min(int.MaxValue, active.Sum(model => (long)model.BusySlots!.Value)) : null;
     }
 
     private async Task<MachineObservation> ProbeAsync(string id, Uri baseUrl, CancellationToken stoppingToken)
@@ -104,7 +132,8 @@ public sealed class FleetObserver(
             return new ModelCapacity(model.Id, model.TotalSlots, model.BusySlots, configured.Max(entry => entry.Value.EstimatedMemoryMiB),
                 model.Residency is MachineResidency.Loaded or MachineResidency.Loading or MachineResidency.Sleeping or MachineResidency.Unknown,
                 configured.Length > 0 && (model.Residency == MachineResidency.Sleeping ||
-                    (model.Residency == MachineResidency.Loaded && model.BusySlots == 0 && model.TotalSlots > 0)));
+                    (model.Residency == MachineResidency.Loaded && model.BusySlots == 0 && model.TotalSlots > 0)),
+                ConsumesSlots: model.Residency is MachineResidency.Loaded or MachineResidency.Unknown);
         }).ToArray();
         var resources = new NodeCapacity(node.MaxSlots, node.MemoryBudgetMiB, machine.MaxResidentModels, inventory);
         var occupied = inventory.Where(model => model.Occupied).ToArray();
@@ -126,9 +155,10 @@ public sealed class FleetObserver(
                 machine.Models.FirstOrDefault(observed => observed.Aliases.Contains(model.BackendModel, StringComparer.Ordinal));
             var resident = ready && report?.Residency == MachineResidency.Loaded;
             var serving = ready && report?.Residency is MachineResidency.Loaded or MachineResidency.Sleeping;
-            var preparable = ready && machine.Mode == MachineMode.Router && nodeFree > 0 &&
+            var canPrepareWhenFree = ready && machine.Mode == MachineMode.Router &&
                 report is { Residency: MachineResidency.Loading } or
                     { ColdStartAllowed: true, Residency: MachineResidency.Registered or MachineResidency.Failed };
+            var preparable = canPrepareWhenFree && nodeFree > 0;
             var available = report?.TotalSlots is int total && report.BusySlots is int busy
                 ? Math.Min(nodeFree, Math.Max(0, total - busy))
                 : Math.Min(nodeFree, report?.TotalSlots ?? node.MaxSlots);
@@ -155,7 +185,11 @@ public sealed class FleetObserver(
                 ResidencyGeneration: generation,
                 FixedModelMismatch: ready && machine.Mode == MachineMode.Fixed && report is null,
                 Resources: resources,
-                CanonicalModel: report?.Id));
+                CanonicalModel: report?.Id,
+                IsLoading: ready && report?.Residency == MachineResidency.Loading,
+                CanPrepareWhenFree: canPrepareWhenFree,
+                MachineReady: ready,
+                IsSleeping: ready && report?.Residency == MachineResidency.Sleeping));
         }
     }
 

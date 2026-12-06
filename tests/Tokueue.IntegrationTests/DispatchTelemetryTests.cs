@@ -52,6 +52,7 @@ public sealed partial class DispatchTests
         Guid dispatchRouter;
         Guid deliveryId;
         TimeSpan inferenceDuration;
+        double measuredInferenceSeconds;
         await using (var original = Start(backend, callbackDestination: destination).WithWebHostBuilder(host =>
             host.ConfigureLogging(logging => logging.AddProvider(logs))))
         {
@@ -102,10 +103,25 @@ public sealed partial class DispatchTests
             var completed = logs.Require("DispatchOutcome", "RequestId", asyncRequest);
             inferenceDuration = (TimeSpan)completed["InferenceDuration"]!;
             inferenceDuration.Should().BeGreaterThan(TimeSpan.Zero);
+            measuredInferenceSeconds = await Scalar<double>("""
+                SELECT "ExecutionSeconds" FROM "StatusExecutions" WHERE "Mode" = 'Asynchronous'
+                """);
+            measuredInferenceSeconds.Should().BeApproximately(inferenceDuration.TotalSeconds, 0.000001);
             completed["DispatchAttemptId"].Should().Be(logs.Require("ScanRankingDuration", "RequestId", asyncRequest)["DispatchAttemptId"]);
             completed["SubmissionId"].Should().Be(asyncSubmission);
             completed["RouterInstanceId"].Should().Be(dispatchRouter);
             Volatile.Read(ref received).Should().Be(0);
+            using var live = System.Text.Json.JsonDocument.Parse(await client.GetStringAsync("/api/status/v1/live", TestCancellation));
+            var backlog = live.RootElement.GetProperty("callbacks");
+            backlog.GetProperty("backlog").GetInt64().Should().Be(1);
+            backlog.GetProperty("oldestPendingSeconds").GetDouble().Should().BeGreaterThanOrEqualTo(0);
+            live.RootElement.GetProperty("running").GetInt64().Should().Be(0);
+            foreach (var endpoint in new[] { "live", "running", "queue", "history", "models" })
+            {
+                var status = await client.GetStringAsync("/api/status/v1/" + endpoint, TestCancellation);
+                status.Should().NotContain(privatePrompt).And.NotContain(privateCache).And.NotContain(privateResponse)
+                    .And.NotContain(Key).And.NotContain(callbackPath);
+            }
         }
 
         await using var resumed = Start(backend, callbackDestination: destination, deliverCallbacks: true).WithWebHostBuilder(host =>
@@ -138,6 +154,8 @@ public sealed partial class DispatchTests
             second["BackoffDuration"].Should().BeNull();
             second["CallbackOutcome"].Should().Be(DeliveryStatus.Delivered);
             logs.Require("DispatchOutcome", "RequestId", asyncRequest)["InferenceDuration"].Should().Be(inferenceDuration);
+            (await Scalar<double>("""SELECT "ExecutionSeconds" FROM "StatusExecutions" WHERE "Mode" = 'Asynchronous'"""))
+                .Should().Be(measuredInferenceSeconds);
             (await Scalar<string>("""SELECT "Status" FROM "Submissions" WHERE "Id" = @id """, id: asyncSubmission))
                 .Should().Be("Succeeded");
             backend.CallCount.Should().Be(2);

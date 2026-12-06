@@ -12,6 +12,12 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
     public DbSet<Submission> Submissions => Set<Submission>();
     public DbSet<CallbackDelivery> CallbackDeliveries => Set<CallbackDelivery>();
 
+    public DbSet<StatusAdmission> StatusAdmissions => Set<StatusAdmission>();
+    public DbSet<StatusExecution> StatusExecutions => Set<StatusExecution>();
+    public DbSet<StatusLoad> StatusLoads => Set<StatusLoad>();
+    public DbSet<StatusSlots> StatusSlotSamples => Set<StatusSlots>();
+    public DbSet<StatusCoverage> StatusCoverage => Set<StatusCoverage>();
+
     protected override void OnModelCreating(ModelBuilder builder)
     {
         builder.Entity<ApiKey>(entity =>
@@ -22,6 +28,23 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
 
         builder.Entity<DatabaseInitialization>().Property(initialization => initialization.Id).ValueGeneratedNever();
         builder.Entity<RoutingOverride>().HasKey(setting => setting.Key);
+
+        builder.Entity<StatusAdmission>(entity =>
+        {
+            entity.HasKey(item => item.SubmissionId);
+            entity.HasIndex(item => item.AcceptedAt);
+            entity.Property(item => item.Outcome).HasConversion<string>();
+        });
+        builder.Entity<StatusExecution>(entity =>
+        {
+            entity.HasIndex(item => item.AssignedAt);
+            entity.HasIndex(item => new { item.ModelGroup, item.Mode, item.LatencyClass, item.DispatchedAt });
+            entity.Property(item => item.Mode).HasConversion<string>();
+            entity.Property(item => item.LatencyClass).HasConversion<string>();
+        });
+        builder.Entity<StatusLoad>().HasIndex(item => item.ObservedAt);
+        builder.Entity<StatusSlots>().HasKey(item => new { item.ObservedAt, item.Rig });
+        builder.Entity<StatusCoverage>().Property(item => item.Id).ValueGeneratedNever();
 
         builder.Entity<Submission>(entity =>
         {
@@ -36,6 +59,7 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
             entity.Property(submission => submission.Outcome).HasColumnType("jsonb");
             entity.HasOne<ApiKey>().WithMany().HasForeignKey(submission => submission.ApiKeyId).OnDelete(DeleteBehavior.Restrict);
             entity.HasIndex(submission => new { submission.Status, submission.NextAttemptAt });
+            entity.HasIndex(submission => new { submission.Status, submission.Mode, submission.ModelGroup, submission.ExpectedLatency });
         });
 
         builder.Entity<CallbackDelivery>(entity =>

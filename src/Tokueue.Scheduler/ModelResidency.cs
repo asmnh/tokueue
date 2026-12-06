@@ -1,6 +1,8 @@
 using System.Collections.Frozen;
 using Microsoft.Extensions.Logging;
 using Tokueue.InferenceClient;
+using Tokueue.Core;
+using Tokueue.Data.Postgres;
 
 namespace Tokueue.Scheduler;
 
@@ -25,7 +27,8 @@ public sealed class ModelResidency(
     ResidencyOptions options,
     TimeProvider clock,
     ILogger<ModelResidency> logger,
-    DispatchCapacity? capacity = null)
+    DispatchCapacity? capacity = null,
+    Action<StatusLoad>? observeLoad = null)
 {
     private readonly FrozenDictionary<string, Node> nodes = policies.GroupBy(policy => DispatchTarget.PhysicalNodeKey(policy.BaseUrl))
         .ToFrozenDictionary(group => group.Key, group => new Node(
@@ -287,6 +290,8 @@ public sealed class ModelResidency(
                     node.PendingChange = null;
                     var elapsed = clock.GetElapsedTime(start);
                     node.RecordLoadTime(ready, clock.GetTimestamp(), elapsed);
+                    observeLoad?.Invoke(new StatusLoad(Guid.NewGuid(), clock.GetUtcNow(),
+                        StatusLabel.Routing(target.NodeId, "rig"), StatusLabel.Routing(target.ModelId, "model"), elapsed.TotalSeconds));
                     logger.LogInformation("Model load verified on node {NodeId} model {ModelId} in {LoadDuration}",
                         target.NodeId, target.ModelId, elapsed);
                 }

@@ -25,6 +25,7 @@ public sealed record InferenceUsage(long? PromptTokens, long? CompletionTokens, 
 public sealed record InferenceResponse(int StatusCode, string Body)
 {
     public InferenceUsage? Usage { get; init; }
+    public double? DecodeTokensPerSecond { get; init; }
 
     public bool IsSuccess => StatusCode is >= 200 and < 300;
 

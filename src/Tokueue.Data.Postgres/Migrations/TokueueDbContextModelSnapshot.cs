@@ -16,7 +16,7 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261205155342_RetireDispatchAttempts";
+    public override string LastMigrationId => "20261206193327_PublicStatus";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -153,6 +153,8 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("Status", "NextAttemptAt");
 
+                b.HasIndex("Status", "Mode", "ModelGroup", "ExpectedLatency");
+
                 b.ToTable("Submissions");
             });
 
@@ -206,6 +208,148 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("Key");
 
                 b.ToTable("RoutingOverrides");
+            });
+
+        modelBuilder.Entity("Tokueue.Data.Postgres.StatusAdmission", b =>
+            {
+                b.Property<Guid>("SubmissionId")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<DateTimeOffset>("AcceptedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("Outcome")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.Property<string>("Source")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.HasKey("SubmissionId");
+
+                b.HasIndex("AcceptedAt");
+
+                b.ToTable("StatusAdmissions");
+            });
+
+        modelBuilder.Entity("Tokueue.Data.Postgres.StatusCoverage", b =>
+            {
+                b.Property<int>("Id")
+                    .HasColumnType("integer");
+
+                b.Property<DateTimeOffset>("CollectionStartedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.HasKey("Id");
+
+                b.ToTable("StatusCoverage");
+            });
+
+        modelBuilder.Entity("Tokueue.Data.Postgres.StatusExecution", b =>
+            {
+                b.Property<Guid>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<DateTimeOffset>("AssignedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<double?>("DecodeTokensPerSecond")
+                    .HasColumnType("double precision");
+
+                b.Property<DateTimeOffset?>("DispatchedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<double?>("ExecutionSeconds")
+                    .HasColumnType("double precision");
+
+                b.Property<DateTimeOffset?>("FinishedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<double?>("FirstTokenSeconds")
+                    .HasColumnType("double precision");
+
+                b.Property<string>("LatencyClass")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.Property<string>("Mode")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.Property<string>("Model")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.Property<string>("ModelGroup")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.Property<long?>("OutputTokens")
+                    .HasColumnType("bigint");
+
+                b.Property<double?>("QueueSeconds")
+                    .HasColumnType("double precision");
+
+                b.Property<string>("Rig")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.HasKey("Id");
+
+                b.HasIndex("AssignedAt");
+
+                b.HasIndex("ModelGroup", "Mode", "LatencyClass", "DispatchedAt");
+
+                b.ToTable("StatusExecutions");
+            });
+
+        modelBuilder.Entity("Tokueue.Data.Postgres.StatusLoad", b =>
+            {
+                b.Property<Guid>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<double>("DurationSeconds")
+                    .HasColumnType("double precision");
+
+                b.Property<string>("Model")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.Property<DateTimeOffset>("ObservedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("Rig")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.HasKey("Id");
+
+                b.HasIndex("ObservedAt");
+
+                b.ToTable("StatusLoads");
+            });
+
+        modelBuilder.Entity("Tokueue.Data.Postgres.StatusSlots", b =>
+            {
+                b.Property<DateTimeOffset>("ObservedAt")
+                    .HasColumnType("timestamp with time zone");
+
+                b.Property<string>("Rig")
+                    .HasColumnType("text");
+
+                b.Property<int?>("Busy")
+                    .HasColumnType("integer");
+
+                b.Property<int>("Capacity")
+                    .HasColumnType("integer");
+
+                b.HasKey("ObservedAt", "Rig");
+
+                b.ToTable("StatusSlotSamples");
             });
 
         modelBuilder.Entity("Tokueue.Core.CallbackDelivery", b =>

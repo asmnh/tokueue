@@ -1,7 +1,7 @@
 namespace Tokueue.Scheduler;
 
 public sealed record ModelCapacity(
-    string Id, int? TotalSlots, int? BusySlots, int? EstimatedMemoryMiB, bool Occupied, bool Reclaimable);
+    string Id, int? TotalSlots, int? BusySlots, int? EstimatedMemoryMiB, bool Occupied, bool Reclaimable, bool ConsumesSlots = true);
 
 public sealed record NodeCapacity(
     int MaxSlots, int? MemoryBudgetMiB, int? MaxResidentModels, IReadOnlyList<ModelCapacity> Models);
@@ -30,7 +30,7 @@ public sealed class DispatchCapacity
 
                 var target = candidate.Target;
                 var observation = snapshot.GetValueOrDefault(target.Pair);
-                var lease = new Lease(this, target.PhysicalNode, observation?.CanonicalModel ?? target.BackendModel);
+                var lease = new Lease(this, target.PhysicalNode, observation?.CanonicalModel ?? target.BackendModel, candidate.Submission.Id);
                 if (!byNode.TryGetValue(lease.Node, out var current))
                 {
                     current = [];
@@ -49,6 +49,23 @@ public sealed class DispatchCapacity
         }
         return allocated.ToArray();
     }
+
+    public DispatchCapacity Snapshot()
+    {
+        var copy = new DispatchCapacity();
+        lock (gate)
+        {
+            foreach (var (node, leases) in byNode)
+            {
+                copy.byNode.Add(node, leases.Select(lease =>
+                    new Lease(copy, node, lease.Model, lease.SubmissionId) { Executing = lease.Executing }).ToList());
+            }
+            copy.evicting.UnionWith(evicting);
+        }
+        return copy;
+    }
+
+    internal IEnumerable<Lease> ForecastLeases => byNode.Values.SelectMany(leases => leases);
 
     public bool IsReserved(Uri node, string canonicalModel)
     {
@@ -156,16 +173,18 @@ public sealed class DispatchCapacity
         private readonly DispatchCapacity owner;
         private bool released;
 
-        internal Lease(DispatchCapacity owner, string node, string model)
+        internal Lease(DispatchCapacity owner, string node, string model, Guid submissionId)
         {
             this.owner = owner;
             Node = node;
             Model = model;
+            SubmissionId = submissionId;
         }
 
         internal string Node { get; }
         public string Model { get; }
-        internal bool Executing { get; private set; }
+        internal Guid SubmissionId { get; }
+        internal bool Executing { get; set; }
 
         public bool CanPrepare(DispatchObservation? observation)
         {
