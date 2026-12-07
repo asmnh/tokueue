@@ -7,7 +7,7 @@ RUN npm run build
 
 FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /source
-COPY global.json Directory.Build.props Directory.Packages.props ./
+COPY global.json Directory.Build.props Directory.Packages.props LICENSE THIRD-PARTY-NOTICES.txt ./
 COPY src/ src/
 COPY --from=status-ui /status-ui/dist/ src/Tokueue.Api/wwwroot/status/
 RUN dotnet publish src/Tokueue.Api -c Release -o /app/publish -p:UseAppHost=false -p:BuildStatusUi=false

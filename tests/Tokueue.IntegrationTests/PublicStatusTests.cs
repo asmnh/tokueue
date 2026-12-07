@@ -315,6 +315,10 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
                 Assert.False(write.IsSuccessStatusCode);
             }
 
+            var notices = await client.GetStringAsync("/status/THIRD-PARTY-NOTICES.txt", cancellation);
+            Assert.Contains("pinia", notices);
+            Assert.Contains("@vue/runtime-core", notices);
+            Assert.Contains("Permission is hereby granted", notices);
             using var shell = await client.GetAsync("/status", cancellation);
             Assert.Equal("no-cache", shell.Headers.CacheControl?.ToString());
             var html = await shell.Content.ReadAsStringAsync(cancellation);
@@ -349,6 +353,12 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
                     Assert.True(attempt < 100);
                     await Task.Delay(TimeSpan.FromMilliseconds(50), cancellation);
                 }
+                await using var database = await api.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>()
+                    .CreateDbContextAsync(cancellation);
+                var queued = await database.Submissions.AsNoTracking().SingleAsync(cancellation);
+                Assert.Null(queued.RequestBody);
+                Assert.Null(queued.Outcome);
+                Assert.Null(queued.PromptCacheKey);
                 foreach (var endpoint in new[] { "health", "live", "running", "queue", "history", "models" })
                 {
                     var json = await client.GetStringAsync("/api/status/v1/" + endpoint, cancellation);

@@ -16,7 +16,7 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261206233532_IndexDispatchUsage";
+    public override string LastMigrationId => "20261207083603_AsyncOnlyPayloads";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -123,7 +123,6 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
                     .HasColumnType("text");
 
                 b.Property<string>("RequestBody")
-                    .IsRequired()
                     .HasColumnType("text");
 
                 b.Property<Guid>("RequestId")
@@ -155,7 +154,10 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
 
                 b.HasIndex("Status", "Mode", "ModelGroup", "ExpectedLatency");
 
-                b.ToTable("Submissions");
+                b.ToTable("Submissions", t =>
+                    {
+                        t.HasCheckConstraint("CK_Submissions_PayloadByMode", "(\"Mode\" = 'Synchronous' AND \"RequestBody\" IS NULL AND \"Outcome\" IS NULL AND \"PromptCacheKey\" IS NULL) OR (\"Mode\" = 'Asynchronous' AND \"RequestBody\" IS NOT NULL)");
+                    });
             });
 
         modelBuilder.Entity("Tokueue.Data.Postgres.ApiKey", b =>

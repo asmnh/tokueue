@@ -76,8 +76,8 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
             """
             SELECT COUNT(*) FROM "Submissions"
             WHERE "RequestId" = @id AND "Status" = 'Succeeded' AND "CompletedAt" >= "AcceptedAt"
-                AND "NextAttemptAt" IS NULL AND "Outcome" = @outcome::jsonb
-            """, requestId, Completion)).Should().Be(1);
+                AND "NextAttemptAt" IS NULL AND "RequestBody" IS NULL AND "Outcome" IS NULL
+            """, requestId)).Should().Be(1);
         var outcome = logs.Require("DispatchOutcome", "RequestId", requestId);
         var ranking = logs.Require("ScanRankingDuration", "RequestId", requestId);
         outcome["DispatchAttemptId"].Should().Be(ranking["DispatchAttemptId"]);
@@ -408,7 +408,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
             UPDATE "Submissions" SET "InputBytes" = NULL, "EstimatedPromptTokens" = NULL, "RequestedCompletionTokens" = NULL
             WHERE "Id" = @id RETURNING "Id"
             """, id);
-        var paused = new PausePayloadRead();
+        var paused = new PauseSelectedRead();
         Volatile.Write(ref state, new FakeMachine());
         await using var restarted = Start(backend, paused);
         using var connected = restarted.CreateClient();
@@ -506,7 +506,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     }
 
     [Fact]
-    public async Task Backend_error_is_persisted_and_does_not_hold_the_slot()
+    public async Task Backend_error_reaches_the_client_without_persisting_its_body_or_holding_the_slot()
     {
         const string backendError = """{"error":{"message":"Unsupported grammar","type":"invalid_request_error","code":"grammar_error","param":"response_format"}}""";
         var requests = 0;
@@ -520,15 +520,34 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         (await Scalar<long>(
             """
             SELECT COUNT(*) FROM "Submissions"
-            WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL AND "Outcome" = @outcome::jsonb
-            """, outcome: backendError)).Should().Be(1);
+            WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL AND "RequestBody" IS NULL
+            """)).Should().Be(1);
         using var recovered = await Complete(client, cancellationToken: TestCancellation);
         recovered.StatusCode.Should().Be(HttpStatusCode.OK);
         backend.CallCount.Should().Be(2);
     }
 
     [Fact]
-    public async Task Invalid_JSONB_number_is_saved_as_a_gateway_error_and_releases_the_slot_without_redispatching()
+    public async Task Async_result_outside_JSONB_numeric_range_delivers_a_gateway_error()
+    {
+        var oversizedNumber = Completion[..^1] + ",\"extra_stats\":{\"ratio\":1e200000}}";
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, oversizedNumber)));
+        await using var api = Start(backend);
+        using var client = api.CreateClient();
+        using var accepted = await Complete(client, asynchronous: true, cancellationToken: TestCancellation);
+        accepted.StatusCode.Should().Be(HttpStatusCode.Created);
+        var id = await ReadSubmissionId(accepted);
+        await Observe(async () => await Scalar<long>(
+            """
+            SELECT count(*) FROM "Submissions" s JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
+            WHERE s."Id" = @id AND s."Status" = 'Failed' AND d."Status" = 'Pending'
+                AND s."Outcome"->'error'->>'code' = 'invalid_backend_response'
+            """, id) == 1);
+        backend.CallCount.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task Synchronous_responses_accept_valid_JSON_beyond_PostgreSQL_numeric_range()
     {
         var requests = 0;
         var oversizedNumber = Completion[..^1] + ",\"extra_stats\":{\"ratio\":1e200000}}";
@@ -537,13 +556,13 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         await using var api = Start(backend);
         using var client = api.CreateClient();
 
-        using var invalid = await Complete(client, cancellationToken: TestCancellation);
-        invalid.StatusCode.Should().Be(HttpStatusCode.BadGateway);
-        (await ReadErrorCode(invalid)).Should().Be("invalid_backend_response");
+        using var large = await Complete(client, cancellationToken: TestCancellation);
+        large.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await large.Content.ReadAsStringAsync(TestCancellation)).Should().Be(oversizedNumber);
         (await Scalar<long>(
             """
             SELECT COUNT(*) FROM "Submissions"
-            WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL AND "Outcome"->'error'->>'code' = 'invalid_backend_response'
+            WHERE "Status" = 'Succeeded' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
             """)).Should().Be(1);
 
         using var valid = await Complete(client, cancellationToken: TestCancellation);
@@ -707,8 +726,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         rejectedAtAdmission.StatusCode.Should().Be(HttpStatusCode.BadRequest);
         using var admission = JsonDocument.Parse(await rejectedAtAdmission.Content.ReadAsStringAsync(TestCancellation));
         JsonElement.DeepEquals(json.RootElement, admission.RootElement).Should().BeTrue();
-        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Failed' AND "Outcome" = @outcome::jsonb """,
-            outcome: outcome)).Should().Be(1);
+        (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Failed' AND "Outcome" IS NULL """)).Should().Be(1);
         (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" """)).Should().Be(1);
         backend.CallCount.Should().Be(0);
     }
@@ -759,7 +777,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     {
         var primaryState = new FakeMachine();
         var alternateState = new FakeMachine(Online: false);
-        var paused = new PausePayloadRead();
+        var paused = new PauseSelectedRead();
         using var logs = new TraceLogs();
         await using var primary = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref primaryState));
         await using var secondary = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => Volatile.Read(ref alternateState));
@@ -925,7 +943,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         {
             var batch = Complete(client, "batch", body: Body.Replace("Hello", "batch priority", StringComparison.Ordinal),
                 cancellationToken: TestCancellation, expectedLatency: "batch");
-            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'batch' AND "Status" = 'Queued' """, 1);
+            await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "SourceSystem" = 'batch' AND "Status" = 'Queued' AND "RequestBody" IS NULL """, 1);
             var immediate = Complete(client, "immediate", body: Body.Replace("Hello", "immediate priority", StringComparison.Ordinal),
                 cancellationToken: TestCancellation, expectedLatency: "immediate");
             await Observe("""SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Queued' """, 2);
@@ -948,7 +966,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
                 !sql.Contains("Outcome", StringComparison.Ordinal) &&
                 !sql.Contains("SourceSystem", StringComparison.Ordinal));
             var payloadReads = queries.Commands.Where(sql => sql.Contains("RequestBody", StringComparison.Ordinal));
-            payloadReads.Should().HaveCount(3).And.OnlyContain(sql => sql.Contains("'Queued'", StringComparison.Ordinal));
+            payloadReads.Should().BeEmpty();
         }
         finally
         {
@@ -1205,7 +1223,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         await Observe("""
             SELECT COUNT(*) FROM "Submissions"
             WHERE "SourceSystem" = 'first-call' AND "Status" = 'Failed'
-                AND "Outcome"->'error'->>'code' = 'storage_unavailable'
+                AND "Outcome" IS NULL
             """, 1);
         var cutoff = DateTimeOffset.UtcNow.AddDays(1);
         (await api.Services.GetRequiredService<RetentionStore>().PurgeBatchAsync(cutoff, cutoff, 10, TestCancellation))
@@ -1235,8 +1253,8 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         failure["DispatchAttemptId"].Should().Be(logs.Require("DispatchOutcome", "RequestId", requestId)["DispatchAttemptId"]);
         (await Scalar<long>("""
             SELECT COUNT(*) FROM "Submissions"
-            WHERE "RequestId" = @id AND "Status" = 'Succeeded' AND "Outcome" = @outcome::jsonb AND "InterruptedRetries" = 0
-            """, requestId, Completion)).Should().Be(1);
+            WHERE "RequestId" = @id AND "Status" = 'Succeeded' AND "Outcome" IS NULL AND "InterruptedRetries" = 0
+            """, requestId)).Should().Be(1);
     }
 
     [Theory]
@@ -1295,9 +1313,9 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Disconnect_during_the_selected_payload_read_abandons_queued_work_without_calling_the_backend(bool afterRead)
+    public async Task Disconnect_during_the_selected_state_check_abandons_queued_work_without_calling_the_backend(bool afterRead)
     {
-        var paused = new PausePayloadRead(afterRead);
+        var paused = new PauseSelectedRead(afterRead);
         var capture = new CaptureRequestCancellation();
         await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
         await using var api = Start(backend, paused).WithWebHostBuilder(builder =>
@@ -1337,9 +1355,9 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     }
 
     [Fact]
-    public async Task Shutdown_cancels_the_selected_payload_read_and_releases_the_waiter()
+    public async Task Shutdown_cancels_the_selected_state_check_and_releases_the_waiter()
     {
-        var paused = new PausePayloadRead();
+        var paused = new PauseSelectedRead();
         await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
         await using var api = Start(backend, paused);
         using var client = api.CreateClient();
@@ -1432,13 +1450,12 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
                 "OneShot", "RequiredCapabilities", "SourceSystem", "RequestBody", "AcceptedAt", "NextAttemptAt"
             )
             SELECT @id, gen_random_uuid(), @instance, "Id", 'Synchronous', 'Queued', 'default', 'Conversation',
-                false, ARRAY[]::text[], 'late-commit', @body, now(), now()
+                false, ARRAY[]::text[], 'late-commit', NULL, now(), now()
             FROM "ApiKeys"
             """, committing, transaction))
         {
             admit.Parameters.AddWithValue("id", id);
             admit.Parameters.AddWithValue("instance", instanceId);
-            admit.Parameters.AddWithValue("body", Body);
             await admit.ExecuteNonQueryAsync(TestCancellation);
         }
         await transaction.CommitAsync(TestCancellation);
@@ -1477,7 +1494,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         (await ReadErrorCode(response)).Should().Be("backend_unavailable");
         (await Scalar<long>("""
             SELECT COUNT(*) FROM "Submissions"
-            WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL AND "Outcome"->'error'->>'code' = 'backend_unavailable'
+            WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
             """)).Should().Be(1);
     }
 
@@ -1711,7 +1728,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         }
     }
 
-    private sealed class PausePayloadRead(bool afterRead = false) : DbCommandInterceptor
+    private sealed class PauseSelectedRead(bool afterRead = false) : DbCommandInterceptor
     {
         private int paused;
 
@@ -1741,7 +1758,8 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
 
         private async Task PauseAsync(DbCommand command, CancellationToken cancellationToken)
         {
-            if (command.CommandText.StartsWith("SELECT s.\"RequestBody\"", StringComparison.Ordinal) &&
+            if ((command.CommandText.StartsWith("SELECT s.\"RequestBody\"", StringComparison.Ordinal) ||
+                command.CommandText.StartsWith("-- Check selected synchronous submission", StringComparison.Ordinal)) &&
                 Interlocked.Exchange(ref paused, 1) == 0)
             {
                 Started.TrySetResult();

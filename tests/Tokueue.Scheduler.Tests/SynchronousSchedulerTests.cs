@@ -15,7 +15,7 @@ public sealed class SynchronousSchedulerTests
         var scheduler = new SynchronousScheduler(instanceId);
         using var lifetime = new CancellationTokenSource();
         var id = Guid.NewGuid();
-        var waiter = scheduler.Register(id, [Target], lifetime.Token);
+        var waiter = scheduler.Register(id, [Target], lifetime.Token, "{}");
 
         scheduler.InstanceId.Should().Be(instanceId);
         scheduler.GetLive(id).Should().BeNull();
@@ -39,7 +39,7 @@ public sealed class SynchronousSchedulerTests
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         var scheduler = new SynchronousScheduler(Guid.NewGuid());
-        var waiter = scheduler.Register(Guid.NewGuid(), [Target], lifetime.Token, streaming: true);
+        var waiter = scheduler.Register(Guid.NewGuid(), [Target], lifetime.Token, "{}", streaming: true);
         var output = waiter.Chunks!;
         var input = waiter.ChunkWriter!;
         var first = new InferenceStreamChunk("first", false);
@@ -89,8 +89,8 @@ public sealed class SynchronousSchedulerTests
     {
         var scheduler = new SynchronousScheduler(Guid.NewGuid());
         var id = Guid.NewGuid();
-        var waiter = scheduler.Register(id, [Target], CancellationToken.None);
-        Assert.Throws<InvalidOperationException>(() => scheduler.Register(id, [Target], CancellationToken.None));
+        var waiter = scheduler.Register(id, [Target], CancellationToken.None, "{}");
+        Assert.Throws<InvalidOperationException>(() => scheduler.Register(id, [Target], CancellationToken.None, "{}"));
 
         scheduler.SignalCommitted(waiter);
         scheduler.SignalCommitted(waiter);

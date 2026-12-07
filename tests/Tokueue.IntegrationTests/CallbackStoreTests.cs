@@ -153,8 +153,8 @@ public sealed class CallbackStoreTests(AdmissionPostgres postgres) : IClassFixtu
             ModelGroup = "default",
             RequiredCapabilities = [],
             SourceSystem = "test",
-            RequestBody = "{}",
-            Outcome = outcome,
+            RequestBody = mode == SubmissionMode.Asynchronous ? "{}" : null,
+            Outcome = mode == SubmissionMode.Asynchronous ? outcome : null,
             AcceptedAt = Now.AddMinutes(-1),
             CompletedAt = Now,
             Callback = new CallbackDelivery

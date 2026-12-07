@@ -64,11 +64,12 @@ public static class DispatchStore
         var submission = OwnedSubmissions(database, instanceId, mode).Where(item => item.Id == submissionId);
         await using var transaction = await database.Database.BeginTransactionAsync(
             System.Data.IsolationLevel.ReadCommitted, cancellationToken);
+        var storedOutcome = mode == SubmissionMode.Asynchronous ? outcome : null;
         var changed = stillIncompatible()
             ? await submission.Where(item => item.Status == ExecutionStatus.Queued)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(item => item.Status, ExecutionStatus.Failed)
-                    .SetProperty(item => item.Outcome, outcome)
+                    .SetProperty(item => item.Outcome, storedOutcome)
                     .SetProperty(item => item.CompletedAt, completedAt)
                     .SetProperty(item => item.NextAttemptAt, (DateTimeOffset?)null), cancellationToken)
             : 0;
@@ -77,7 +78,7 @@ public static class DispatchStore
         {
             // Recheck the terminal outcome after an unresolved commit releases the submission row.
             await LockOwnedSubmissionAsync(database, instanceId, submissionId, mode, cancellationToken);
-            return await submission.AnyAsync(item => item.Status == ExecutionStatus.Failed && item.Outcome == outcome, cancellationToken);
+            return await submission.AnyAsync(item => item.Status == ExecutionStatus.Failed && item.Outcome == storedOutcome, cancellationToken);
         }
         if (callerCancellation.IsCancellationRequested || !stillIncompatible())
         {

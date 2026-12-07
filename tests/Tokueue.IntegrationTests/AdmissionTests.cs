@@ -589,8 +589,9 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             SET "Mode" = CASE WHEN ordered.n IN (1, 2, 6) THEN 'Synchronous' ELSE 'Asynchronous' END,
                 "Status" = CASE WHEN ordered.n IN (2, 5) THEN 'Dispatching'
                                 WHEN ordered.n IN (4, 6) THEN 'Succeeded' ELSE 'Queued' END,
-                "Outcome" = CASE WHEN ordered.n = 4 THEN '{"choices":[]}'::jsonb
-                                 WHEN ordered.n = 6 THEN '{"id":"prior-sync","choices":[]}'::jsonb END,
+                "RequestBody" = CASE WHEN ordered.n NOT IN (1, 2, 6) THEN s."RequestBody" END,
+                "PromptCacheKey" = CASE WHEN ordered.n NOT IN (1, 2, 6) THEN s."PromptCacheKey" END,
+                "Outcome" = CASE WHEN ordered.n = 4 THEN '{"choices":[]}'::jsonb END,
                 "NextAttemptAt" = CASE WHEN ordered.n NOT IN (4, 6) THEN s."NextAttemptAt" END,
                 "CompletedAt" = CASE WHEN ordered.n IN (4, 6) THEN '2026-01-01T00:00:00Z'::timestamptz END
             FROM ordered WHERE s."Id" = ordered."Id";
@@ -650,7 +651,7 @@ public sealed class AdmissionTests(AdmissionPostgres postgres) : IClassFixture<A
             """
             SELECT COUNT(*) FROM "Submissions" WHERE "Mode" = 'Synchronous' AND "Status" = 'Succeeded'
                 AND "CompletedAt" = '2026-01-01T00:00:00Z'::timestamptz AND "NextAttemptAt" IS NULL
-                AND "Outcome" = '{"id":"prior-sync","choices":[]}'::jsonb
+                AND "Outcome" IS NULL AND "RequestBody" IS NULL
             """)).Should().Be(1);
         (await Scalar<long>(
             """

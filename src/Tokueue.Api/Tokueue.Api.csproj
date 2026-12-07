@@ -3,9 +3,10 @@
     <BuildStatusUi Condition="'$(BuildStatusUi)' == ''">true</BuildStatusUi>
     <StatusUiProject>$(MSBuildProjectDirectory)/../Tokueue.Status.Web</StatusUiProject>
     <StatusUiOutput>$(MSBuildProjectDirectory)/wwwroot/status</StatusUiOutput>
-    <DefaultItemExcludes>$(DefaultItemExcludes);wwwroot/status/**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);wwwroot/status/**;**/appsettings.*.json;**/.env;**/.env.*;**/secrets/**;**/*.pem;**/*.key;**/*.pfx;**/*.tar;**/*.tar.gz;**/*.oci</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
+    <Content Include="../../THIRD-PARTY-NOTICES.txt;../../LICENSE" Link="%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />
     <InternalsVisibleTo Include="Tokueue.Api.Tests" />
     <ProjectReference Include="../Tokueue.Core/Tokueue.Core.csproj" />
     <ProjectReference Include="../Tokueue.Scheduler/Tokueue.Scheduler.csproj" />

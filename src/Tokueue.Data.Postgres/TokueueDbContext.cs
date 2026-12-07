@@ -49,6 +49,8 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
 
         builder.Entity<Submission>(entity =>
         {
+            entity.ToTable(table => table.HasCheckConstraint("CK_Submissions_PayloadByMode",
+                """("Mode" = 'Synchronous' AND "RequestBody" IS NULL AND "Outcome" IS NULL AND "PromptCacheKey" IS NULL) OR ("Mode" = 'Asynchronous' AND "RequestBody" IS NOT NULL)"""));
             entity.Property(submission => submission.Mode).HasConversion<string>();
             entity.Property(submission => submission.Status).HasConversion<string>();
             entity.Property(submission => submission.ExpectedLatency).HasConversion<string>();

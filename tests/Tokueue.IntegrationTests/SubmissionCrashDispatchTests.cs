@@ -114,7 +114,7 @@ public sealed partial class DispatchTests
         {
             await Observe("""
                 SELECT count(*) FROM "Submissions"
-                WHERE "Status" = 'Failed' AND "Outcome"->'error'->>'code' = 'storage_unavailable'
+                WHERE "Status" = 'Failed' AND "Outcome" IS NULL AND "RequestBody" IS NULL
                 """, 1);
             backend.CallCount.Should().Be(0);
         }
@@ -212,7 +212,7 @@ public sealed partial class DispatchTests
     public async Task Disconnect_cannot_send_while_caller_token_cancellation_is_propagating()
     {
         var marker = new PauseAfterMarkerCommit();
-        var payload = new PausePayloadRead();
+        var payload = new PauseSelectedRead();
         await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
         await using var api = Start(backend, marker).WithWebHostBuilder(builder => builder.ConfigureServices(services =>
             services.ConfigureDbContext<TokueueDbContext>(options => options.AddInterceptors(payload))));

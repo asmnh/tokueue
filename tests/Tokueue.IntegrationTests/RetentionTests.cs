@@ -62,6 +62,12 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
             await using var database = OpenDatabase();
             var rows = await database.Submissions.Include(item => item.Callback)
                 .ToDictionaryAsync(item => item.SourceSystem, TestCancellation);
+            foreach (var synchronous in rows.Values.Where(row => row.Mode == SubmissionMode.Synchronous))
+            {
+                synchronous.RequestBody.Should().BeNull();
+                synchronous.Outcome.Should().BeNull();
+                synchronous.PromptCacheKey.Should().BeNull();
+            }
             rows["queued-deferred"].Status.Should().Be(ExecutionStatus.Queued);
             rows["queued-deferred"].InterruptedRetries.Should().Be(1);
             foreach (var name in new[] { "sync-queued", "sync-inflight" })
@@ -398,6 +404,7 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
         var key = await database.ApiKeys.Select(item => item.Id).SingleAsync(TestCancellation);
         foreach (var row in rows)
         {
+            var asynchronous = row.Callback.HasValue || row.Asynchronous;
             var id = new Guid(row.Id, 0, 0, new byte[8]);
             database.Submissions.Add(new Submission
             {
@@ -405,12 +412,12 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
                 RequestId = Guid.NewGuid(),
                 AcceptingInstanceId = Guid.NewGuid(),
                 ApiKeyId = key,
-                Mode = row.Callback.HasValue || row.Asynchronous ? SubmissionMode.Asynchronous : SubmissionMode.Synchronous,
+                Mode = asynchronous ? SubmissionMode.Asynchronous : SubmissionMode.Synchronous,
                 Status = row.Execution,
                 ModelGroup = "default",
                 SourceSystem = row.Name,
-                RequestBody = "{}",
-                Outcome = "{}",
+                RequestBody = asynchronous ? "{}" : null,
+                Outcome = asynchronous ? "{}" : null,
                 RequiredCapabilities = [],
                 AcceptedAt = Now.AddYears(-2),
                 NextAttemptAt = row.ExecutionRetry,
@@ -468,10 +475,10 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
                 ('completed-sync', 'Synchronous', 'Succeeded', NULL, 0)
             ), submissions AS (
                 INSERT INTO "Submissions" ("Id", "RequestId", "AcceptingInstanceId", "ApiKeyId", "Mode", "Status",
-                    "ModelGroup", "ExpectedLatency", "OneShot", "RequiredCapabilities", "SourceSystem", "RequestBody",
+                    "ModelGroup", "ExpectedLatency", "OneShot", "RequiredCapabilities", "SourceSystem", "PromptCacheKey", "RequestBody",
                     "AcceptedAt", "NextAttemptAt", "CompletedAt", "Outcome", "InputBytes", "EstimatedPromptTokens", "RequestedCompletionTokens")
                 SELECT md5('submission-' || name)::uuid, md5('request-' || name)::uuid, md5('legacy-instance')::uuid,
-                    md5('legacy-key')::uuid, mode, execution, 'default', 'Conversation', false, ARRAY[]::text[], name,
+                    md5('legacy-key')::uuid, mode, execution, 'default', 'Conversation', false, ARRAY[]::text[], name, 'cache-' || name,
                     '{"messages":[{"role":"user","content":"Legacy request"}]}', '2026-01-01',
                     CASE WHEN execution = 'Queued' THEN '2026-01-02'::timestamptz END,
                     CASE WHEN execution IN ('Succeeded', 'Failed') THEN '2026-01-03'::timestamptz END,
@@ -503,7 +510,8 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
 
     private Task<string> PreservedLegacyStateAsync() => ScalarAsync<string>("""
         SELECT jsonb_build_object(
-            'submissions', jsonb_agg(to_jsonb(s) - 'InterruptedRetries' ORDER BY s."Id"),
+            'submissions', jsonb_agg((to_jsonb(s) - 'InterruptedRetries') -
+                CASE WHEN s."Mode" = 'Synchronous' THEN ARRAY['RequestBody','Outcome','PromptCacheKey'] ELSE ARRAY[]::text[] END ORDER BY s."Id"),
             'deliveries', jsonb_agg(to_jsonb(d) ORDER BY d."Id") FILTER (WHERE d."Id" IS NOT NULL AND
                 s."SourceSystem" NOT IN ('callback-inflight', 'callback-final-inflight')))
         FROM "Submissions" s LEFT JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
