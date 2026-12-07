@@ -3,11 +3,19 @@
 **/bin
 **/obj
 **/TestResults
-.env
+**/.env
+**/.env.*
+**/secrets
+**/*.pem
+**/*.key
+**/*.pfx
+**/*.tar
+**/*.tar.gz
+**/*.oci
 .idea
 .vs
 tests
-**/appsettings.Development.json
+**/appsettings.*.json
 
 src/Tokueue.Api/wwwroot/status
 src/Tokueue.Status.Web/dist

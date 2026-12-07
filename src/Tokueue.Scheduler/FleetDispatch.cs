@@ -123,7 +123,7 @@ public sealed class FleetDispatch(
 
             var demand = waiter?.Demand ?? row.Demand!.Value;
             var targets = waiter?.Targets ?? asynchronousRouting.Resolve(row.ModelGroup, row.RequiredCapabilities, demand);
-            var request = new DispatchRequest(submission, targets, demand);
+            var request = new DispatchRequest(waiter is null ? submission : submission with { PromptCacheKey = waiter.PromptCacheKey }, targets, demand);
             var work = new DispatchWork(request, row, waiter);
             if (IsIncompatible(request, snapshot, now))
             {
@@ -316,8 +316,18 @@ public sealed class FleetDispatch(
         string? body;
         using (lifetime.Token.Register(() => ReleaseCapacity(lease)))
         {
-            body = await WithDatabaseRetryAsync("read_payload", submission.Id, attemptId, (database, cancellation) =>
-                SubmissionStore.ReadQueuedPayloadAsync(database, work.Row, cancellation), lifetime.Token);
+            if (work.Waiter is { } waiter)
+            {
+                // Check ownership and state before any model-control I/O. Only async payloads live in PostgreSQL.
+                var queued = await WithDatabaseRetryAsync("check_queued", submission.Id, attemptId, (database, cancellation) =>
+                    SubmissionStore.IsQueuedAsync(database, work.Row, cancellation), lifetime.Token);
+                body = queued ? waiter.RequestBody : null;
+            }
+            else
+            {
+                body = await WithDatabaseRetryAsync("read_payload", submission.Id, attemptId, (database, cancellation) =>
+                    SubmissionStore.ReadQueuedPayloadAsync(database, work.Row, cancellation), lifetime.Token);
+            }
         }
         if (body is null || lifetime.IsCancellationRequested)
         {

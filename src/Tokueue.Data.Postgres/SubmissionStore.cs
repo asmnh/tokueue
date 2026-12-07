@@ -30,6 +30,11 @@ public static class SubmissionStore
         await transaction.CommitAsync(cancellationToken);
     }
 
+    public static Task<bool> IsQueuedAsync(
+        TokueueDbContext database, OutstandingSubmission row, CancellationToken cancellationToken) =>
+        CurrentExecution(database, row).TagWith("Check selected synchronous submission")
+            .AnyAsync(submission => submission.Status == ExecutionStatus.Queued, cancellationToken);
+
     public static Task<string?> ReadQueuedPayloadAsync(
         TokueueDbContext database, OutstandingSubmission row, CancellationToken cancellationToken) =>
         CurrentExecution(database, row).Where(submission => submission.Status == ExecutionStatus.Queued)
@@ -102,13 +107,14 @@ public static class SubmissionStore
             ? execution.Where(submission => submission.Status == expected)
             : execution.Where(submission => submission.Status == ExecutionStatus.Queued || submission.Status == ExecutionStatus.Dispatching);
 
+        var storedOutcome = row.Mode == SubmissionMode.Asynchronous ? outcome : null;
         int changed;
         try
         {
             changed = await open
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(submission => submission.Status, terminalStatus)
-                    .SetProperty(submission => submission.Outcome, outcome)
+                    .SetProperty(submission => submission.Outcome, storedOutcome)
                     .SetProperty(submission => submission.CompletedAt, completedAt)
                     .SetProperty(submission => submission.NextAttemptAt, (DateTimeOffset?)null), cancellationToken);
         }

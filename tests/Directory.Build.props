@@ -2,6 +2,8 @@
   <Import Project="../Directory.Build.props" />
   <PropertyGroup>
     <IsTestProject>true</IsTestProject>
+    <!-- dotnet test and the Visual Studio adapter use VSTest. -->
+    <IsTestingPlatformApplication>false</IsTestingPlatformApplication>
     <IsPackable>false</IsPackable>
     <OutputType>Exe</OutputType>
   </PropertyGroup>

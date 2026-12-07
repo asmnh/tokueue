@@ -5,7 +5,16 @@
 .idea/
 .DS_Store
 .env
-appsettings.Development.json
+.env.*
+!.env.example
+appsettings.*.json
+secrets/
+*.pem
+*.key
+*.pfx
+*.tar
+*.tar.gz
+*.oci
 
 src/Tokueue.Api/wwwroot/status/
 src/Tokueue.Status.Web/dist/

@@ -17,7 +17,7 @@ public sealed record DispatchTarget(string NodeId, string ModelId, Uri BaseUrl, 
 }
 
 public sealed class SynchronousWaiter(
-    CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets, InferenceDemand demand, bool streaming = false)
+    CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets, InferenceDemand demand, string requestBody, string? promptCacheKey, bool streaming)
 {
     private readonly TaskCompletionSource<InferenceResponse> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Channel<InferenceStreamChunk>? stream = streaming
@@ -32,6 +32,8 @@ public sealed class SynchronousWaiter(
     public CancellationToken Cancellation { get; } = cancellation;
     public IReadOnlyList<DispatchTarget> Targets { get; } = targets;
     public InferenceDemand Demand { get; } = demand;
+    public string RequestBody { get; } = requestBody;
+    public string? PromptCacheKey { get; } = promptCacheKey;
     public Task<InferenceResponse> Response => completion.Task;
     public ChannelReader<InferenceStreamChunk>? Chunks => stream?.Reader;
     internal ChannelWriter<InferenceStreamChunk>? ChunkWriter => stream?.Writer;
@@ -58,10 +60,10 @@ public sealed class SynchronousScheduler(Guid instanceId)
     public Guid InstanceId { get; } = instanceId;
 
     public SynchronousWaiter Register(
-        Guid id, IReadOnlyList<DispatchTarget> targets, CancellationToken cancellation, InferenceDemand demand = default,
+        Guid id, IReadOnlyList<DispatchTarget> targets, CancellationToken cancellation, string requestBody, InferenceDemand demand = default, string? promptCacheKey = null,
         bool streaming = false)
     {
-        var waiter = new SynchronousWaiter(cancellation, targets, demand, streaming);
+        var waiter = new SynchronousWaiter(cancellation, targets, demand, requestBody, promptCacheKey, streaming);
         if (!waiters.TryAdd(id, waiter))
         {
             throw new InvalidOperationException("The submission already has a synchronous waiter.");

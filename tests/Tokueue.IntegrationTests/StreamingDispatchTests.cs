@@ -87,8 +87,7 @@ public sealed partial class DispatchTests
                 """
                 SELECT COUNT(*) FROM "Submissions"
                 WHERE "RequestId" = @id AND "Status" = 'Succeeded' AND "CompletedAt" IS NOT NULL
-                    AND "Outcome" = '{"object":"chat.completion.stream","chunk_count":3,
-                                         "usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}'::jsonb
+                    AND "RequestBody" IS NULL AND "Outcome" IS NULL
                 """, requestId)).Should().Be(1);
             backend.CallCount.Should().Be(1);
             var fields = logs.Require("DispatchOutcome", "RequestId", requestId);
@@ -151,7 +150,7 @@ public sealed partial class DispatchTests
             await postgres.EnableConnectionsAsync(connectionString, TestCancellation);
         }
         await Observe("""
-            SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Failed' AND "Outcome"->'error'->>'code' = 'storage_unavailable'
+            SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Failed' AND "Outcome" IS NULL
             """, 1);
         backend.CallCount.Should().Be(1);
     }
@@ -210,8 +209,8 @@ public sealed partial class DispatchTests
         (await Scalar<long>(
             """
             SELECT COUNT(*) FROM "Submissions"
-            WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL AND "Outcome"->'error'->>'code' = @outcome
-            """, outcome: errorCode)).Should().Be(1);
+            WHERE "Status" = 'Failed' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
+            """)).Should().Be(1);
         backend.CallCount.Should().Be(1);
         var requestId = Guid.Parse(response.Headers.GetValues("X-Request-Id").Single());
         await Observe(() => Task.FromResult(logs.Has("CallerDuration", "RequestId", requestId)));

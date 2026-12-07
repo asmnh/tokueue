@@ -94,10 +94,10 @@ internal sealed class AdmissionEndpoint
             SpecificModel = input.SpecificModel,
             ExpectedLatency = input.ExpectedLatency,
             OneShot = input.OneShot,
-            PromptCacheKey = input.PromptCacheKey,
+            PromptCacheKey = callback is null ? null : input.PromptCacheKey,
             RequiredCapabilities = input.RequiredCapabilities,
             SourceSystem = input.SourceSystem,
-            RequestBody = requestBody,
+            RequestBody = callback is null ? null : requestBody,
             InputBytes = demand.InputBytes,
             EstimatedPromptTokens = demand.EstimatedPromptTokens,
             RequestedCompletionTokens = demand.RequestedCompletionTokens,
@@ -115,7 +115,7 @@ internal sealed class AdmissionEndpoint
                 throw new AdmissionException(
                     "model_not_eligible", "The model group has no compatible node and model for this request.", "model");
             }
-            waiter = dispatch.Scheduler.Register(submissionId, targets, waiterCancellation, demand, input.Streaming);
+            waiter = dispatch.Scheduler.Register(submissionId, targets, waiterCancellation, requestBody, demand, input.PromptCacheKey, input.Streaming);
         }
 
         try

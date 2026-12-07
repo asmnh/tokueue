@@ -11,6 +11,26 @@ namespace Tokueue.IntegrationTests;
 
 public sealed class SubmissionStoreTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>
 {
+    [Theory]
+    [InlineData(SubmissionMode.Synchronous, "prompt", null, null)]
+    [InlineData(SubmissionMode.Synchronous, null, "{}", null)]
+    [InlineData(SubmissionMode.Synchronous, null, null, "cache")]
+    [InlineData(SubmissionMode.Asynchronous, null, null, null)]
+    public async Task Database_rejects_payload_columns_that_do_not_match_the_execution_mode(
+        SubmissionMode mode, string? body, string? result, string? cacheKey)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var (connectionString, _, id) = await SeedAsync(token, mode);
+        await using var database = OpenContext(connectionString);
+        var failure = await Assert.ThrowsAsync<PostgresException>(() =>
+            database.Submissions.Where(item => item.Id == id).ExecuteUpdateAsync(setters => setters
+                .SetProperty(item => item.RequestBody, body)
+                .SetProperty(item => item.Outcome, result)
+                .SetProperty(item => item.PromptCacheKey, cacheKey), token));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
+        Assert.Equal("CK_Submissions_PayloadByMode", failure.ConstraintName);
+    }
+
     [Fact]
     public async Task A_pre_migration_asynchronous_row_can_dispatch_and_finish_with_the_original_delivery()
     {
@@ -201,7 +221,7 @@ public sealed class SubmissionStoreTests(AdmissionPostgres postgres) : IClassFix
         else
         {
             await original.Database.ExecuteSqlAsync($"""
-                UPDATE "Submissions" SET "Status" = 'Failed', "Outcome" = {outcome}::jsonb WHERE "Id" = {id}
+                UPDATE "Submissions" SET "Status" = 'Failed' WHERE "Id" = {id}
                 """, token);
         }
 
@@ -260,7 +280,7 @@ public sealed class SubmissionStoreTests(AdmissionPostgres postgres) : IClassFix
             ModelGroup = "default",
             RequiredCapabilities = [],
             SourceSystem = "integration",
-            RequestBody = "{}",
+            RequestBody = mode == SubmissionMode.Asynchronous ? "{}" : null,
             AcceptedAt = now,
             NextAttemptAt = now,
             Callback = mode == SubmissionMode.Asynchronous ? new CallbackDelivery
