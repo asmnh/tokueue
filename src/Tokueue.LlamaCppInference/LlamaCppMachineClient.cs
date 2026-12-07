@@ -59,7 +59,7 @@ public sealed class LlamaCppMachineClient(
         }
 
         var limit = catalog.Observation.MaxResidentModels;
-        if (catalog.AutomaticMemoryEviction || limit is null ||
+        if (catalog.Observation.UsesAutomaticMemoryEviction || limit is null ||
             (limit > 0 && catalog.Observation.Models.Count(CouldOccupyAnInstance) >= limit))
         {
             return MachineOperationResult.Rejected;
@@ -123,25 +123,28 @@ public sealed class LlamaCppMachineClient(
         };
         if (!props.IsSuccess || mode == MachineMode.Unknown)
         {
-            return new(new(observedAt, MachineMode.Unknown, ProbeAvailability(props), null, []), default, false);
+            return new(new(observedAt, MachineMode.Unknown, ProbeAvailability(props), null, []), default);
         }
 
         var limit = mode == MachineMode.Fixed ? 1 : NonnegativeInt(Property(props.Body, "max_instances"));
         if (routerOnly && mode == MachineMode.Fixed)
         {
-            return new(new(observedAt, mode, MachineAvailability.Ready, limit, []), props.Body, false);
+            return new(new(observedAt, mode, MachineAvailability.Ready, limit, []), props.Body);
         }
 
         var inventory = await GetAsync(baseUrl, "/models", null, cancellationToken);
         var models = ReadModels(inventory.Body, mode, fixedModel, props.Body, downloads?.Enabled == true);
         if (!inventory.IsSuccess || models is null)
         {
-            return new(new(observedAt, mode, ProbeAvailability(inventory), limit, []), props.Body, false);
+            return new(new(observedAt, mode, ProbeAvailability(inventory), limit, []), props.Body);
         }
 
         var automaticMemoryEviction = Property(inventory.Body, "data").EnumerateArray().Any(item =>
             Property(item, "memory").ValueKind != JsonValueKind.Undefined);
-        return new(new(observedAt, mode, MachineAvailability.Ready, limit, models), props.Body, automaticMemoryEviction);
+        return new(new(observedAt, mode, MachineAvailability.Ready, limit, models)
+        {
+            UsesAutomaticMemoryEviction = automaticMemoryEviction
+        }, props.Body);
     }
 
     private static IReadOnlyList<MachineModel>? ReadModels(
@@ -466,7 +469,7 @@ public sealed class LlamaCppMachineClient(
         }
     }
 
-    private sealed record Catalog(MachineObservation Observation, JsonElement Properties, bool AutomaticMemoryEviction);
+    private sealed record Catalog(MachineObservation Observation, JsonElement Properties);
 
     private readonly record struct SlotObservation(int? Total, int? Busy, int? Context);
 

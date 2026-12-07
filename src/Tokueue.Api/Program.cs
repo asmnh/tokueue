@@ -68,6 +68,7 @@ builder.Services.AddSingleton(services =>
         services.GetRequiredService<TimeProvider>(), services.GetRequiredService<ILogger<ModelResidency>>(),
         services.GetRequiredService<DispatchCapacity>(), services.GetRequiredService<FleetMeasurements>().ObserveLoad);
 });
+builder.Services.AddSingleton<IdleModelReconciliation>();
 builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddSingleton<IAsynchronousRouting, AsynchronousRouting>();
 builder.Services.AddHostedService<FleetDispatch>();

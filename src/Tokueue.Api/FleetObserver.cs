@@ -11,7 +11,8 @@ public sealed class FleetObserver(
     DispatchObservations publisher,
     TimeProvider clock,
     ILogger<FleetObserver> logger,
-    Action<StatusSlots>? observeSlots = null) : BackgroundService
+    Action<StatusSlots>? observeSlots = null,
+    IdleModelReconciliation? idleModels = null) : BackgroundService
 {
     private readonly Lock publicationLock = new();
     private readonly Dictionary<DispatchPair, DispatchObservation> latest = new();
@@ -44,46 +45,61 @@ public sealed class FleetObserver(
         var models = nodes.ToDictionary(node => node.Key,
             node => routing.Models.Where(model => model.Value.Nodes.Contains(node.Key, StringComparer.OrdinalIgnoreCase)).ToArray());
         var physicalModels = models.Values.SelectMany(configured => configured).Distinct().ToArray();
+        var targets = models.SelectMany(node => node.Value.Select(model => new DispatchTarget(
+            node.Key, model.Key, routing.Nodes[node.Key].BaseUrl, model.Value.BackendModel))).ToArray();
         long? sampledMinute = null;
+        var idleCheck = Task.CompletedTask;
         using var timer = new PeriodicTimer(routing.Observation.PollInterval, clock);
-        do
+        try
         {
-            await limit.WaitAsync(stoppingToken);
-            MachineObservation observation;
-            try
+            do
             {
-                observation = await ProbeAsync(first.Key, physical.BaseUrl, stoppingToken);
-            }
-            finally
-            {
-                limit.Release();
-            }
-
-            lock (publicationLock)
-            {
-                foreach (var (id, routedModels) in models)
+                await limit.WaitAsync(stoppingToken);
+                MachineObservation observation;
+                try
                 {
-                    foreach (var (pair, projected) in Project(id, physical, routedModels, observation, routing.Observation, latest, physicalModels))
+                    observation = await ProbeAsync(first.Key, physical.BaseUrl, stoppingToken);
+                }
+                finally
+                {
+                    limit.Release();
+                }
+
+                lock (publicationLock)
+                {
+                    foreach (var (id, routedModels) in models)
                     {
-                        latest[pair] = projected;
+                        foreach (var (pair, projected) in Project(id, physical, routedModels, observation, routing.Observation, latest, physicalModels))
+                        {
+                            latest[pair] = projected;
+                        }
+                    }
+                    publisher.Publish(latest);
+                }
+
+                var minute = observation.ObservedAt.UtcTicks / TimeSpan.TicksPerMinute;
+                if (sampledMinute != minute)
+                {
+                    sampledMinute = minute;
+                    var busy = ObservedBusy(observation);
+                    foreach (var id in models.Keys)
+                    {
+                        observeSlots?.Invoke(new StatusSlots(observation.ObservedAt, StatusLabel.Routing(id, "rig"),
+                            physical.MaxSlots, busy is { } count ? Math.Min(physical.MaxSlots, count) : null));
                     }
                 }
-                publisher.Publish(latest);
-            }
 
-            var minute = observation.ObservedAt.UtcTicks / TimeSpan.TicksPerMinute;
-            if (sampledMinute != minute)
-            {
-                sampledMinute = minute;
-                var busy = ObservedBusy(observation);
-                foreach (var id in models.Keys)
+                if (idleModels is not null && targets.Length > 0)
                 {
-                    observeSlots?.Invoke(new StatusSlots(observation.ObservedAt, StatusLabel.Routing(id, "rig"),
-                        physical.MaxSlots, busy is { } count ? Math.Min(physical.MaxSlots, count) : null));
+                    idleCheck = idleModels.CheckAsync(physical.BaseUrl, observation, targets, stoppingToken);
                 }
             }
+            while (await timer.WaitForNextTickAsync(stoppingToken));
         }
-        while (await timer.WaitForNextTickAsync(stoppingToken));
+        finally
+        {
+            await idleCheck;
+        }
     }
 
     private static int? ObservedBusy(MachineObservation observation)

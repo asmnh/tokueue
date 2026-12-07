@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AwesomeAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Tokueue.Core;
 using Tokueue.InferenceClient;
 using Xunit;
 
@@ -9,6 +10,426 @@ namespace Tokueue.Scheduler.Tests;
 public sealed class ModelResidencyTests
 {
     private static CancellationToken Cancellation => TestContext.Current.CancellationToken;
+
+    [Fact]
+    public async Task Idle_checks_are_per_physical_host_and_keep_recently_used_models_until_due()
+    {
+        var fake = new Machine(("node", 1, [Warm("alpha"), Cold("beta")]), ("other", 1, [Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1)),
+            Policy("other", null, ("beta", 1))], clock: clock);
+        var node = Target("beta");
+        var alias = Target("beta", "alias", "http://NODE:80/");
+        var other = Target("beta", "other", "http://other");
+        var scans = 0;
+        Task Check(DispatchTarget target) => CheckIdle(manager, fake, target, _ =>
+        {
+            scans++;
+            return Task.FromResult<ModelUsage[]>([new(target, 2, DateTimeOffset.UnixEpoch)]);
+        });
+
+        (await Acquire(manager, Target("alpha"))).Lease!.Dispose();
+        await Check(node);
+        clock.Advance(TimeSpan.FromMinutes(14));
+        await Check(alias);
+        await Check(other);
+        scans.Should().Be(0);
+        fake.Controls.Should().BeEmpty();
+
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await Check(alias);
+        await Check(node);
+        await Check(other);
+        scans.Should().Be(1);
+        fake.Controls.Should().Equal("node:unload:alpha", "node:load:beta");
+
+        clock.Advance(TimeSpan.FromMinutes(14));
+        await Check(other);
+        scans.Should().Be(2);
+        fake.Controls.Should().Equal("node:unload:alpha", "node:load:beta", "other:load:beta");
+    }
+
+    [Fact]
+    public async Task Activity_between_probes_restarts_the_idle_window()
+    {
+        var fake = new Machine(("node", 1, [Warm("alpha"), Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var beta = Target("beta");
+        Task Check() => CheckIdle(manager, fake, beta, _ =>
+            Task.FromResult<ModelUsage[]>([new(beta, 1, DateTimeOffset.UnixEpoch)]));
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(14));
+        (await Acquire(manager, Target("alpha"))).Lease!.Dispose();
+        clock.Advance(TimeSpan.FromMinutes(1));
+        await Check();
+        fake.Controls.Should().BeEmpty();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await Check();
+        fake.Controls.Should().Equal("node:unload:alpha", "node:load:beta");
+    }
+
+    [Fact]
+    public async Task Idle_preload_combines_model_alias_usage_and_respects_both_budgets()
+    {
+        var fake = new Machine(("node", 2, [Warm("old"), Cold("most") with { Aliases = ["first", "second"] },
+            Cold("large"), Cold("small"), Cold("uncounted")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", 10, ("old", 4), ("first", 6), ("second", 7),
+            ("large", 5), ("small", 3), ("uncounted", 2))], clock: clock);
+        var node = Target("old");
+        fake.OnLoad = (address, model, _) =>
+        {
+            fake.Set(address, model == "most" ? Warm(model) with { Aliases = ["first", "second"] } : Warm(model));
+            return Task.FromResult(MachineOperationResult.Accepted);
+        };
+        var now = DateTimeOffset.UnixEpoch;
+        Task Check() => CheckIdle(manager, fake, node, _ => Task.FromResult<ModelUsage[]>(
+            [new(Target("large"), 4, now), new(Target("first"), 3, now), new(Target("second"), 2, now),
+             new(Target("small"), 1, now)]));
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await Check();
+
+        fake.Controls.Should().Equal("node:unload:old", "node:load:most", "node:load:small");
+    }
+
+    [Fact]
+    public async Task Idle_preload_preserves_models_that_are_already_in_the_desired_set()
+    {
+        var fake = new Machine(("node", 2, [Warm("popular"), Warm("unused"), Cold("favorite")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", 10, ("popular", 6), ("unused", 2), ("favorite", 4))], clock: clock);
+        var node = Target("favorite");
+        var now = DateTimeOffset.UnixEpoch;
+        Task Check() => CheckIdle(manager, fake, node, _ => Task.FromResult<ModelUsage[]>(
+            [new(node, 3, now), new(Target("popular"), 2, now)]));
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await Check();
+
+        fake.Controls.Should().Equal("node:unload:unused", "node:load:favorite");
+    }
+
+    [Fact]
+    public async Task Traffic_that_finishes_during_the_telemetry_read_invalidates_the_idle_pass()
+    {
+        var fake = new Machine(("node", 1, [Warm("alpha"), Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var beta = Target("beta");
+        var reading = Signal();
+        var usage = new TaskCompletionSource<ModelUsage[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task Check() => CheckIdle(manager, fake, beta, _ =>
+        {
+            reading.TrySetResult();
+            return usage.Task;
+        });
+
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var check = Check();
+        await reading.Task.WaitAsync(Cancellation);
+        (await Acquire(manager, Target("alpha"))).Lease!.Dispose();
+        usage.SetResult([new(beta, 1, DateTimeOffset.UnixEpoch)]);
+        await check;
+
+        fake.Controls.Should().BeEmpty();
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await Check();
+        fake.Controls.Should().Equal("node:unload:alpha", "node:load:beta");
+    }
+
+    [Theory]
+    [InlineData(MachineResidency.Loaded)]
+    [InlineData(MachineResidency.Loading)]
+    public async Task External_activity_seen_during_the_telemetry_read_restarts_the_idle_window(MachineResidency residency)
+    {
+        var fake = new Machine(("node", 1, [Warm("alpha"), Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var beta = Target("beta");
+        var reading = Signal();
+        var usage = new TaskCompletionSource<ModelUsage[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task Check() => CheckIdle(manager, fake, beta, _ =>
+        {
+            reading.TrySetResult();
+            return usage.Task;
+        });
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var check = Check();
+        await reading.Task.WaitAsync(Cancellation);
+
+        fake.Set(beta.BaseUrl, Warm("alpha") with { Residency = residency, BusySlots = 1 });
+        var busyProbe = Check();
+        fake.Set(beta.BaseUrl, Warm("alpha"));
+        var quietProbe = Check();
+        usage.SetResult([new(beta, 1, DateTimeOffset.UnixEpoch)]);
+        await Task.WhenAll(check, busyProbe, quietProbe).WaitAsync(Cancellation);
+
+        fake.Controls.Should().BeEmpty();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await Check();
+        fake.Controls.Should().Equal("node:unload:alpha", "node:load:beta");
+    }
+
+    [Fact]
+    public async Task Probing_the_idle_checks_own_load_allows_it_to_prepare_the_next_model()
+    {
+        var fake = new Machine(("node", 2, [Cold("alpha"), Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var alpha = Target("alpha");
+        var loading = Signal();
+        var release = Signal();
+        fake.OnLoad = async (address, model, token) =>
+        {
+            if (model == "alpha")
+            {
+                fake.Set(address, Cold(model) with { Residency = MachineResidency.Loading });
+                loading.TrySetResult();
+                await release.Task.WaitAsync(token);
+            }
+            fake.Set(address, Warm(model));
+            return MachineOperationResult.Accepted;
+        };
+        Task Check() => CheckIdle(manager, fake, alpha, _ => Task.FromResult<ModelUsage[]>(
+            [new(alpha, 2, DateTimeOffset.UnixEpoch), new(Target("beta"), 1, DateTimeOffset.UnixEpoch)]));
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var check = Check();
+        await loading.Task.WaitAsync(Cancellation);
+        var loadingProbe = Check();
+        release.SetResult();
+        await Task.WhenAll(check, loadingProbe).WaitAsync(Cancellation);
+
+        fake.Controls.Should().Equal("node:load:alpha", "node:load:beta");
+    }
+
+    [Theory]
+    [InlineData(2, MachineOperationResult.Accepted, true)]
+    [InlineData(1, MachineOperationResult.Accepted, true)]
+    [InlineData(2, MachineOperationResult.Unavailable, false)]
+    public async Task Idle_preload_continues_after_a_verified_failure_and_stops_after_an_uncertain_load(
+        int slots, MachineOperationResult result, bool tryFallback)
+    {
+        var fake = new Machine(("node", slots, [Cold("alpha"), Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var alpha = Target("alpha");
+        fake.OnLoad = (address, model, _) =>
+        {
+            if (model == "alpha")
+            {
+                if (result == MachineOperationResult.Accepted)
+                {
+                    fake.Set(address, Cold(model) with { Residency = MachineResidency.Failed });
+                }
+                return Task.FromResult(result);
+            }
+            fake.Set(address, Warm(model));
+            return Task.FromResult(MachineOperationResult.Accepted);
+        };
+        Task Check() => CheckIdle(manager, fake, alpha, _ => Task.FromResult<ModelUsage[]>(
+            [new(alpha, 2, DateTimeOffset.UnixEpoch), new(Target("beta"), 1, DateTimeOffset.UnixEpoch)]));
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await Check();
+
+        fake.Controls.Should().Equal(tryFallback ? ["node:load:alpha", "node:load:beta"] : ["node:load:alpha"]);
+    }
+
+    [Fact]
+    public async Task Foreground_work_can_acquire_a_warm_model_while_a_preload_is_still_being_verified()
+    {
+        var fake = new Machine(("node", 2, [Warm("alpha"), Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var beta = Target("beta");
+        var loading = Signal();
+        fake.OnLoad = (address, model, _) =>
+        {
+            fake.Set(address, Cold(model) with { Residency = MachineResidency.Loading });
+            loading.TrySetResult();
+            return Task.FromResult(MachineOperationResult.Accepted);
+        };
+        Task Check() => CheckIdle(manager, fake, beta, _ => Task.FromResult<ModelUsage[]>(
+            [new(beta, 1, DateTimeOffset.UnixEpoch)]));
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var check = Check();
+        await loading.Task.WaitAsync(Cancellation);
+
+        try
+        {
+            var ready = await Acquire(manager, Target("alpha")).WaitAsync(TimeSpan.FromSeconds(1), Cancellation);
+            using var lease = ready.Lease;
+            ready.Status.Should().Be(ResidencyStatus.Ready);
+        }
+        finally
+        {
+            fake.Set(beta.BaseUrl, Warm("beta"));
+            await check.WaitAsync(Cancellation);
+        }
+    }
+
+    [Theory]
+    [InlineData("observe", false)]
+    [InlineData("load", false)]
+    [InlineData("unload", true)]
+    public async Task Foreground_activity_cancels_stalled_idle_io_and_quarantines_unverified_controls(
+        string operation, bool reserveFirst)
+    {
+        var fake = new Machine(("node", operation == "unload" ? 2 : 3,
+            [Warm("alpha"), Warm("victim"), Cold("beta"), Cold("gamma")]));
+        var clock = new TestClock();
+        var capacity = new DispatchCapacity();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("victim", 1), ("beta", 1), ("gamma", 1))],
+            timeout: TimeSpan.FromMinutes(1), clock: clock, capacity: capacity);
+        var alpha = Target("alpha");
+        var beta = Target("beta");
+        var started = Signal();
+        var interrupted = Signal();
+        var release = Signal();
+        async Task HoldAsync(CancellationToken token)
+        {
+            started.TrySetResult();
+            try
+            {
+                await release.Task.WaitAsync(token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                interrupted.TrySetResult();
+                throw;
+            }
+        }
+        async Task<MachineOperationResult> Control(Uri _, string model, CancellationToken token)
+        {
+            await HoldAsync(token);
+            return MachineOperationResult.Unavailable;
+        }
+        if (operation == "load")
+        {
+            fake.OnLoad = Control;
+        }
+        if (operation == "unload")
+        {
+            fake.OnUnload = Control;
+        }
+        Task Check() => CheckIdle(manager, fake, beta, _ =>
+        {
+            if (operation == "observe")
+            {
+                fake.BeforeObserve = (_, token) =>
+                {
+                    fake.BeforeObserve = null;
+                    return HoldAsync(token);
+                };
+            }
+            return Task.FromResult<ModelUsage[]>(
+                [new(beta, 2, DateTimeOffset.UnixEpoch), new(alpha, 1, DateTimeOffset.UnixEpoch)]);
+        });
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var check = Check();
+        await started.Task.WaitAsync(Cancellation);
+
+        try
+        {
+            if (reserveFirst)
+            {
+                var candidate = new RankedDispatch(
+                    new QueuedSubmission(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), DateTimeOffset.UnixEpoch,
+                        LatencyClass.Immediate, null, null, false),
+                    alpha, new DispatchScore(0, 0, false, false, null, 0, null, null, null));
+                using var reservation = capacity.Allocate([candidate], new Dictionary<DispatchPair, DispatchObservation>()).Single().Lease;
+                await interrupted.Task.WaitAsync(TimeSpan.FromSeconds(1), Cancellation);
+            }
+
+            var ready = await Acquire(manager, alpha).WaitAsync(TimeSpan.FromSeconds(1), Cancellation);
+            using var pin = ready.Lease;
+            ready.Status.Should().Be(ResidencyStatus.Ready);
+            interrupted.Task.IsCompletedSuccessfully.Should().BeTrue();
+            if (operation != "observe")
+            {
+                (await Acquire(manager, Target("gamma"))).Status.Should().Be(ResidencyStatus.Deferred);
+            }
+            fake.Controls.Should().Equal(operation switch
+            {
+                "load" => ["node:load:beta"],
+                "unload" => ["node:unload:victim"],
+                _ => []
+            });
+        }
+        finally
+        {
+            release.TrySetResult();
+            await check.WaitAsync(Cancellation);
+        }
+    }
+
+    [Fact]
+    public async Task Missing_telemetry_and_a_storage_failure_keep_resident_models()
+    {
+        var fake = new Machine(("node", 1, [Warm("alpha"), Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var beta = Target("beta");
+        var attempts = 0;
+        Task CheckFailure() => CheckIdle(manager, fake, beta, _ =>
+        {
+            attempts++;
+            return Task.FromException<ModelUsage[]>(new TimeoutException());
+        });
+        await CheckFailure();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await CheckFailure();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await CheckIdle(manager, fake, beta, _ => Task.FromResult(Array.Empty<ModelUsage>()));
+
+        attempts.Should().Be(1);
+        fake.Controls.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(MachineMode.Fixed, MachineAvailability.Ready, 1, false, 0)]
+    [InlineData(MachineMode.Router, MachineAvailability.Unavailable, 1, false, 0)]
+    [InlineData(MachineMode.Router, MachineAvailability.Ready, null, false, 0)]
+    [InlineData(MachineMode.Router, MachineAvailability.Ready, 0, false, 0)]
+    [InlineData(MachineMode.Router, MachineAvailability.Ready, 1, true, 0)]
+    [InlineData(MachineMode.Router, MachineAvailability.Ready, 1, false, 1)]
+    [InlineData(MachineMode.Router, MachineAvailability.Ready, 1, false, null)]
+    public async Task Idle_reconciliation_requires_a_supported_router_with_proven_idle_slots(
+        MachineMode mode, MachineAvailability availability, int? limit, bool autoEviction, int? busySlots)
+    {
+        var fake = new Machine(("node", 1, [Cold("beta")]));
+        var clock = new TestClock();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("beta", 1))], clock: clock);
+        var target = Target("beta");
+        var observation = new MachineObservation(DateTimeOffset.UnixEpoch, mode, availability, limit,
+            [Warm("alpha") with { BusySlots = busySlots }, Cold("beta")]) { UsesAutomaticMemoryEviction = autoEviction };
+        var scans = 0;
+        Task Check() => manager.ReconcileIdleAsync(target.BaseUrl, observation, _ =>
+        {
+            scans++;
+            return Task.FromResult<ModelUsage[]>([new(target, 1, DateTimeOffset.UnixEpoch)]);
+        }, Cancellation);
+
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        await Check();
+
+        scans.Should().Be(0);
+        fake.Controls.Should().BeEmpty();
+    }
+
+    private static async Task CheckIdle(ModelResidency manager, Machine machine, DispatchTarget target,
+        Func<CancellationToken, Task<ModelUsage[]>> readUsage) =>
+        await manager.ReconcileIdleAsync(target.BaseUrl, await machine.ObserveAsync(target.BaseUrl, Cancellation),
+            readUsage, Cancellation);
 
     [Fact]
     public async Task Concurrent_waiters_share_a_load_and_one_cancellation_does_not_cancel_it()
@@ -581,10 +1002,11 @@ public sealed class ModelResidencyTests
     }
 
     private static ModelResidency Create(
-        Machine fake, IReadOnlyList<ResidencyNodePolicy> policies, TimeSpan? timeout = null, TimeProvider? clock = null) =>
+        Machine fake, IReadOnlyList<ResidencyNodePolicy> policies, TimeSpan? timeout = null, TimeProvider? clock = null,
+        DispatchCapacity? capacity = null) =>
         new(fake, policies, new ResidencyOptions(
             timeout ?? TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(10), TimeSpan.FromMinutes(15)),
-            clock ?? TimeProvider.System, NullLogger<ModelResidency>.Instance);
+            clock ?? TimeProvider.System, NullLogger<ModelResidency>.Instance, capacity);
 
     private static Task<ResidencyResult> Acquire(ModelResidency manager, DispatchTarget target) =>
         manager.AcquireAsync(target, Cancellation, Cancellation);

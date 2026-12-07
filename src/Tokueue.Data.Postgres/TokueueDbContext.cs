@@ -38,6 +38,7 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
         builder.Entity<StatusExecution>(entity =>
         {
             entity.HasIndex(item => item.AssignedAt);
+            entity.HasIndex(item => new { item.Rig, item.DispatchedAt }).HasFilter("\"DispatchedAt\" IS NOT NULL");
             entity.HasIndex(item => new { item.ModelGroup, item.Mode, item.LatencyClass, item.DispatchedAt });
             entity.Property(item => item.Mode).HasConversion<string>();
             entity.Property(item => item.LatencyClass).HasConversion<string>();

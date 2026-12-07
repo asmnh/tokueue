@@ -8,7 +8,10 @@ namespace Tokueue.Scheduler;
 
 public sealed record ResidencyNodePolicy(Uri BaseUrl, int? MemoryBudgetMiB, IReadOnlyDictionary<string, int?> EstimatedMemoryMiB);
 
-public sealed record ResidencyOptions(TimeSpan PreparationTimeout, TimeSpan PollInterval, TimeSpan LoadSampleMaxAge);
+public sealed record ResidencyOptions(TimeSpan PreparationTimeout, TimeSpan PollInterval, TimeSpan LoadSampleMaxAge)
+{
+    public TimeSpan IdleCheckInterval { get; init; } = TimeSpan.FromMinutes(15);
+}
 
 public enum ResidencyStatus
 {
@@ -21,7 +24,7 @@ public sealed record ResidencyResult(
     ResidencyStatus Status, IDisposable? Lease = null, int? ContextTokens = null,
     int? TotalSlots = null, int? BusySlots = null, string? CanonicalModel = null);
 
-public sealed class ModelResidency(
+public sealed partial class ModelResidency(
     IInferenceMachineClient machine,
     IReadOnlyList<ResidencyNodePolicy> policies,
     ResidencyOptions options,
@@ -127,15 +130,23 @@ public sealed class ModelResidency(
         }
         finally
         {
-            if (entered && node.PendingChange is { QuarantinedAt: null } unresolved)
+            if (entered)
             {
-                node.PendingChange = unresolved with { QuarantinedAt = clock.GetTimestamp() };
+                QuarantinePendingChange(node);
             }
             node.Finish(key, flight, result);
             if (entered)
             {
                 node.Management.Release();
             }
+        }
+    }
+
+    private void QuarantinePendingChange(Node node)
+    {
+        if (node.PendingChange is { QuarantinedAt: null } unresolved)
+        {
+            node.PendingChange = unresolved with { QuarantinedAt = clock.GetTimestamp() };
         }
     }
 
@@ -194,7 +205,8 @@ public sealed class ModelResidency(
         return Preparation.Deferred;
     }
 
-    private async Task<Preparation> LoadAsync(Node node, DispatchTarget target, MachineModel model, CancellationToken token)
+    private async Task<Preparation> LoadAsync(
+        Node node, DispatchTarget target, MachineModel model, CancellationToken token, Func<bool>? stillInterested = null)
     {
         token.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
@@ -209,14 +221,15 @@ public sealed class ModelResidency(
         }
         return result switch
         {
-            MachineOperationResult.Accepted => await WaitForLoadAsync(node, target, model.Id, started, token),
+            MachineOperationResult.Accepted => await WaitForLoadAsync(node, target, model.Id, started, token, stillInterested),
             MachineOperationResult.Unavailable or MachineOperationResult.DownloadPolicyDenied => Preparation.Deferred,
-            MachineOperationResult.Rejected => await ClassifyRejectionAsync(node, target, model.Id, token),
+            MachineOperationResult.Rejected => await ClassifyRejectionAsync(node, target, model.Id, token, stillInterested),
             _ => Preparation.Failed
         };
     }
 
-    private async Task<Preparation> ClassifyRejectionAsync(Node node, DispatchTarget target, string modelId, CancellationToken token)
+    private async Task<Preparation> ClassifyRejectionAsync(
+        Node node, DispatchTarget target, string modelId, CancellationToken token, Func<bool>? stillInterested)
     {
         var observed = await machine.ObserveAsync(target.BaseUrl, token);
         var model = FindModel(observed, modelId);
@@ -230,7 +243,7 @@ public sealed class ModelResidency(
         }
         if (model.Residency == MachineResidency.Loading)
         {
-            return await WaitForLoadAsync(node, target, model.Id, null, token);
+            return await WaitForLoadAsync(node, target, model.Id, null, token, stillInterested);
         }
         if (!CanStartCold(model) || observed.Mode != MachineMode.Router)
         {
@@ -243,7 +256,8 @@ public sealed class ModelResidency(
             : Preparation.Failed;
     }
 
-    private async Task<MachineObservation?> EvictAsync(Node node, DispatchTarget target, string model, CancellationToken token)
+    private async Task<MachineObservation?> EvictAsync(
+        Node node, DispatchTarget target, string model, CancellationToken token, Func<bool>? stillInterested = null)
     {
         token.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
@@ -261,7 +275,7 @@ public sealed class ModelResidency(
             return null;
         }
 
-        while (true)
+        while (stillInterested?.Invoke() != false)
         {
             var observation = await machine.ObserveAsync(target.BaseUrl, token);
             if (observation.Availability == MachineAvailability.Ready &&
@@ -274,12 +288,13 @@ public sealed class ModelResidency(
             }
             await Task.Delay(options.PollInterval, clock, token);
         }
+        return null;
     }
 
     private async Task<Preparation> WaitForLoadAsync(
-        Node node, DispatchTarget target, string model, long? started, CancellationToken token)
+        Node node, DispatchTarget target, string model, long? started, CancellationToken token, Func<bool>? stillInterested = null)
     {
-        while (true)
+        while (stillInterested?.Invoke() != false)
         {
             var observed = await machine.ObserveAsync(target.BaseUrl, token);
             var ready = FindModel(observed, model);
@@ -308,6 +323,7 @@ public sealed class ModelResidency(
             }
             await Task.Delay(options.PollInterval, clock, token);
         }
+        return Preparation.Deferred;
     }
 
     private void ReconcilePendingChange(Node node, MachineObservation observation)
@@ -328,7 +344,8 @@ public sealed class ModelResidency(
         }
     }
 
-    private EvictionPlan PlanEvictions(Node node, Uri address, MachineObservation observed, MachineModel model)
+    private EvictionPlan PlanEvictions(
+        Node node, Uri address, MachineObservation observed, MachineModel model, HashSet<string>? retain = null)
     {
         if (observed.MaxResidentModels is not int limit || (limit == 0 && node.MemoryBudgetMiB is null))
         {
@@ -353,7 +370,8 @@ public sealed class ModelResidency(
             memoryToRelease = Math.Max(0, occupied.Sum(memory => (long)memory!.Value) + requestedMemory.Value - memoryBudget);
         }
 
-        var victims = occupying.Where(victim => IsIdle(victim) && node.IsKnown(victim) && !node.IsPinned(victim) &&
+        var victims = occupying.Where(victim => retain?.Contains(victim.Id) != true &&
+                IsIdle(victim) && node.IsKnown(victim) && !node.IsPinned(victim) &&
                 capacity?.IsReserved(address, victim.Id) != true)
             .OrderByDescending(node.Estimate)
             .ThenBy(victim => victim.Id, StringComparer.Ordinal);
@@ -424,6 +442,29 @@ public sealed class ModelResidency(
         public SemaphoreSlim Management { get; } = new(1, 1);
         public PendingModelChange? PendingChange { get; set; }
         public long Generation => Volatile.Read(ref generation);
+        private long activityVersion;
+        private TaskCompletionSource? idleInterruption;
+        public long? IdleSince { get; set; }
+        public (long Pins, long Reservations)? LastIdleVersion { get; set; }
+        public Task IdleCheck { get; set; } = Task.CompletedTask;
+        public long ObservedActivityVersion;
+        public volatile string? IdleLoadingModel;
+
+        public long? IdleVersion()
+        {
+            lock (gate)
+            {
+                return pins.Count == 0 ? activityVersion : null;
+            }
+        }
+
+        public void WatchIdleActivity(TaskCompletionSource? interruption)
+        {
+            lock (gate)
+            {
+                idleInterruption = interruption;
+            }
+        }
 
         public void BeginChange(PendingModelChange change)
         {
@@ -435,6 +476,8 @@ public sealed class ModelResidency(
         {
             lock (gate)
             {
+                activityVersion++;
+                idleInterruption?.TrySetResult();
                 pins[name] = pins.GetValueOrDefault(name) + 1;
                 var start = !flights.TryGetValue(name, out var flight);
                 if (start)
