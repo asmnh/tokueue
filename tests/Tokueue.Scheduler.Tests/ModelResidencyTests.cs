@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AwesomeAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Tokueue.Core;
 using Tokueue.InferenceClient;
 using Xunit;
 
@@ -270,6 +271,102 @@ public sealed class ModelResidencyTests
         finally
         {
             fake.Set(beta.BaseUrl, Warm("beta"));
+            await check.WaitAsync(Cancellation);
+        }
+    }
+
+    [Theory]
+    [InlineData("observe", false)]
+    [InlineData("load", false)]
+    [InlineData("unload", true)]
+    public async Task Foreground_activity_cancels_stalled_idle_io_and_quarantines_unverified_controls(
+        string operation, bool reserveFirst)
+    {
+        var fake = new Machine(("node", operation == "unload" ? 2 : 3,
+            [Warm("alpha"), Warm("victim"), Cold("beta"), Cold("gamma")]));
+        var clock = new TestClock();
+        var capacity = new DispatchCapacity();
+        var manager = Create(fake, [Policy("node", null, ("alpha", 1), ("victim", 1), ("beta", 1), ("gamma", 1))],
+            timeout: TimeSpan.FromMinutes(1), clock: clock, capacity: capacity);
+        var alpha = Target("alpha");
+        var beta = Target("beta");
+        var started = Signal();
+        var interrupted = Signal();
+        var release = Signal();
+        async Task HoldAsync(CancellationToken token)
+        {
+            started.TrySetResult();
+            try
+            {
+                await release.Task.WaitAsync(token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                interrupted.TrySetResult();
+                throw;
+            }
+        }
+        async Task<MachineOperationResult> Control(Uri _, string model, CancellationToken token)
+        {
+            await HoldAsync(token);
+            return MachineOperationResult.Unavailable;
+        }
+        if (operation == "load")
+        {
+            fake.OnLoad = Control;
+        }
+        if (operation == "unload")
+        {
+            fake.OnUnload = Control;
+        }
+        Task Check() => CheckIdle(manager, fake, beta, _ =>
+        {
+            if (operation == "observe")
+            {
+                fake.BeforeObserve = (_, token) =>
+                {
+                    fake.BeforeObserve = null;
+                    return HoldAsync(token);
+                };
+            }
+            return Task.FromResult<ModelUsage[]>(
+                [new(beta, 2, DateTimeOffset.UnixEpoch), new(alpha, 1, DateTimeOffset.UnixEpoch)]);
+        });
+        await Check();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        var check = Check();
+        await started.Task.WaitAsync(Cancellation);
+
+        try
+        {
+            if (reserveFirst)
+            {
+                var candidate = new RankedDispatch(
+                    new QueuedSubmission(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), DateTimeOffset.UnixEpoch,
+                        LatencyClass.Immediate, null, null, false),
+                    alpha, new DispatchScore(0, 0, false, false, null, 0, null, null, null));
+                using var reservation = capacity.Allocate([candidate], new Dictionary<DispatchPair, DispatchObservation>()).Single().Lease;
+                await interrupted.Task.WaitAsync(TimeSpan.FromSeconds(1), Cancellation);
+            }
+
+            var ready = await Acquire(manager, alpha).WaitAsync(TimeSpan.FromSeconds(1), Cancellation);
+            using var pin = ready.Lease;
+            ready.Status.Should().Be(ResidencyStatus.Ready);
+            interrupted.Task.IsCompletedSuccessfully.Should().BeTrue();
+            if (operation != "observe")
+            {
+                (await Acquire(manager, Target("gamma"))).Status.Should().Be(ResidencyStatus.Deferred);
+            }
+            fake.Controls.Should().Equal(operation switch
+            {
+                "load" => ["node:load:beta"],
+                "unload" => ["node:unload:victim"],
+                _ => []
+            });
+        }
+        finally
+        {
+            release.TrySetResult();
             await check.WaitAsync(Cancellation);
         }
     }
@@ -905,10 +1002,11 @@ public sealed class ModelResidencyTests
     }
 
     private static ModelResidency Create(
-        Machine fake, IReadOnlyList<ResidencyNodePolicy> policies, TimeSpan? timeout = null, TimeProvider? clock = null) =>
+        Machine fake, IReadOnlyList<ResidencyNodePolicy> policies, TimeSpan? timeout = null, TimeProvider? clock = null,
+        DispatchCapacity? capacity = null) =>
         new(fake, policies, new ResidencyOptions(
             timeout ?? TimeSpan.FromSeconds(5), TimeSpan.FromMilliseconds(10), TimeSpan.FromMinutes(15)),
-            clock ?? TimeProvider.System, NullLogger<ModelResidency>.Instance);
+            clock ?? TimeProvider.System, NullLogger<ModelResidency>.Instance, capacity);
 
     private static Task<ResidencyResult> Acquire(ModelResidency manager, DispatchTarget target) =>
         manager.AcquireAsync(target, Cancellation, Cancellation);

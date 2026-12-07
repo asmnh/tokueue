@@ -443,6 +443,7 @@ public sealed partial class ModelResidency(
         public PendingModelChange? PendingChange { get; set; }
         public long Generation => Volatile.Read(ref generation);
         private long activityVersion;
+        private TaskCompletionSource? idleInterruption;
         public long? IdleSince { get; set; }
         public (long Pins, long Reservations)? LastIdleVersion { get; set; }
         public Task IdleCheck { get; set; } = Task.CompletedTask;
@@ -457,6 +458,14 @@ public sealed partial class ModelResidency(
             }
         }
 
+        public void WatchIdleActivity(TaskCompletionSource? interruption)
+        {
+            lock (gate)
+            {
+                idleInterruption = interruption;
+            }
+        }
+
         public void BeginChange(PendingModelChange change)
         {
             PendingChange = change;
@@ -468,6 +477,7 @@ public sealed partial class ModelResidency(
             lock (gate)
             {
                 activityVersion++;
+                idleInterruption?.TrySetResult();
                 pins[name] = pins.GetValueOrDefault(name) + 1;
                 var start = !flights.TryGetValue(name, out var flight);
                 if (start)

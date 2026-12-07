@@ -47,10 +47,48 @@ public sealed partial class ModelResidency
     private async Task RunIdleCheckAsync(Node node, Uri address, string physical,
         Func<CancellationToken, Task<ModelUsage[]>> readUsage, Func<bool> stillIdle, CancellationToken stoppingToken)
     {
+        var interruption = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var foreground = new CancellationTokenSource();
         using var limit = new CancellationTokenSource(options.PreparationTimeout, clock);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, stoppingToken);
-        var token = deadline.Token;
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(limit.Token, stoppingToken, foreground.Token);
+        node.WatchIdleActivity(interruption);
+        capacity?.WatchIdleActivity(physical, interruption);
         try
+        {
+            // Recheck the activity versions after installing both watches.
+            if (!stillIdle())
+            {
+                return;
+            }
+
+            var work = ReconcileAsync(lifetime.Token);
+            try
+            {
+                if (await Task.WhenAny(work, interruption.Task) == interruption.Task)
+                {
+                    await foreground.CancelAsync();
+                }
+            }
+            finally
+            {
+                await work;
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested || foreground.IsCancellationRequested)
+        {
+        }
+        catch (Exception error)
+        {
+            logger.LogWarning("Idle model reconciliation failed for node {PhysicalNode} ({ErrorType})",
+                physical, error.GetType().Name);
+        }
+        finally
+        {
+            node.WatchIdleActivity(null);
+            capacity?.WatchIdleActivity(physical, null);
+        }
+
+        async Task ReconcileAsync(CancellationToken token)
         {
             var usage = await readUsage(token);
             if (usage.Length == 0 || !stillIdle() || !node.Management.Wait(0, token))
@@ -67,14 +105,6 @@ public sealed partial class ModelResidency
                 QuarantinePendingChange(node);
                 node.Management.Release();
             }
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception error)
-        {
-            logger.LogWarning("Idle model reconciliation failed for node {PhysicalNode} ({ErrorType})",
-                physical, error.GetType().Name);
         }
     }
 
