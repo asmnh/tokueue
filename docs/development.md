@@ -34,3 +34,16 @@ For dashboard hot reload, run `TOKUEUE_STATUS_API_ORIGIN=http://127.0.0.1:8080 n
 | [Status.Web](../src/Tokueue.Status.Web) | Vue dashboard |
 
 Keep tests in the matching project under [tests](../tests). Commit a migration with any EF model change. Run `dotnet tool restore`, then `dotnet ef migrations add MigrationName --project src/Tokueue.Data.Postgres --startup-project src/Tokueue.Api`. See the [repository instructions](../AGENTS.md) for testing and dependency conventions.
+
+## Release inventories
+
+Each successful main image push is followed by the inventory job.
+The GitHub Actions artifact named `release-sbom-RUN-ATTEMPT` uses the
+run ID and attempt separated by a hyphen. It contains package-only
+CycloneDX 1.5 lists for the Release NuGet graph, production npm lockfile
+and published AMD64 image. The manifest binds the source commit, run,
+image digest, UTC generation time and three document SHA-256 values.
+The included GitHub attestation covers the exact manifest bytes.
+Use the release workflow identity and main ref when verifying it.
+The image is already published at this point. A failed inventory job
+can be rerun separately. No dependency report gates publication.
