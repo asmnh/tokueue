@@ -24,6 +24,7 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: src/Tokueue.Status.Web/package-lock.json
+      - run: python3 -B tests/test_release_sbom.py
       - run: dotnet build Tokueue.slnx -c Release
       - run: npm test --prefix src/Tokueue.Status.Web
       - run: dotnet test Tokueue.slnx -c Release --no-build
@@ -31,6 +32,8 @@ jobs:
   publish:
     name: Publish image
     needs: test
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -52,8 +55,66 @@ jobs:
             type=sha,format=long
             type=raw,value=latest
       - uses: docker/build-push-action@v7
+        id: image
         with:
           context: .
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+  inventory:
+    name: Attest release inventories
+    needs: publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    env:
+      DIGEST: ${{ needs.publish.outputs.digest }}
+      OUT: ${{ github.workspace }}/out
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Inventory the Release graph and production lockfile
+        run: |
+          set -euo pipefail
+          mkdir "$OUT"
+          dotnet tool install --tool-path "$RUNNER_TEMP/cdx" CycloneDX --version 6.3.2
+          dotnet restore src/Tokueue.Api/Tokueue.Api.csproj -p:Configuration=Release -p:BuildStatusUi=false
+          "$RUNNER_TEMP/cdx/dotnet-CycloneDX" src/Tokueue.Api/Tokueue.Api.csproj --recursive --disable-package-restore --output-format Json --spec-version 1.5 -o "$OUT"
+          mv "$OUT/bom.json" "$OUT/api.json"
+          cd src/Tokueue.Status.Web
+          npm sbom --sbom-format=cyclonedx --package-lock-only --omit=dev --offline --ignore-scripts > "$OUT/ui.json"
+      - name: Inventory the published AMD64 image and bind all three documents
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}@$DIGEST"
+          docker run --rm --platform linux/amd64 --read-only --cap-drop ALL --tmpfs /tmp:rw,size=1g,mode=1777 -e HOME=/tmp -e SYFT_CHECK_FOR_APP_UPDATE=false anchore/syft@sha256:63a159108794114992136692c92155c7694f259aca814a92c187a4e025754b00 scan "registry:$image" --platform linux/amd64 -o cyclonedx-json@1.5 > "$OUT/image.json"
+          python3 scripts/release_sbom.py "$OUT" "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$DIGEST" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+      - name: Attest the manifest containing the inventory hashes
+        id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: out/bundle/manifest.json
+          create-storage-record: false
+      - name: Include the verification bundle
+        env:
+          PROOF: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$PROOF" "$OUT/bundle/manifest.sigstore.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sbom-${{ github.run_id }}-${{ github.run_attempt }}
+          path: out/bundle/
+          if-no-files-found: error
+          retention-days: 90
