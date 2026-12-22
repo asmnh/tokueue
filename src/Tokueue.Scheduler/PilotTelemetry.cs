@@ -143,13 +143,14 @@ public sealed class PilotTelemetry : IDisposable
     public static void Dispatch(Guid id, DateTimeOffset accepted, DateTimeOffset selected,
         DateTimeOffset preparing, TimeSpan preparation)
     {
-        if (!Parents.TryGetValue(id, out var parent)) return;
+        var traced = Parents.TryGetValue(id, out var parent);
         Interval("queue", accepted, selected - accepted, Queue);
         Interval("preparation", preparing, preparation, Preparation);
         void Interval(string name, DateTimeOffset start, TimeSpan duration, Histogram<double> histogram)
         {
             if (duration < TimeSpan.Zero) return;
             histogram.Record(duration.TotalSeconds);
+            if (!traced) return;
             using var span = Source.StartActivity(name, ActivityKind.Internal, parent, startTime: start);
             span?.SetEndTime((start + duration).UtcDateTime);
         }

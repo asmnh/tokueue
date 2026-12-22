@@ -101,6 +101,10 @@ public sealed class PilotTelemetryTests
         meter.SetMeasurementEventCallback<long>((i, v, _, _) => samples.Add((i.Name, v)));
         meter.SetMeasurementEventCallback<double>((i, v, _, _) => samples.Add((i.Name, v)));
         meter.Start();
+        var now = DateTimeOffset.UtcNow;
+        PilotTelemetry.Dispatch(Guid.NewGuid(), now, now.AddSeconds(4), now, TimeSpan.FromSeconds(2));
+        Assert.Equal(new[] { 4d }, Values("queue_seconds"));
+        Assert.Equal(new[] { 2d }, Values("preparation_seconds"));
         PilotTelemetry.Complete(null, new(200, "") { Usage = new(0, -1, 0), DecodeTokensPerSecond = double.PositiveInfinity }, 1, null);
         PilotTelemetry.Complete(null, new(200, "") { Usage = new(0, 3, 3), DecodeTokensPerSecond = 2 }, 2, 0.1);
         using var failure = new Activity("backend").Start();

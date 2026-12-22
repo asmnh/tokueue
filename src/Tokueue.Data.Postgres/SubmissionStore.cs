@@ -227,19 +227,24 @@ public static class SubmissionStore
         await LockAdmissionsAsync(database, ids, cancellationToken);
         await database.Database.ExecuteSqlAsync($"""
             WITH cancelled AS (
-                SELECT * FROM unnest({ids}::uuid[], {times}::timestamptz[], {starts}::timestamptz[], {tokens}::float8[])
-                    AS t(id, abandoned_at, started, first_token)
-            ), changed AS (
-                UPDATE "Submissions" AS s
-                SET "Status" = {ExecutionStatus.Abandoned.ToString()}, "NextAttemptAt" = NULL, "CompletedAt" = cancelled.abandoned_at
-                FROM cancelled
-                WHERE s."Id" = cancelled.id AND s."AcceptingInstanceId" = {instanceId}
-                    AND s."Mode" = {SubmissionMode.Synchronous.ToString()}
-                    AND s."Status" IN ({ExecutionStatus.Queued.ToString()}, {ExecutionStatus.Dispatching.ToString()})
-                RETURNING s."Id", cancelled.started, cancelled.first_token
+                SELECT * FROM unnest({ids}::uuid[], {times}::timestamptz[]) AS t(id, abandoned_at)
             )
-            UPDATE "StatusAdmissions" a SET "DispatchedAt" = changed.started, "FirstTokenSeconds" = changed.first_token
-            FROM changed WHERE a."SubmissionId" = changed."Id"
+            UPDATE "Submissions" AS s
+            SET "Status" = {ExecutionStatus.Abandoned.ToString()}, "NextAttemptAt" = NULL, "CompletedAt" = cancelled.abandoned_at
+            FROM cancelled
+            WHERE s."Id" = cancelled.id AND s."AcceptingInstanceId" = {instanceId}
+                AND s."Mode" = {SubmissionMode.Synchronous.ToString()}
+                AND s."Status" IN ({ExecutionStatus.Queued.ToString()}, {ExecutionStatus.Dispatching.ToString()});
+
+            -- The AFTER trigger has recorded the outcome. A claim alone does not establish an inference start.
+            UPDATE "StatusAdmissions" a SET "DispatchedAt" = c.started, "FirstTokenSeconds" = c.first_token,
+                "DroppedInQueue" = c.started IS NULL
+            FROM unnest({ids}::uuid[], {times}::timestamptz[], {starts}::timestamptz[], {tokens}::float8[])
+                AS c(id, abandoned_at, started, first_token)
+            JOIN "Submissions" s ON s."Id" = c.id AND s."AcceptingInstanceId" = {instanceId}
+                AND s."Mode" = {SubmissionMode.Synchronous.ToString()} AND s."Status" = {ExecutionStatus.Abandoned.ToString()}
+                AND s."CompletedAt" = c.abandoned_at
+            WHERE a."SubmissionId" = c.id
             """, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);

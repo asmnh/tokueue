@@ -1445,6 +1445,10 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
             SELECT COUNT(*) FROM "Submissions" WHERE "Status" = 'Abandoned' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
             """, 1);
         backend.CallCount.Should().Be(1);
+        (await Scalar<long>("""
+            SELECT count(*) FROM "StatusAdmissions" WHERE "Outcome" = 'Abandoned' AND "DroppedInQueue"
+                AND "DispatchedAt" IS NULL AND "CompletedAt" > "AcceptedAt"
+            """)).Should().Be(1);
     }
 
     [Fact]
