@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useStatusStore } from '../stores/status.js'
 import { count, elapsed } from '../format.js'
-import { modelKey, sourceLabels } from '../routing.js'
+import { modelKey, sourceLabels, inventoryRows } from '../routing.js'
 import RoutingMap from './RoutingMap.vue'
 
 const status = useStatusStore()
@@ -17,6 +17,7 @@ const modelOptions = computed(() => (live.value?.rigs ?? [])
     value: modelKey(item.rig, model.model),
     label: item.rig + ' / ' + model.model,
   }))))
+const inventory = computed(() => inventoryRows(live.value?.inventory, routes.value.rig))
 const requests = computed(() => status.running.data?.requests ?? [])
 const filtered = computed(() => routes.value.source || routes.value.rig || routes.value.model)
 
@@ -73,6 +74,33 @@ function chooseNode(node) {
         <div>{{ residents.length ? residents.map(model => `${model.model} (${model.state})`).join(' · ') : 'No resident or loading models observed' }}</div>
       </div>
     </div>
+    <template v-if="live?.inventory">
+      <div class="subheading">
+        <h3>Model inventory</h3>
+        <span>Catalog {{ live.catalogVersion }} · Memory in MiB · Slots busy / total</span>
+      </div>
+      <div class="table-wrap panel inventory" tabindex="0" aria-label="Model inventory">
+        <table>
+          <thead><tr>
+            <th>Rig / discovery</th><th>Model / backend</th><th>Origin</th><th>State / reason</th>
+            <th>Quantization</th><th>Context</th><th>Estimate</th><th>Measured</th><th>Slots</th><th>Last success</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="(row, index) in inventory" :key="index">
+              <td>{{ row.rig }}<small>{{ row.discovery }}</small><small>{{ row.issue }}</small></td>
+              <td class="inventory-id">{{ row.model ?? row.backend ?? 'Withheld' }}<small v-if="row.model">{{ row.backend }}</small></td>
+              <td>{{ row.origin }}</td>
+              <td><span class="phase" :class="{ running: row.state === 'busy', preparing: row.state === 'loading' }">{{ row.state }}</span>
+                <small>{{ row.reason }}</small></td>
+              <td>{{ row.quantization ?? '—' }}</td><td>{{ count(row.context) }}</td>
+              <td>{{ count(row.estimatedMiB) }}</td><td>{{ count(row.measuredMiB) }}</td><td>{{ row.slots }}</td>
+              <td>{{ row.observed ? new Date(row.observed).toLocaleString() : '—' }}</td>
+            </tr>
+            <tr v-if="!inventory.length"><td class="empty" colspan="10">No matching rigs</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </template>
     <div class="subheading">
       <h3>Active requests</h3>
       <span id="request-count">

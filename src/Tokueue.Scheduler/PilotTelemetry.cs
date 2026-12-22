@@ -27,28 +27,40 @@ public sealed class PilotTelemetry : IDisposable
     private static readonly Counter<long> Errors = Meter.CreateCounter<long>("tokueue_backend_errors");
     private static readonly Counter<long> Cancellations = Meter.CreateCounter<long>("tokueue_inference_cancellations");
 
+    private static readonly Counter<long> Scans = Meter.CreateCounter<long>("tokueue_discovery_scans");
+    private static readonly Counter<long> Failures = Meter.CreateCounter<long>("tokueue_discovery_failures");
+    private static readonly Counter<long> Changes = Meter.CreateCounter<long>("tokueue_discovery_changes");
+
+    public static void Reconciled(bool success, bool changed)
+    {
+        Scans.Add(1);
+        if (!success) Failures.Add(1);
+        if (changed) Changes.Add(1);
+    }
+
+    internal static (int Available, int Resident, int Loading) Counts(IReadOnlyList<NodeReport> nodes, DateTimeOffset now)
+    {
+        var healthy = nodes.Where(n => n.Ready && n.ValidUntil > now).ToArray();
+        return (healthy.Length > 0 ? 1 : 0, healthy.Sum(n => n.Resident), healthy.Sum(n => n.Loading));
+    }
+
     private readonly TracerProvider traces;
     private readonly MeterProvider metrics;
 
     private PilotTelemetry(Uri endpoint, DispatchObservations observations, DispatchStatus status)
     {
-        // The fixed model has exactly one route. Do not equate occupied slots with an offline backend.
-        DispatchObservation? Latest() => observations.Snapshot.Values.FirstOrDefault();
+        (int Available, int Resident, int Loading) Fleet() => Counts(observations.Current.Nodes, DateTimeOffset.UtcNow);
         Meter.CreateObservableGauge("tokueue_heartbeat_timestamp_seconds", () => DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         Meter.CreateObservableGauge("tokueue_backend_available", () =>
-            Latest() is { MachineReady: true } item && item.ValidUntil > DateTimeOffset.UtcNow ? 1 : 0);
+            Fleet().Available);
         Meter.CreateObservableGauge("tokueue_scheduler_ready", () =>
             status.Latest is { } scan && DateTimeOffset.UtcNow - scan.ObservedAt <= TimeSpan.FromSeconds(4) ? 1 : 0);
-        Meter.CreateObservableGauge("tokueue_model_resident", () => State(observation => observation.IsResident));
-        Meter.CreateObservableGauge("tokueue_model_loading", () => State(observation => observation.IsLoading));
+        Meter.CreateObservableGauge("tokueue_model_resident", () => Fleet().Resident);
+        Meter.CreateObservableGauge("tokueue_model_loading", () => Fleet().Loading);
         Meter.CreateObservableGauge("tokueue_inflight", () => Parents.Count);
         Meter.CreateObservableGauge("tokueue_running", () => status.Active.Count(a => a.DispatchedAt.HasValue));
-        IEnumerable<Measurement<int>> State(Func<DispatchObservation, bool?> select)
-        {
-            if (Latest() is { } item && item.ValidUntil > DateTimeOffset.UtcNow &&
-                item.MachineReady && select(item) is bool value)
-                yield return new Measurement<int>(value ? 1 : 0);
-        }
+        Meter.CreateObservableGauge("tokueue_discovery_excluded", () =>
+            observations.Current.Nodes.Sum(n => (long)n.Inventory.Count(m => m.Origin == "excluded")));
 
         var resource = ResourceBuilder.CreateEmpty().AddService(Name).AddEnvironmentVariableDetector();
         void Configure(OtlpExporterOptions options, string signal)

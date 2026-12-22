@@ -48,24 +48,33 @@ builder.Services.AddSingleton<Action<StatusSlots>>(services => services.GetRequi
 builder.Services.AddSingleton<DispatchContext>();
 builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddTransient<InferenceRequestTelemetry>();
+builder.Services.AddTransient<BackendAuthentication>();
 builder.Services.AddHttpClient<IInferenceClient, LlamaCppClient>(client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
+    .AddHttpMessageHandler<BackendAuthentication>()
     .RemoveAllLoggers()
     .AddHttpMessageHandler<InferenceRequestTelemetry>()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 // Limit each buffered catalog, properties, slot, or control reply before JSON parsing.
 builder.Services.AddHttpClient<IInferenceMachineClient, LlamaCppMachineClient>(
     client => client.MaxResponseContentBufferSize = 32 * 1024 * 1024)
+    .AddHttpMessageHandler<BackendAuthentication>()
     .RemoveAllLoggers()
     .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
 builder.Services.AddSingleton(services =>
 {
     var configuration = services.GetRequiredService<RoutingConfiguration>();
+    var observations = services.GetRequiredService<DispatchObservations>();
     var policies = configuration.Nodes.Select(node => new ResidencyNodePolicy(
         node.Value.BaseUrl, node.Value.MemoryBudgetMiB,
         configuration.Models.Values.Where(model => model.Nodes.Contains(node.Key, StringComparer.OrdinalIgnoreCase))
             .GroupBy(model => model.BackendModel, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.Max(model => model.EstimatedMemoryMiB), StringComparer.Ordinal)))
-        .ToArray();
+            .ToDictionary(group => group.Key, group => group.Max(model => model.EstimatedMemoryMiB), StringComparer.Ordinal))
+        {
+            MemoryMaxAge = node.Value.DiscoverModels ? configuration.Observation.MemoryMaxAge : null,
+            Published = model => observations.Current.Routes is RoutingConfiguration current && current.Models.Values.Any(route =>
+                route.Revision != null && route.Revision == model.Profile?.Revision && route.BackendModel == model.Id &&
+                route.Nodes.Contains(node.Key, StringComparer.OrdinalIgnoreCase))
+        }).ToArray();
     return new ModelResidency(services.GetRequiredService<IInferenceMachineClient>(), policies, configuration.Residency,
         services.GetRequiredService<TimeProvider>(), services.GetRequiredService<ILogger<ModelResidency>>(),
         services.GetRequiredService<DispatchCapacity>(), services.GetRequiredService<FleetMeasurements>().ObserveLoad);
@@ -100,7 +109,8 @@ var app = builder.Build();
     app.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>(),
     builder.Configuration.GetSection("Routing"), builder.Configuration.GetSection("Callbacks"),
     builder.Configuration.GetSection("Retention"), builder.Configuration.GetSection("Status"), bootstrapVerifier, instanceId, app.Logger, app.Lifetime.ApplicationStopping);
-app.Services.GetRequiredService<DispatchObservations>().Publish(FleetObserver.InitialSnapshot(activeRouting));
+app.Services.GetRequiredService<DispatchObservations>().Publish(
+    new FleetCatalog(activeRouting, app.Services.GetRequiredService<TimeProvider>().GetUtcNow()).Current);
 
 var clock = app.Services.GetRequiredService<TimeProvider>();
 var httpLogger = app.Services.GetRequiredService<ILogger<HttpTelemetry>>();

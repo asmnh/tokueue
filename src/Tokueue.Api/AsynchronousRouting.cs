@@ -5,11 +5,8 @@ using Tokueue.Scheduler;
 
 namespace Tokueue.Api;
 
-internal sealed class AsynchronousRouting(RoutingConfiguration routing) : IAsynchronousRouting
+internal sealed class AsynchronousRouting : IAsynchronousRouting
 {
-    public IReadOnlyList<DispatchTarget> Resolve(string modelGroup, IReadOnlyList<Capability> capabilities, InferenceDemand demand) =>
-        routing.EnumerateTargets(modelGroup, capabilities, demand);
-
     public (InferenceDemand Demand, InferenceResponse? Rejection) MeasureLegacy(string body)
     {
         try

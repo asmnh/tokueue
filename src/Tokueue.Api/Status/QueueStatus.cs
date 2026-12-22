@@ -18,7 +18,7 @@ internal sealed partial class PublicStatus
     {
         var now = clock.GetUtcNow();
         var since = now.AddHours(-24);
-        var fleet = observations.Snapshot;
+        var fleet = frame.Observations;
         var scheduler = dispatch.Latest;
         var reservations = capacity.Snapshot();
         var active = dispatch.Active;

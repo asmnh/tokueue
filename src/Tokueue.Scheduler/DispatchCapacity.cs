@@ -1,10 +1,16 @@
 namespace Tokueue.Scheduler;
 
 public sealed record ModelCapacity(
-    string Id, int? TotalSlots, int? BusySlots, int? EstimatedMemoryMiB, bool Occupied, bool Reclaimable, bool ConsumesSlots = true);
+    string Id, int? TotalSlots, int? BusySlots, int? EstimatedMemoryMiB, bool Occupied, bool Reclaimable, bool ConsumesSlots = true)
+{
+    public int? MeasuredMiB { get; init; }
+}
 
 public sealed record NodeCapacity(
-    int MaxSlots, int? MemoryBudgetMiB, int? MaxResidentModels, IReadOnlyList<ModelCapacity> Models);
+    int MaxSlots, int? MemoryBudgetMiB, int? MaxResidentModels, IReadOnlyList<ModelCapacity> Models)
+{
+    public int? AvailableMiB { get; init; }
+}
 
 public sealed record DispatchAllocation(RankedDispatch Dispatch, DispatchCapacity.Lease Lease);
 
@@ -184,15 +190,19 @@ public sealed class DispatchCapacity
 
         var committed = occupied.Where(model => !model.Reclaimable || reserved.Contains(model.Id))
             .Sum(model => (long)model.EstimatedMemoryMiB!.Value);
+        long requested = 0;
         foreach (var id in pending)
         {
             if (resources.Models.FirstOrDefault(model => model.Id == id)?.EstimatedMemoryMiB is not int size)
             {
                 return false;
             }
-            committed += size;
+            requested += size;
         }
-        return committed <= budget;
+        var reclaimable = occupied.Where(m => m.Reclaimable && !reserved.Contains(m.Id))
+            .Sum(m => (long)(m.MeasuredMiB ?? 0));
+        return committed + requested <= budget &&
+            (resources.AvailableMiB is not int free || requested <= free + reclaimable);
     }
 
     public sealed class Lease : IDisposable

@@ -7,7 +7,6 @@ namespace Tokueue.Api;
 internal sealed record DispatchContext(
     IDbContextFactory<TokueueDbContext> Database,
     ILogger<AdmissionEndpoint> Logger,
-    RoutingConfiguration Routing,
     CallbackDestinationPolicy Callbacks,
     SynchronousAbandonment Abandonment,
     SynchronousScheduler Scheduler,

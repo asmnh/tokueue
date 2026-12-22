@@ -35,7 +35,7 @@ public sealed class ModelsEndpointTests
         var context = new DefaultHttpContext();
         context.Request.Headers.Authorization = new StringValues(["Bearer first", "Bearer second"]);
         var factory = new Mock<IDbContextFactory<TokueueDbContext>>(MockBehavior.Strict);
-        var result = await ModelsEndpoint.ListAsync(context, factory.Object, WithGroups(), NullLogger<ModelsEndpoint>.Instance);
+        var result = await ModelsEndpoint.ListAsync(context, factory.Object, new(new(Guid.NewGuid())), NullLogger<ModelsEndpoint>.Instance);
         result.Should().BeAssignableTo<IStatusCodeHttpResult>().Which.StatusCode.Should().Be(StatusCodes.Status401Unauthorized);
         context.Response.Headers.WWWAuthenticate.ToString().Should().Be("Bearer");
         context.Response.Headers.CacheControl.ToString().Should().Be("no-store");
@@ -50,7 +50,7 @@ public sealed class ModelsEndpointTests
         var factory = new Mock<IDbContextFactory<TokueueDbContext>>();
         factory.Setup(database => database.CreateDbContextAsync(It.IsAny<CancellationToken>()))
             .ThrowsAsync(new TimeoutException("The private DB host had a timeout."));
-        var result = await ModelsEndpoint.ListAsync(context, factory.Object, WithGroups(), NullLogger<ModelsEndpoint>.Instance);
+        var result = await ModelsEndpoint.ListAsync(context, factory.Object, new(new(Guid.NewGuid())), NullLogger<ModelsEndpoint>.Instance);
         result.Should().BeAssignableTo<IStatusCodeHttpResult>().Which.StatusCode.Should().Be(StatusCodes.Status503ServiceUnavailable);
         var json = JsonSerializer.SerializeToElement(result.Should().BeAssignableTo<IValueHttpResult>().Which.Value);
         json.GetProperty("error").GetProperty("code").GetString().Should().Be("storage_unavailable");

@@ -6,7 +6,11 @@ using Tokueue.Data.Postgres;
 
 namespace Tokueue.Scheduler;
 
-public sealed record ResidencyNodePolicy(Uri BaseUrl, int? MemoryBudgetMiB, IReadOnlyDictionary<string, int?> EstimatedMemoryMiB);
+public sealed record ResidencyNodePolicy(Uri BaseUrl, int? MemoryBudgetMiB, IReadOnlyDictionary<string, int?> EstimatedMemoryMiB)
+{
+    public TimeSpan? MemoryMaxAge { get; init; }
+    public Func<MachineModel, bool>? Published { get; init; }
+}
 
 public sealed record ResidencyOptions(TimeSpan PreparationTimeout, TimeSpan PollInterval, TimeSpan LoadSampleMaxAge)
 {
@@ -22,7 +26,7 @@ public enum ResidencyStatus
 
 public sealed record ResidencyResult(
     ResidencyStatus Status, IDisposable? Lease = null, int? ContextTokens = null,
-    int? TotalSlots = null, int? BusySlots = null, string? CanonicalModel = null);
+    int? TotalSlots = null, int? BusySlots = null, string? CanonicalModel = null, string? Revision = null);
 
 public sealed partial class ModelResidency(
     IInferenceMachineClient machine,
@@ -36,6 +40,8 @@ public sealed partial class ModelResidency(
     private readonly FrozenDictionary<string, Node> nodes = policies.GroupBy(policy => DispatchTarget.PhysicalNodeKey(policy.BaseUrl))
         .ToFrozenDictionary(group => group.Key, group => new Node(
             group.Select(policy => policy.MemoryBudgetMiB).Min(),
+            group.Min(policy => policy.MemoryMaxAge), clock.GetUtcNow(),
+            model => group.Any(policy => policy.Published?.Invoke(model) == true),
             group.SelectMany(policy => policy.EstimatedMemoryMiB)
                 .GroupBy(model => model.Key, StringComparer.Ordinal)
                 .ToFrozenDictionary(model => model.Key, model => model.Max(entry => entry.Value), StringComparer.Ordinal)));
@@ -63,13 +69,15 @@ public sealed partial class ModelResidency(
             callerCancellation.ThrowIfCancellationRequested();
             if (result.Status == ResidencyStatus.Ready)
             {
-                if (FindModel(result.Observation!, target.BackendModel)?.Id != result.CanonicalModel)
+                if (FindModel(result.Observation!, target.BackendModel) is not { } actual ||
+                    actual.Id != result.CanonicalModel || !node.Matches(target, result.Observation!, actual))
                 {
                     pin.Dispose();
                     return new(ResidencyStatus.Deferred);
                 }
-                return new(result.Status, pin, result.ContextTokens,
-                    result.TotalSlots, result.BusySlots, result.CanonicalModel);
+                var profile = node.MemoryMaxAge.HasValue ? actual.Profile : null;
+                var context = profile == null ? result.ContextTokens : Math.Min(profile.Context, result.ContextTokens ?? int.MaxValue);
+                return new(result.Status, pin, context, result.TotalSlots, result.BusySlots, result.CanonicalModel, profile?.Revision);
             }
 
             pin.Dispose();
@@ -158,7 +166,7 @@ public sealed partial class ModelResidency(
         {
             ReconcilePendingChange(node, observation);
             var model = FindModel(observation, target.BackendModel);
-            if (model is null || (expectedModel is not null && model.Id != expectedModel) ||
+            if (model is null || !node.Matches(target, observation, model) || (expectedModel is not null && model.Id != expectedModel) ||
                 node.PendingChange is { Kind: ChangeKind.Unload } unloading && model.Id == unloading.ModelId)
             {
                 return Preparation.Deferred;
@@ -211,18 +219,27 @@ public sealed partial class ModelResidency(
         token.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
         node.BeginChange(new(model.Id, ChangeKind.Load, model.Residency));
-        var result = await machine.LoadModelAsync(target.BaseUrl, model.Id, token);
+        bool Allow(MachineObservation scan) => FindModel(scan, target.BackendModel) is { } current &&
+            current.Id == model.Id && node.Matches(target, scan, current) &&
+            (stillInterested?.Invoke() ?? node.IsPinned(current)) &&
+            PlanEvictions(node, target.BaseUrl, scan, current) is { Status: ResidencyStatus.Ready, Evict.Count: 0 };
+        var result = node.MemoryMaxAge.HasValue && machine is IGuardedMachineClient guarded
+            ? await guarded.LoadModelAsync(target.BaseUrl, model.Id, Allow, token)
+            : await machine.LoadModelAsync(target.BaseUrl, model.Id, token);
+        node.RequireSampleAfter = clock.GetUtcNow();
         logger.LogInformation(
             "Model load request for node {NodeId} model {ModelId} returned {ManagementStatus} in {ManagementDuration}",
             target.NodeId, target.ModelId, result, clock.GetElapsedTime(started));
-        if (result is MachineOperationResult.Unsupported or MachineOperationResult.Rejected or MachineOperationResult.DownloadPolicyDenied)
+        if (result is MachineOperationResult.Unsupported or MachineOperationResult.Rejected or
+            MachineOperationResult.DownloadPolicyDenied or MachineOperationResult.PreconditionFailed)
         {
             node.PendingChange = null;
         }
         return result switch
         {
             MachineOperationResult.Accepted => await WaitForLoadAsync(node, target, model.Id, started, token, stillInterested),
-            MachineOperationResult.Unavailable or MachineOperationResult.DownloadPolicyDenied => Preparation.Deferred,
+            MachineOperationResult.Unavailable or MachineOperationResult.DownloadPolicyDenied or
+                MachineOperationResult.PreconditionFailed => Preparation.Deferred,
             MachineOperationResult.Rejected => await ClassifyRejectionAsync(node, target, model.Id, token, stillInterested),
             _ => Preparation.Failed
         };
@@ -262,10 +279,17 @@ public sealed partial class ModelResidency(
         token.ThrowIfCancellationRequested();
         var started = clock.GetTimestamp();
         node.BeginChange(new(model, ChangeKind.Unload, MachineResidency.Unknown));
-        var result = await machine.UnloadModelAsync(target.BaseUrl, model, token);
+        bool Allow(MachineObservation scan) => FindModel(scan, target.BackendModel) is { } current &&
+            node.Matches(target, scan, current) && CanStartCold(current) &&
+            FindModel(scan, model) is { } victim && victim.Id == model && node.IsKnown(victim) && !node.IsPinned(victim) &&
+            RouterDiscovery.Headroom(scan, node.MemoryMaxAge!.Value, clock.GetUtcNow()).HasValue &&
+            (stillInterested?.Invoke() ?? node.IsPinned(current));
+        var result = node.MemoryMaxAge.HasValue && machine is IGuardedMachineClient guarded
+            ? await guarded.UnloadModelAsync(target.BaseUrl, model, Allow, token)
+            : await machine.UnloadModelAsync(target.BaseUrl, model, token);
         logger.LogInformation(
-            "Model unload request on node {NodeId} backend model {BackendModel} returned {ManagementStatus} in {ManagementDuration}",
-            target.NodeId, model, result, clock.GetElapsedTime(started));
+            "Model unload request on node {NodeId} returned {ManagementStatus} in {ManagementDuration}",
+            target.NodeId, result, clock.GetElapsedTime(started));
         if (result != MachineOperationResult.Accepted)
         {
             if (result != MachineOperationResult.Unavailable)
@@ -282,8 +306,9 @@ public sealed partial class ModelResidency(
                 (FindModel(observation, model) is not { } occupant || !OccupiesInstance(occupant)))
             {
                 node.PendingChange = null;
-                logger.LogInformation("Model unload verified on node {NodeId} backend model {BackendModel} in {UnloadDuration}",
-                    target.NodeId, model, clock.GetElapsedTime(started));
+                node.RequireSampleAfter = observation.ObservedAt;
+                logger.LogInformation("Model unload verified on node {NodeId} in {UnloadDuration}",
+                    target.NodeId, clock.GetElapsedTime(started));
                 return observation;
             }
             await Task.Delay(options.PollInterval, clock, token);
@@ -298,8 +323,16 @@ public sealed partial class ModelResidency(
         {
             var observed = await machine.ObserveAsync(target.BaseUrl, token);
             var ready = FindModel(observed, model);
+            if (node.MemoryMaxAge.HasValue && RouterDiscovery.Complete(observed) &&
+                (ready == null || ready.Id != model || target.Revision != null && ready.Profile?.Revision != target.Revision))
+            {
+                node.PendingChange = null;
+                node.RequireSampleAfter = observed.ObservedAt;
+                return Preparation.Deferred;
+            }
             if (ready is not null && IsReady(ready))
             {
+                node.RequireSampleAfter = observed.ObservedAt;
                 if (started is long start)
                 {
                     node.PendingChange = null;
@@ -341,6 +374,7 @@ public sealed partial class ModelResidency(
         if (confirmed || (pending.QuarantinedAt is long stamp && clock.GetElapsedTime(stamp) >= options.PreparationTimeout))
         {
             node.PendingChange = null;
+            node.RequireSampleAfter = observation.ObservedAt;
         }
     }
 
@@ -355,6 +389,14 @@ public sealed partial class ModelResidency(
         var occupying = observed.Models.Where(OccupiesInstance).ToArray();
         var instancesToRelease = limit == 0 ? 0 : Math.Max(0, occupying.Length + 1 - limit);
         long memoryToRelease = 0;
+        long headroomNeeded = 0;
+        if (node.MemoryMaxAge is TimeSpan age)
+        {
+            if (!RouterDiscovery.Complete(observed) || RouterDiscovery.Headroom(observed, age, clock.GetUtcNow()) is not int free ||
+                observed.Memory!.SampledAt < node.RequireSampleAfter || node.Estimate(model) is not int required)
+                return new(ResidencyStatus.Deferred, []);
+            headroomNeeded = (long)required - free;
+        }
         if (node.MemoryBudgetMiB is int memoryBudget)
         {
             var requestedMemory = node.Estimate(model);
@@ -371,22 +413,23 @@ public sealed partial class ModelResidency(
         }
 
         var victims = occupying.Where(victim => retain?.Contains(victim.Id) != true &&
-                IsIdle(victim) && node.IsKnown(victim) && !node.IsPinned(victim) &&
+                !victim.Pinned && IsIdle(victim) && node.IsKnown(victim) && !node.IsPinned(victim) &&
                 capacity?.IsReserved(address, victim.Id) != true)
             .OrderByDescending(node.Estimate)
             .ThenBy(victim => victim.Id, StringComparer.Ordinal);
         var evict = new List<MachineModel>();
         foreach (var victim in victims)
         {
-            if (instancesToRelease <= 0 && memoryToRelease <= 0)
+            if (instancesToRelease <= 0 && memoryToRelease <= 0 && headroomNeeded <= 0)
             {
                 break;
             }
             evict.Add(victim);
             instancesToRelease--;
+            headroomNeeded -= victim.MeasuredMiB ?? 0;
             memoryToRelease -= node.Estimate(victim) ?? 0;
         }
-        return instancesToRelease <= 0 && memoryToRelease <= 0
+        return instancesToRelease <= 0 && memoryToRelease <= 0 && headroomNeeded <= 0
             ? new(ResidencyStatus.Ready, evict)
             : new(ResidencyStatus.Deferred, []);
     }
@@ -430,7 +473,8 @@ public sealed partial class ModelResidency(
         public static Preparation Failed => new(ResidencyStatus.Failed);
     }
 
-    private sealed class Node(int? memoryBudgetMiB, FrozenDictionary<string, int?> estimates)
+    private sealed class Node(int? memoryBudgetMiB, TimeSpan? memoryMaxAge, DateTimeOffset started, Func<MachineModel, bool> published,
+        FrozenDictionary<string, int?> estimates)
     {
         private readonly object gate = new();
         private readonly Dictionary<string, int> pins = new(StringComparer.Ordinal);
@@ -438,6 +482,8 @@ public sealed partial class ModelResidency(
         private readonly Dictionary<string, (long Timestamp, TimeSpan Duration)> samples = new(StringComparer.Ordinal);
         private long generation;
 
+        public DateTimeOffset RequireSampleAfter { get; set; } = started;
+        public TimeSpan? MemoryMaxAge { get; } = memoryMaxAge;
         public int? MemoryBudgetMiB { get; } = memoryBudgetMiB;
         public SemaphoreSlim Management { get; } = new(1, 1);
         public PendingModelChange? PendingChange { get; set; }
@@ -523,11 +569,21 @@ public sealed partial class ModelResidency(
         }
 
         public bool IsKnown(MachineModel model) =>
-            estimates.ContainsKey(model.Id) || model.Aliases.Any(estimates.ContainsKey);
+            estimates.ContainsKey(model.Id) || model.Aliases.Any(estimates.ContainsKey) ||
+            MemoryMaxAge.HasValue && published(model);
+
+        public bool Matches(DispatchTarget target, MachineObservation scan, MachineModel model)
+        {
+            if (!MemoryMaxAge.HasValue) return true;
+            if (!RouterDiscovery.Complete(scan) || !IsKnown(model) || model.Residency == MachineResidency.Sleeping ||
+                target.Revision != null && (target.Revision != model.Profile?.Revision || target.BackendModel != model.Id))
+                return false;
+            return !IsReady(model) || scan.Models.Where(OccupiesInstance).Sum(m => (long)(Estimate(m) ?? 0)) <= MemoryBudgetMiB;
+        }
 
         public int? Estimate(MachineModel model) =>
-            model.Aliases.Select(alias => estimates.GetValueOrDefault(alias))
-                .Append(estimates.GetValueOrDefault(model.Id)).Max();
+            RouterDiscovery.Estimate(model, model.Aliases.Select(alias => estimates.GetValueOrDefault(alias))
+                .Append(estimates.GetValueOrDefault(model.Id)).Max(), MemoryMaxAge.HasValue);
 
         public void RecordLoadTime(MachineModel model, long timestamp, TimeSpan duration)
         {

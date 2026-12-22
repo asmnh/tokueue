@@ -18,7 +18,10 @@ public interface IInferenceClient
 // Body is one validated Chat Completions chunk JSON line. The consumer owns SSE framing and DONE.
 public sealed record InferenceStreamChunk(string Body, bool HasOutput);
 
-public sealed record InferenceRequest(Uri BaseUrl, string Model, string Body, bool OneShot);
+public sealed record InferenceRequest(Uri BaseUrl, string Model, string Body, bool OneShot)
+{
+    public string? Revision { get; init; }
+}
 
 public sealed record InferenceUsage(long? PromptTokens, long? CompletionTokens, long? TotalTokens);
 

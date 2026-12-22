@@ -41,11 +41,34 @@ public sealed record DispatchObservation(
     private bool IsFresh(DateTimeOffset now) => ValidUntil is null || ValidUntil > now;
 }
 
+public interface IRoutingTable
+{
+    bool HasGroup(string group);
+    IReadOnlyList<DispatchTarget> EnumerateTargets(string group, IReadOnlyList<Capability> required, InferenceDemand demand);
+}
+
+public sealed record InventoryEntry(string? Model, string? Backend, string Origin, string State, string? Reason,
+    string? Quantization, int? Context, int? EstimatedMiB, int? MeasuredMiB, int? Busy, int? Total);
+
+public sealed record NodeReport(string NodeId, DateTimeOffset ObservedAt, DateTimeOffset ValidUntil, bool Ready,
+    int Resident, int Loading, DateTimeOffset? LastSuccess, string? Discovery, IReadOnlyList<InventoryEntry> Inventory)
+{
+    public string? Issue { get; init; }
+}
+
+public record FleetSnapshot(IReadOnlyDictionary<DispatchPair, DispatchObservation> Observations,
+    IRoutingTable? Routes, IReadOnlyList<NodeReport> Nodes)
+{
+    public bool AwaitingDiscovery(string group) => RouterDiscovery.IsAutomaticId(group) &&
+        Nodes.Any(node => node.Discovery == "starting");
+}
+
 public sealed class DispatchObservations(SynchronousScheduler scheduler)
 {
-    private FrozenDictionary<DispatchPair, DispatchObservation> current = FrozenDictionary<DispatchPair, DispatchObservation>.Empty;
+    private FleetSnapshot current = new(FrozenDictionary<DispatchPair, DispatchObservation>.Empty, null, []);
+    public FleetSnapshot Current => Volatile.Read(ref current);
 
-    public IReadOnlyDictionary<DispatchPair, DispatchObservation> Snapshot => Volatile.Read(ref current);
+    public IReadOnlyDictionary<DispatchPair, DispatchObservation> Snapshot => Current.Observations;
 
     public static bool AllIncompatible(
         IReadOnlyList<DispatchTarget> targets, InferenceDemand demand,
@@ -55,7 +78,12 @@ public sealed class DispatchObservations(SynchronousScheduler scheduler)
 
     public void Publish(IReadOnlyDictionary<DispatchPair, DispatchObservation> observations)
     {
-        Volatile.Write(ref current, observations.ToFrozenDictionary());
+        Publish(Current with { Observations = observations.ToFrozenDictionary() });
+    }
+
+    public void Publish(FleetSnapshot snapshot)
+    {
+        Volatile.Write(ref current, snapshot);
         scheduler.Wake();
     }
 }

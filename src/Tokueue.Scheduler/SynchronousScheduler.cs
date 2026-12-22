@@ -7,6 +7,7 @@ namespace Tokueue.Scheduler;
 
 public sealed record DispatchTarget(string NodeId, string ModelId, Uri BaseUrl, string BackendModel)
 {
+    public string? Revision { get; init; }
     public DispatchPair Pair => new(NodeId, ModelId);
     public string PhysicalNode => PhysicalNodeKey(BaseUrl);
     public (string Node, string Model) PhysicalModel(string? canonicalModel = null) =>

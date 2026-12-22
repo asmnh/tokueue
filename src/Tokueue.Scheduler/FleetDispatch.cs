@@ -94,7 +94,8 @@ public sealed class FleetDispatch(
     {
         await using var database = await factory.CreateDbContextAsync(stoppingToken);
         var submissions = await DispatchStore.ReadOutstandingAsync(database, stoppingToken);
-        var snapshot = observations.Snapshot;
+        var frame = observations.Current;
+        var snapshot = frame.Observations;
         var now = clock.GetUtcNow();
         deferrals.Prune(now, submissions.Where(row => row.Mode == SubmissionMode.Asynchronous || scheduler.GetLive(row.Submission.Id) is not null)
             .Select(row => row.Submission.Id));
@@ -123,7 +124,8 @@ public sealed class FleetDispatch(
             }
 
             var demand = waiter?.Demand ?? row.Demand!.Value;
-            var targets = waiter?.Targets ?? asynchronousRouting.Resolve(row.ModelGroup, row.RequiredCapabilities, demand);
+            var targets = frame.Routes!.EnumerateTargets(row.ModelGroup, row.RequiredCapabilities, demand);
+            if (targets.Count == 0 && frame.AwaitingDiscovery(row.ModelGroup)) continue;
             var request = new DispatchRequest(waiter is null ? submission : submission with { PromptCacheKey = waiter.PromptCacheKey }, targets, demand);
             var work = new DispatchWork(request, row, waiter);
             if (IsIncompatible(request, snapshot, now))
@@ -156,7 +158,7 @@ public sealed class FleetDispatch(
                      !reserved.ContainsKey(row.Submission.Id) && row.Mode == SubmissionMode.Asynchronous && row.Demand.HasValue))
         {
             var demand = row.Demand!.Value;
-            var targets = asynchronousRouting.Resolve(row.ModelGroup, row.RequiredCapabilities, demand);
+            var targets = frame.Routes!.EnumerateTargets(row.ModelGroup, row.RequiredCapabilities, demand);
             AddForecast(new DispatchRequest(row.Submission, targets, demand), row.NextAttemptAt!.Value);
         }
 
@@ -276,15 +278,26 @@ public sealed class FleetDispatch(
     private async Task RefuseIncompatibleAsync(DispatchWork work, CancellationToken stoppingToken)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(work.Cancellation, stoppingToken);
-        var response = InferenceResponse.Error(400, "model_not_eligible",
+        var removed = work.Request.Targets.Count == 0 && RouterDiscovery.IsAutomaticId(work.Row.ModelGroup) &&
+            !observations.Current.Routes!.HasGroup(work.Row.ModelGroup);
+        var code = removed ? "model_removed" : "model_not_eligible";
+        var response = removed
+            ? InferenceResponse.Error(400, code, "The requested model revision is no longer available.", "model")
+            : InferenceResponse.Error(400, code,
             "The model group has no compatible node and model for this request.", "model");
         if (await RefuseAsync(work.Request.Submission.Id, work.Mode, work.Cancellation, response,
-            () => IsIncompatible(work.Request, observations.Snapshot, clock.GetUtcNow()), stoppingToken, lifetime.Token))
+            () =>
+            {
+                var current = observations.Current;
+                var targets = current.Routes!.EnumerateTargets(work.Row.ModelGroup, work.Row.RequiredCapabilities, work.Request.Demand);
+                return !current.AwaitingDiscovery(work.Row.ModelGroup) &&
+                    IsIncompatible(work.Request with { Targets = targets }, current.Observations, clock.GetUtcNow());
+            }, stoppingToken, lifetime.Token))
         {
             var request = work.Request.Submission;
             logger.LogInformation(
                 "Refused request {RequestId}, submission {SubmissionId} on {RouterInstanceId} for {ModelGroup} as {Reason}",
-                request.RequestId, request.Id, scheduler.InstanceId, work.Row.ModelGroup, "model_not_eligible");
+                request.RequestId, request.Id, scheduler.InstanceId, work.Row.ModelGroup, code);
             work.Waiter?.Complete(response);
         }
     }
@@ -335,8 +348,12 @@ public sealed class FleetDispatch(
             return null;
         }
 
+        // Sparse publishers omit unmeasured static routes. A withdrawn
+        // automatic route must never receive this fallback.
+        bool Blocked(DispatchObservation? value) =>
+            value is null ? target.Revision != null : !value.CanRun(demand, clock.GetUtcNow());
         var observation = observations.Snapshot.GetValueOrDefault(target.Pair);
-        if (observation?.CanRun(demand, clock.GetUtcNow()) == false || !lease.CanPrepare(observation))
+        if (Blocked(observation) || !lease.CanPrepare(observation))
         {
             return Defer(attemptId, target.Pair, work, observation);
         }
@@ -368,7 +385,7 @@ public sealed class FleetDispatch(
         observation = observations.Snapshot.GetValueOrDefault(target.Pair);
         if (prepared.Status == ResidencyStatus.Deferred || !demand.FitsContext(prepared.ContextTokens) ||
             (prepared.Status == ResidencyStatus.Ready &&
-                (observation?.CanRun(demand, clock.GetUtcNow()) == false ||
+                (Blocked(observation) ||
                  !lease.TryStart(observation, prepared.TotalSlots, prepared.BusySlots))))
         {
             prepared.Lease?.Dispose();
@@ -401,7 +418,7 @@ public sealed class FleetDispatch(
                 if (marker == MarkerDecision.Confirmed)
                 {
                     observation = observations.Snapshot.GetValueOrDefault(target.Pair);
-                    if (observation?.CanRun(demand, clock.GetUtcNow()) == false ||
+                    if (Blocked(observation) ||
                         (observation?.CanonicalModel is { } canonical && canonical != prepared.CanonicalModel))
                     {
                         marker = MarkerDecision.Deferred;
@@ -410,7 +427,8 @@ public sealed class FleetDispatch(
                     {
                         managedGeneration = residency.Generation(target);
                         affinityVersion = affinity.Begin(physicalModel);
-                        var request = new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot);
+                        var request = new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot)
+                            { Revision = target.Revision ?? prepared.Revision };
                         PilotTelemetry.Dispatch(submission.RequestId, submission.AcceptedAt, selectedAt,
                             preparingAt, preparationDuration);
                         sent = await SendInferenceAsync(work, target, request, attemptId, lifetime.Token);
@@ -475,7 +493,7 @@ public sealed class FleetDispatch(
                 "Outcome {DispatchOutcome}, status {ResponseStatusCode}, queue wait {QueueWaitDuration}, preparation {ModelPreparationDuration}, " +
                 "inference {InferenceDuration}, tokens {PromptTokens}/{CompletionTokens}/{TotalTokens}",
                 attemptId, work.Mode, "/v1/chat/completions", submission.RequestId, submission.Id, work.Row.Owner, scheduler.InstanceId,
-                work.Row.ModelGroup, target.NodeId, target.ModelId, prepared.CanonicalModel, string.Join(',', work.Row.RequiredCapabilities),
+                work.Row.ModelGroup, target.NodeId, target.ModelId, RouterDiscovery.DisplayName(target.BackendModel), string.Join(',', work.Row.RequiredCapabilities),
                 demand.InputBytes, response.IsSuccess ? ExecutionStatus.Succeeded : ExecutionStatus.Failed, response.StatusCode, selectedAt - submission.AcceptedAt,
                 preparationDuration, measurement is { } measured ? TimeSpan.FromSeconds(measured.ExecutionSeconds) : (TimeSpan?)null,
                 response.Usage?.PromptTokens, response.Usage?.CompletionTokens, response.Usage?.TotalTokens);
@@ -504,6 +522,11 @@ public sealed class FleetDispatch(
             if (rejection is not null)
             {
                 response = rejection;
+            }
+            else if (target.Revision != null &&
+                observations.Snapshot.GetValueOrDefault(target.Pair)?.CanRun(work.Request.Demand, clock.GetUtcNow()) != true)
+            {
+                response = InferenceResponse.Error(503, "model_unavailable", "The requested revision is no longer available.", "model");
             }
             else if (work.Waiter?.ChunkWriter is { } chunks)
             {

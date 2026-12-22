@@ -79,8 +79,7 @@ public sealed partial class ModelResidency
         }
         catch (Exception error)
         {
-            logger.LogWarning("Idle model reconciliation failed for node {PhysicalNode} ({ErrorType})",
-                physical, error.GetType().Name);
+            logger.LogWarning("Idle model reconciliation failed ({ErrorType})", error.GetType().Name);
         }
         finally
         {
@@ -164,7 +163,7 @@ public sealed partial class ModelResidency
             {
                 return (observation, false);
             }
-            if (!CanPreload(model) || PlanEvictions(node, target.BaseUrl, observation, model, retain)
+            if (!node.Matches(target, observation, model) || !CanPreload(model) || PlanEvictions(node, target.BaseUrl, observation, model, retain)
                     is not { Status: ResidencyStatus.Ready } plan)
             {
                 return (observation, false);

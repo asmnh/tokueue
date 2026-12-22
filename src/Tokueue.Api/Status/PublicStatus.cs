@@ -7,9 +7,11 @@ using Tokueue.Scheduler;
 namespace Tokueue.Api.Status;
 
 internal sealed partial class PublicStatus(
-    IDbContextFactory<TokueueDbContext> factory, RoutingConfiguration routing, StatusSettings settings,
+    IDbContextFactory<TokueueDbContext> factory, StatusSettings settings,
     DispatchObservations observations, DispatchCapacity capacity, DispatchStatus dispatch, ModelResidency residency, TimeProvider clock, DashboardAccess access)
 {
+    private readonly FleetSnapshot frame = observations.Current;
+    private RoutingConfiguration routing => (RoutingConfiguration)frame.Routes!;
     private static readonly TimeSpan SchedulerFreshness = TimeSpan.FromSeconds(4);
     private const string OtherSources = "Other sources";
 
@@ -39,14 +41,14 @@ internal sealed partial class PublicStatus(
         {
             observedAt = now, routerReady = available && schedulerFresh, databaseAvailable = available,
             scheduler = new { observedAt = lastScan, ageSeconds = Age(now, lastScan), fresh = schedulerFresh },
-            fleet = FleetState(observations.Snapshot.Values, now)
+            fleet = MachineState(now)
         });
     }
 
     public async Task<IResult> LiveAsync(CancellationToken token)
     {
         var now = clock.GetUtcNow();
-        var fleet = observations.Snapshot;
+        var fleet = frame.Observations;
         var active = dispatch.Active;
         await using var database = await DatabaseAsync(token);
         await using var snapshot = await database.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
@@ -87,7 +89,9 @@ internal sealed partial class PublicStatus(
         var rigs = routing.Nodes.Select(node =>
         {
             var entries = fleet.Where(pair => string.Equals(pair.Key.NodeId, node.Key, StringComparison.OrdinalIgnoreCase)).ToArray();
-            var state = FleetState(entries.Select(pair => pair.Value), now);
+            var report = frame.Nodes.FirstOrDefault(n => n.NodeId == RigLabel(node.Key));
+            var state = report == null ? FleetState(entries.Select(pair => pair.Value), now) :
+                FleetState([new(ObservedAt: report.ObservedAt, ValidUntil: report.ValidUntil, MachineReady: report.Ready)], now);
             var resources = entries.Select(pair => pair.Value.Resources).FirstOrDefault(resource => resource is not null);
             var occupied = resources?.Models.Where(model => model.Occupied && model.ConsumesSlots).ToArray();
             long? busy = state.Fresh && entries.Any(pair => pair.Value.MachineReady) &&
@@ -111,7 +115,8 @@ internal sealed partial class PublicStatus(
 
         return Results.Ok(new
         {
-            observedAt = now, fleet = FleetState(fleet.Values, now), queued = waiting.Sum(item => item.Count) + preparing.LongLength,
+            observedAt = now, fleet = MachineState(now), catalogVersion = routing.Version,
+            inventory = access.Admin ? frame.Nodes : null, queued = waiting.Sum(item => item.Count) + preparing.LongLength,
             preparing = preparing.LongLength, running = open.LongLength - preparing.LongLength, oldestQueuedSeconds = Age(now, oldest),
             callbacks = new { backlog = callbacks?.Count ?? 0, oldestPendingSeconds = Age(now, callbacks?.Oldest) },
             sources = routes.GroupBy(item => item.Source).Select(group => new { source = group.Key, count = group.Sum(item => item.Count) }),
@@ -188,6 +193,9 @@ internal sealed partial class PublicStatus(
 
     private static string Residency(DispatchObservation item) => item.IsLoading ? "loading" :
         item.IsResident == true ? "resident" : item.IsSleeping ? "sleeping" : item.MachineReady ? "cold" : "unknown";
+
+    private ObservationState MachineState(DateTimeOffset now) =>
+        FleetState(frame.Nodes.Select(n => new DispatchObservation(ObservedAt: n.ObservedAt, ValidUntil: n.ValidUntil, MachineReady: n.Ready)), now);
 
     private static ObservationState FleetState(IEnumerable<DispatchObservation> observations, DateTimeOffset now)
     {

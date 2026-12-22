@@ -575,6 +575,91 @@ public sealed class LlamaCppMachineClientTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.ObserveAsync(BaseUrl, caller.Token));
     }
 
+    [Theory]
+    [InlineData("chat", "--offline", true)]
+    [InlineData("chat", "--hf-repo", false)]
+    [InlineData("chat", "--model-draft", false)]
+    [InlineData("chat", "--mmproj", false)]
+    [InlineData("chat", "--model-url=https://example.test", false)]
+    [InlineData("projector", "--offline", false)]
+    [InlineData("draft", "--offline", false)]
+    [InlineData("remote", "--offline", false)]
+    public async Task Discovery_requires_offline_local_chat_worker_and_complete_inventory(string kind, string option, bool eligible)
+    {
+        var data = JsonSerializer.Serialize(new
+        {
+            tokueue = new { complete = true, revision_guard = true, count = 1, sampled_at = new TestClock().GetUtcNow(), available_mib = 80 },
+            data = new[] { new {
+                id = "alpha", status = new { value = "unloaded", preset = "[alpha]\noffline = 1\n", args = new[]{"--offline",option} },
+                tokueue = new { kind, local = true, complete = true, revision = new string('a', 64),
+                    context = 8192, estimated_mib = 40, quantization = "q4_k_m" }
+            }}
+        });
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", data),
+            Get("/props", RouterProps), Get("/models", data.Replace("\"count\":1", "\"count\":2")));
+        var scan = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+        Assert.True(scan.CompleteInventory);
+        Assert.Equal(80, scan.Memory?.AvailableMiB);
+        Assert.Equal(eligible, Assert.Single(scan.Models).Profile != null);
+        Assert.False((await wire.Client.ObserveAsync(BaseUrl, Cancellation)).CompleteInventory);
+        wire.Verify();
+    }
+
+    [Fact]
+    public async Task Revision_conflict_does_not_report_a_load_or_an_uncertain_transport_failure()
+    {
+        var data = JsonSerializer.Serialize(new
+        {
+            tokueue = new { complete = true, count = 1, revision_guard = true },
+            data = new[]{new {
+                id = "alpha", status = new { value = "unloaded", preset = "[alpha]\noffline = 1\n", args = new[]{"--offline"} },
+                tokueue = new { kind = "chat", local = true, complete = true, revision = new string('a',64),
+                    context = 8192, estimated_mib = 40, quantization = "q4_k_m" }
+            }}
+        });
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", data), Post("/models/load", "{}", "alpha", 412));
+        Assert.Equal(MachineOperationResult.PreconditionFailed, await wire.Client.LoadModelAsync(BaseUrl, "alpha", Cancellation));
+        wire.Verify();
+    }
+
+    [Fact]
+    public async Task Guard_rechecks_the_existing_control_read_before_any_management_post()
+    {
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", Catalog("unloaded")),
+            Get("/props", RouterProps), Get("/models", Catalog("loaded")));
+        var client = Assert.IsAssignableFrom<IGuardedMachineClient>(wire.Client);
+        Assert.Equal(MachineOperationResult.PreconditionFailed,
+            await client.LoadModelAsync(BaseUrl, "alpha", _ => false, Cancellation));
+        Assert.Equal(MachineOperationResult.PreconditionFailed,
+            await client.UnloadModelAsync(BaseUrl, "alpha", _ => false, Cancellation));
+        wire.Verify();
+    }
+
+    [Theory]
+    [InlineData("local", "false", "not_local_complete")]
+    [InlineData("complete", "false", "not_local_complete")]
+    [InlineData("context", "0", "invalid_metadata")]
+    [InlineData("quantization", "\"/path/private\"", "invalid_metadata")]
+    [InlineData("revision", "\"bad\"", "invalid_metadata")]
+    [InlineData("estimated_mib", "-1", "invalid_memory")]
+    [InlineData("measured_mib", "2147483648", "invalid_memory")]
+    [InlineData("args", "null", "missing_metadata")]
+    [InlineData("preset", "null", "missing_metadata")]
+    public async Task Invalid_profile_fields_produce_only_bounded_reasons(string field, string json, string expected)
+    {
+        var fields = new Dictionary<string, object> { ["local"] = true, ["complete"] = true, ["kind"] = "chat",
+            ["context"] = 1024, ["quantization"] = "q4_0", ["revision"] = new string('a',64), ["estimated_mib"] = 1 };
+        var status = new Dictionary<string, object> { ["value"] = "unloaded", ["args"] = new[]{"--offline"},
+            ["preset"] = "[alpha]\noffline = 1\n" };
+        (status.ContainsKey(field) ? status : fields)[field] = JsonSerializer.Deserialize<JsonElement>(json);
+        var body = JsonSerializer.Serialize(new { data = new[]{new { id = "alpha", status, tokueue = fields }} });
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", body));
+        var model = Assert.Single((await wire.Client.ObserveAsync(BaseUrl, Cancellation)).Models);
+        Assert.Null(model.Profile);
+        Assert.Equal(expected, model.Exclusion);
+        wire.Verify();
+    }
+
     private static string Catalog(string residency) =>
         DownloadPolicyCatalog(residency, "[alpha]\noffline = 1\n\n", """["llama-server","--offline"]""");
 
