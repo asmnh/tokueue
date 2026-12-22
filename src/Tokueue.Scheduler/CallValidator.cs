@@ -12,19 +12,19 @@ public sealed class CallValidator(HttpClient client)
     internal async Task<InferenceResponse?> CheckAsync(string url, bool allowWithoutVerification,
         QueuedSubmission submission, string model, string body, string contentType, CancellationToken token)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = new StringContent(body, Encoding.UTF8, contentType)
-        };
-        request.Headers.Add("X-Tokueue-Key-Id", submission.ApiKeyId.ToString());
-        request.Headers.Add("X-Tokueue-Model", model);
-        request.Headers.Add("X-Tokueue-Endpoint", "/v1/chat/completions");
-        request.Headers.Add("X-Tokueue-Request-Id", submission.RequestId.ToString());
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(client.Timeout);
         var unavailable = true;
         try
         {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(body, Encoding.UTF8, contentType)
+            };
+            request.Headers.Add("X-Tokueue-Key-Id", submission.ApiKeyId.ToString());
+            request.Headers.Add("X-Tokueue-Model", model);
+            request.Headers.Add("X-Tokueue-Endpoint", "/v1/chat/completions");
+            request.Headers.Add("X-Tokueue-Request-Id", submission.RequestId.ToString());
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(client.Timeout);
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
             var code = (int)response.StatusCode;
             if (code is >= 200 and < 400 || allowWithoutVerification && code is 404 or 504) return null;
@@ -38,6 +38,11 @@ public sealed class CallValidator(HttpClient client)
                 RawBody = await response.Content.ReadAsByteArrayAsync(deadline.Token),
                 ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/octet-stream"
             };
+        }
+        catch (FormatException)
+        {
+            // Invalid request metadata is not a network outage.
+            return Failure;
         }
         catch (Exception error) when (error is HttpRequestException or IOException or OperationCanceledException)
         {

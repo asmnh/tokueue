@@ -34,6 +34,17 @@ public class ValidatorTests
         if (expected is >= 400 and < 500) Assert.Equal("private reason"u8.ToArray(), result!.RawBody);
     }
 
+    [Fact]
+    public async Task Invalid_validator_header_fails_closed_even_when_network_errors_are_allowed()
+    {
+        var submission = new QueuedSubmission(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), DateTimeOffset.UtcNow,
+            LatencyClass.Conversation, null, null, true);
+        using var client = new HttpClient(new Handler(200, submission));
+        var result = await new CallValidator(client).CheckAsync("https://check.example", true, submission,
+            "invalid\nmodel", "payload", "application/json", TestContext.Current.CancellationToken);
+        Assert.Equal(502, result?.StatusCode);
+    }
+
     private sealed class Handler(int status, QueuedSubmission submission) : HttpMessageHandler
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)

@@ -60,6 +60,9 @@ public sealed partial class DispatchTests
         Assert.Equal(accept ? HttpStatusCode.OK : HttpStatusCode.UnprocessableEntity, result.StatusCode);
         Assert.Equal(rejectRequest ? 0 : 1, backend.CallCount);
         Assert.Equal(rejectRequest ? 1 : 2, checks.Count);
+        Assert.Equal(rejectRequest ? 0L : 1L, await Scalar<long>("""SELECT count(*) FROM "StatusExecutions" """));
+        if (!rejectRequest)
+            Assert.Equal(2L, await Scalar<long>("""SELECT "OutputTokens" FROM "StatusExecutions" """));
         Assert.Equal(body, checks[0].Body);
         foreach (var check in checks)
         {
@@ -71,6 +74,125 @@ public sealed partial class DispatchTests
         var returned = await result.Content.ReadAsStringAsync(TestCancellation);
         Assert.Equal(accept ? checks[1].Body : "denied\n", returned);
         if (!rejectRequest) Assert.Contains(stream ? "[DONE]" : "Hello back", checks[1].Body);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Slow_validator_does_not_hold_a_slot_or_extend_backend_timing(bool before)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var hooks = builder.Build();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hooks.MapPost("/check", async (HttpContext http) =>
+        {
+            if (entered.TrySetResult()) await release.Task.WaitAsync(http.RequestAborted);
+            return Results.NoContent();
+        });
+        await hooks.StartAsync(TestCancellation);
+        var url = hooks.Urls.Single() + "/check";
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend).WithWebHostBuilder(DashboardIdentity.Configure);
+        using var client = api.CreateClient();
+        client.Login();
+        var id = Assert.Single((await client.GetFromJsonAsync<JsonElement[]>("/api/status/v1/keys", TestCancellation))!).GetProperty("id");
+        (await client.PutAsJsonAsync($"/api/status/v1/keys/{id}", new
+        {
+            name = "checked", requestValidator = before ? url : null, responseValidator = before ? null : url
+        }, TestCancellation)).EnsureSuccessStatusCode();
+        var first = Complete(client, "held", cancellationToken: TestCancellation);
+        await entered.Task.WaitAsync(Deadline, TestCancellation);
+        var heldAt = DateTimeOffset.UtcNow;
+        DateTimeOffset releasedAt;
+        try
+        {
+            using var next = await Complete(client, "independent", cancellationToken: TestCancellation)
+                .WaitAsync(TimeSpan.FromSeconds(4), TestCancellation);
+            next.EnsureSuccessStatusCode();
+        }
+        finally
+        {
+            releasedAt = DateTimeOffset.UtcNow;
+            release.TrySetResult();
+        }
+        (await first).EnsureSuccessStatusCode();
+        Assert.Equal(2, backend.CallCount);
+        if (before)
+        {
+            Assert.True(await Scalar<DateTime>("""SELECT min("DispatchedAt") FROM "StatusExecutions" """) >= heldAt.UtcDateTime);
+            Assert.True(await Scalar<DateTime>("""SELECT max("DispatchedAt") FROM "StatusExecutions" """) >= releasedAt.UtcDateTime.AddMicroseconds(-1));
+        }
+        else
+        {
+            Assert.True(await Scalar<DateTime>("""SELECT min("FinishedAt") FROM "StatusExecutions" """) <= heldAt.UtcDateTime);
+            Assert.True(await Scalar<DateTime>("""SELECT max("FinishedAt") FROM "StatusExecutions" """) <= releasedAt.UtcDateTime);
+        }
+    }
+
+    [Fact]
+    public async Task Changed_request_validator_invalidates_an_approval_before_dispatch()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var hooks = builder.Build();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hooks.MapPost("/old", async (HttpContext http) =>
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(http.RequestAborted);
+            return Results.NoContent();
+        });
+        hooks.MapPost("/new", () => Results.StatusCode(422));
+        await hooks.StartAsync(TestCancellation);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)));
+        await using var api = Start(backend).WithWebHostBuilder(DashboardIdentity.Configure);
+        using var client = api.CreateClient();
+        client.Login();
+        var id = Assert.Single((await client.GetFromJsonAsync<JsonElement[]>("/api/status/v1/keys", TestCancellation))!).GetProperty("id");
+        async Task Configure(string path) =>
+            (await client.PutAsJsonAsync($"/api/status/v1/keys/{id}", new
+            {
+                name = "checked", requestValidator = hooks.Urls.Single() + path
+            }, TestCancellation)).EnsureSuccessStatusCode();
+        await Configure("/old");
+        var pending = Complete(client, cancellationToken: TestCancellation);
+        await entered.Task.WaitAsync(Deadline, TestCancellation);
+        try { await Configure("/new"); }
+        finally { release.TrySetResult(); }
+        using var response = await pending;
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Equal(0, backend.CallCount);
+    }
+
+    [Fact]
+    public async Task Buffered_stream_failure_remains_a_json_error()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var hooks = builder.Build();
+        hooks.MapPost("/check", () => Results.NoContent());
+        await hooks.StartAsync(TestCancellation);
+        await using var backend = await FakeBackend.StartAsync(async (http, _) =>
+        {
+            http.Response.ContentType = "text/event-stream";
+            await WriteFrameAsync(http, Chunk);
+        });
+        await using var api = Start(backend).WithWebHostBuilder(DashboardIdentity.Configure);
+        using var client = api.CreateClient();
+        client.Login();
+        var id = Assert.Single((await client.GetFromJsonAsync<JsonElement[]>("/api/status/v1/keys", TestCancellation))!).GetProperty("id");
+        (await client.PutAsJsonAsync($"/api/status/v1/keys/{id}", new
+        {
+            name = "checked", responseValidator = hooks.Urls.Single() + "/check"
+        }, TestCancellation)).EnsureSuccessStatusCode();
+        using var result = await Complete(client, body: StreamingBody, cancellationToken: TestCancellation);
+        Assert.Equal(HttpStatusCode.BadGateway, result.StatusCode);
+        Assert.Equal("application/json", result.Content.Headers.ContentType?.MediaType);
+        var json = await result.Content.ReadFromJsonAsync<JsonElement>(TestCancellation);
+        Assert.Equal("backend_stream_incomplete", json.GetProperty("error").GetProperty("code").GetString());
     }
 
     [Fact]
