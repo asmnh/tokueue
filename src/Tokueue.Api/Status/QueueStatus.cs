@@ -83,10 +83,11 @@ internal sealed partial class PublicStatus
               AND ({modeValue}::text IS NULL OR "Mode" = {modeValue}::text)
             GROUP BY "LatencyClass"
             """).ToListAsync(token);
+        // The forecast simulates all work sharing the fleet. Only aggregate durations feed that simulation.
         var samples = await database.Database.SqlQuery<ObservedTiming>($"""
             WITH execution AS (
                 SELECT "Rig", "Model", percentile_cont(0.5) WITHIN GROUP (ORDER BY "ExecutionSeconds") AS duration
-                FROM "StatusExecutions" WHERE ({access.Admin} OR "ApiKeyId" = ANY({access.Keys})) AND "AssignedAt" >= {since} AND "AssignedAt" <= {now} AND "ExecutionSeconds" > 0
+                FROM "StatusExecutions" WHERE "AssignedAt" >= {since} AND "AssignedAt" <= {now} AND "ExecutionSeconds" > 0
                 GROUP BY "Rig", "Model"
             ), loads AS (
                 SELECT "Rig", "Model", percentile_cont(0.5) WITHIN GROUP (ORDER BY "DurationSeconds") AS duration

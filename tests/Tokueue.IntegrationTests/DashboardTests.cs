@@ -95,7 +95,15 @@ public partial class PublicStatusTests
         var me = await client.GetFromJsonAsync<JsonElement>(root + "me", token);
         Assert.True(me.GetProperty("globalAdmin").GetBoolean());
         Assert.Equal(Guid.Empty, me.GetProperty("id").GetGuid());
+        var id = (await client.GetFromJsonAsync<JsonElement[]>(root + "keys", token))!.Single().GetProperty("id");
+        var path = root + "keys/" + id;
+        foreach (var action in new[] { "/rotate", "/revoke" })
+            Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync(path + action, null, token)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await client.PutAsJsonAsync(path, new { name = "test" }, token)).StatusCode);
+        client.DefaultRequestHeaders.Add("X-Tokueue-Dashboard", "0");
+        Assert.Equal(HttpStatusCode.Forbidden, (await client.PostAsync(path + "/revoke", null, token)).StatusCode);
         client.Login("someone");
+        (await client.PutAsJsonAsync(path, new { name = "test" }, token)).EnsureSuccessStatusCode();
         Assert.Equal(me.GetRawText(), await client.GetStringAsync(root + "me", token));
         Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>(root + "accounts", token))!);
         Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/v1/models", token)).StatusCode);
