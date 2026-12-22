@@ -351,6 +351,7 @@ public sealed class FleetDispatch(
             score.PreferredModel, score.CacheHit, score.IsResident, score.LoadCost, score.AvailableSlots, score.MemoryPressure, score.EstimatedContextFit);
 
         var preparing = clock.GetTimestamp();
+        var preparingAt = clock.GetUtcNow();
         ResidencyResult prepared;
         try
         {
@@ -409,6 +410,8 @@ public sealed class FleetDispatch(
                         managedGeneration = residency.Generation(target);
                         affinityVersion = affinity.Begin(physicalModel);
                         var request = new InferenceRequest(target.BaseUrl, prepared.CanonicalModel!, body, submission.OneShot);
+                        PilotTelemetry.Dispatch(submission.RequestId, submission.AcceptedAt, selectedAt,
+                            preparingAt, preparationDuration);
                         sent = await SendInferenceAsync(work, target, request, attemptId, lifetime.Token);
                     }
                 }
@@ -486,6 +489,7 @@ public sealed class FleetDispatch(
         var submission = work.Request.Submission;
         var started = clock.GetTimestamp();
         var dispatchedAt = clock.GetUtcNow();
+        using var backend = PilotTelemetry.Inference(submission.RequestId);
         status.Start(submission.Id, dispatchedAt);
         double? firstTokenSeconds = null;
         InferenceResponse response;
@@ -515,6 +519,7 @@ public sealed class FleetDispatch(
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            PilotTelemetry.Cancel(backend);
             LogDispatchCancellation(attemptId, submission, "inference", clock.GetElapsedTime(started));
             throw;
         }
@@ -524,6 +529,7 @@ public sealed class FleetDispatch(
             response = InferenceResponse.Error(502, "backend_unavailable", "The inference backend could not complete the request.");
         }
         var seconds = clock.GetElapsedTime(started).TotalSeconds;
+        PilotTelemetry.Complete(backend, response, seconds, firstTokenSeconds);
         return (response, new StatusExecutionResult(attemptId, dispatchedAt, dispatchedAt.AddSeconds(seconds),
             Math.Max(0, (dispatchedAt - submission.AcceptedAt).TotalSeconds), seconds, firstTokenSeconds,
             response.IsSuccess && response.Usage?.CompletionTokens is >= 0 ? response.Usage.CompletionTokens : null,

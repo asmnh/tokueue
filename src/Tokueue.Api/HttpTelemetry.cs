@@ -28,6 +28,8 @@ internal sealed class HttpTelemetry
             return;
         }
 
+        using var request = endpoint == "/v1/chat/completions"
+            ? Tokueue.Scheduler.PilotTelemetry.Request(requestId) : null;
         var trace = new HttpTelemetry();
         context.Features.Set(trace);
         var faulted = false;
@@ -50,6 +52,11 @@ internal sealed class HttpTelemetry
             }
             var outcome = disconnected ? "disconnected" : faulted ? "failed" :
                 trace.Outcome ?? OutcomeForStatus(context.Response.StatusCode);
+            if (request is not null)
+            {
+                request.Finish(statusCode, disconnected);
+                logger.LogInformation("Tokueue trace_id={TraceId} request {RequestId}", request.TraceId, requestId);
+            }
             logger.LogInformation(
                 "HTTP {Endpoint} request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +
                 "ended as {HttpOutcome} with status {HttpStatusCode} in {CallerDuration}",
