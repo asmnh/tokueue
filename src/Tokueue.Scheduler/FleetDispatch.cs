@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -21,10 +22,14 @@ public sealed class FleetDispatch(
     ILogger<FleetDispatch> logger) : BackgroundService
 {
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(1);
+    private static readonly InferenceResponse RevisionUnavailable = InferenceResponse.Error(503, "model_unavailable",
+        "The requested revision is no longer available.", "model");
     private static readonly InferenceResponse StorageUnavailable = InferenceResponse.Error(503, "storage_unavailable",
         "The router could not confirm durable inference state. You can submit a new request.");
     private readonly CacheAffinity affinity = new();
     private readonly Dictionary<Guid, (Task<DispatchDeferral?> Task, DispatchCapacity.Lease? Lease)> reserved = new();
+    private sealed record RequestApproval(string Url, bool AllowWithoutVerification, string Model, string? Revision);
+    private readonly ConcurrentDictionary<Guid, RequestApproval> approvals = new();
     private readonly DispatchDeferrals deferrals = new();
     private Task? legacyMeasurement;
     private Task? asynchronousRefusal;
@@ -94,6 +99,13 @@ public sealed class FleetDispatch(
     {
         await using var database = await factory.CreateDbContextAsync(stoppingToken);
         var submissions = await DispatchStore.ReadOutstandingAsync(database, stoppingToken);
+        if (!approvals.IsEmpty)
+        {
+            var queued = submissions.Where(row => row.Status == ExecutionStatus.Queued)
+                .Select(row => row.Submission.Id).ToHashSet();
+            foreach (var id in approvals.Keys)
+                if (!queued.Contains(id)) approvals.TryRemove(id, out _);
+        }
         var frame = observations.Current;
         var snapshot = frame.Observations;
         var now = clock.GetUtcNow();
@@ -379,13 +391,36 @@ public sealed class FleetDispatch(
         var preparationDuration = clock.GetElapsedTime(preparing);
 
         observation = observations.Snapshot.GetValueOrDefault(target.Pair);
+        var ready = prepared.Status == ResidencyStatus.Ready;
         if (prepared.Status == ResidencyStatus.Deferred || !demand.FitsContext(prepared.ContextTokens) ||
-            (prepared.Status == ResidencyStatus.Ready &&
-                (Blocked(observation) ||
-                 !lease.TryStart(observation, prepared.TotalSlots, prepared.BusySlots))))
+            (ready && Blocked(observation)))
         {
             prepared.Lease?.Dispose();
             return Defer(attemptId, target.Pair, work, observation, preparationDuration);
+        }
+
+        // A check may outlast the slot or model observation. Release both, then let the scheduler
+        // rank the still-queued submission again. An approval only applies to this exact request and model.
+        InferenceResponse? rejection = null;
+        if (ready && work.Row.RequestValidator is { } before)
+        {
+            var check = new RequestApproval(before, work.Row.AllowWithoutVerification,
+                prepared.CanonicalModel!, target.Revision ?? prepared.Revision);
+            if (!approvals.TryRemove(submission.Id, out var approved) || approved != check)
+            {
+                prepared.Lease?.Dispose();
+                ReleaseCapacity(lease);
+                status.Finish(submission.Id);
+                rejection = await validator.CheckAsync(before, check.AllowWithoutVerification, submission,
+                    check.Model, body, "application/json", lifetime.Token);
+                if (rejection is null && target.Revision != null && !observations.Snapshot.ContainsKey(target.Pair))
+                    rejection = RevisionUnavailable;
+                if (rejection is null)
+                {
+                    approvals[submission.Id] = check;
+                    return null;
+                }
+            }
         }
 
         InferenceResponse response;
@@ -393,9 +428,14 @@ public sealed class FleetDispatch(
         long? affinityVersion = null;
         var managedGeneration = 0L;
         var physicalModel = target.PhysicalModel(prepared.CanonicalModel);
-        var dispatched = prepared.Status == ResidencyStatus.Ready;
+        var dispatched = ready && rejection is null;
         if (dispatched)
         {
+            if (!lease.TryStart(observation, prepared.TotalSlots, prepared.BusySlots))
+            {
+                prepared.Lease?.Dispose();
+                return Defer(attemptId, target.Pair, work, observation, preparationDuration);
+            }
             var marker = MarkerDecision.Skipped;
             (InferenceResponse Response, StatusExecutionResult Measurement)? sent = null;
             try
@@ -454,6 +494,10 @@ public sealed class FleetDispatch(
             }
             (response, measurement) = result;
         }
+        else if (rejection is not null)
+        {
+            response = rejection;
+        }
         else
         {
             response = InferenceResponse.Error(502, "model_preparation_failed", "The inference model could not be prepared.");
@@ -461,6 +505,12 @@ public sealed class FleetDispatch(
         }
 
         status.Finish(submission.Id, measurement);
+        var backendUsage = response.Usage;
+        if (dispatched && work.Row.ResponseValidator is { } after)
+        {
+            response = await validator.CheckAsync(after, work.Row.AllowWithoutVerification, submission,
+                prepared.CanonicalModel!, response.Body, response.ContentType, lifetime.Token) ?? response;
+        }
         var completedAt = clock.GetUtcNow();
         var expected = dispatched ? ExecutionStatus.Dispatching : ExecutionStatus.Queued;
         var completion = await CommitAsync(work, attemptId, expected, response, completedAt, measurement, stoppingToken);
@@ -492,7 +542,7 @@ public sealed class FleetDispatch(
                 work.Row.ModelGroup, target.NodeId, target.ModelId, RouterDiscovery.DisplayName(target.BackendModel), string.Join(',', work.Row.RequiredCapabilities),
                 demand.InputBytes, response.IsSuccess ? ExecutionStatus.Succeeded : ExecutionStatus.Failed, response.StatusCode, selectedAt - submission.AcceptedAt,
                 preparationDuration, measurement is { } measured ? TimeSpan.FromSeconds(measured.ExecutionSeconds) : (TimeSpan?)null,
-                response.Usage?.PromptTokens, response.Usage?.CompletionTokens, response.Usage?.TotalTokens);
+                backendUsage?.PromptTokens, backendUsage?.CompletionTokens, backendUsage?.TotalTokens);
             work.Waiter?.Complete(response);
         }
         return null;
@@ -511,23 +561,14 @@ public sealed class FleetDispatch(
         InferenceResponse response;
         try
         {
-            var row = work.Row;
-            var rejection = row.RequestValidator is { } before
-                ? await validator.CheckAsync(before, row.AllowWithoutVerification, submission, request.Model,
-                    request.Body, "application/json", cancellationToken)
-                : null;
-            if (rejection is not null)
-            {
-                response = rejection;
-            }
-            else if (target.Revision != null &&
+            if (target.Revision != null &&
                 observations.Snapshot.GetValueOrDefault(target.Pair)?.CanRun(work.Request.Demand, clock.GetUtcNow()) != true)
             {
-                response = InferenceResponse.Error(503, "model_unavailable", "The requested revision is no longer available.", "model");
+                response = RevisionUnavailable;
             }
             else if (work.Waiter?.ChunkWriter is { } chunks)
             {
-                var buffer = row.ResponseValidator is null ? null : new System.Text.StringBuilder();
+                var buffer = work.Row.ResponseValidator is null ? null : new System.Text.StringBuilder();
                 response = await inference.StreamChatAsync(request, (chunk, cancellation) =>
                 {
                     if (firstTokenSeconds is null && chunk.HasOutput)
@@ -546,20 +587,15 @@ public sealed class FleetDispatch(
                     if (buffer.Length > 32 * 1024 * 1024) throw new InvalidDataException();
                     return ValueTask.CompletedTask;
                 }, cancellationToken);
-                if (buffer is { Length: > 0 })
+                if (response.IsSuccess && buffer is { Length: > 0 })
                 {
-                    buffer.Append(CallValidator.Event(response.IsSuccess ? "[DONE]" : response.Body));
+                    buffer.Append(CallValidator.Event("[DONE]"));
                     response = response with { Body = buffer.ToString(), ContentType = "text/event-stream" };
                 }
             }
             else
             {
                 response = await inference.CompleteChatAsync(request, cancellationToken);
-            }
-            if (rejection is null && row.ResponseValidator is { } after)
-            {
-                response = await validator.CheckAsync(after, row.AllowWithoutVerification, submission, request.Model,
-                    response.Body, response.ContentType, cancellationToken) ?? response;
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
