@@ -31,7 +31,11 @@ internal sealed class FleetCatalog
         {
             var owner = nodes.OrderBy(n => n.Key, StringComparer.OrdinalIgnoreCase).First();
             reports[owner.Key] = new(StatusLabel.Routing(owner.Key, "rig"), now, now, false, 0, 0, null,
-                owner.Value.DiscoverModels ? "starting" : "disabled", []);
+                owner.Value.DiscoverModels ? "starting" : "disabled", [])
+            {
+                Aliases = Array.AsReadOnly(nodes.OrderBy(n => n.Key, StringComparer.OrdinalIgnoreCase)
+                    .Select(n => StatusLabel.Routing(n.Key, "rig")).ToArray())
+            };
         }
         Current = Frame(routing);
     }
@@ -155,8 +159,8 @@ internal sealed class FleetCatalog
                 observations[pair] = incomplete.Contains(pair.ModelId) ? new(CanDispatch: false,
                     ObservedAt: scan.ObservedAt, ValidUntil: item.ValidUntil, Resources: item.Resources) : item;
         }
-        var state = !enabled ? "disabled" : valid ? "current" : expired ? "expired" :
-            previous.LastSuccess is null ? "starting" : "probe_failed";
+        var state = !enabled ? "disabled" : valid ? "current" : previous.LastSuccess is null ? "starting" :
+            expired ? "expired" : "probe_failed";
         reports[owner] = new(StatusLabel.Routing(owner, "rig"), scan.ObservedAt,
             scan.ObservedAt + settings.PollInterval + settings.ProbeTimeout, ready,
             valid ? scan.Models.Count(m => m.Residency == MachineResidency.Loaded) : expired ? 0 : previous.Resident,
@@ -165,6 +169,7 @@ internal sealed class FleetCatalog
             valid ? inventory.AsReadOnly() : expired ? [] : Array.AsReadOnly(previous.Inventory
                 .Where(row => row.Origin != "automatic" || additions.ContainsKey(row.Model!)).ToArray()))
         {
+            Aliases = previous.Aliases,
             Issue = !ready ? "probe_failed" : !enabled ? null : incomplete.Count != 0 ? "missing_metadata" :
                 !valid ? "incomplete_inventory" : scan.Memory == null ? "missing_memory" :
                 RouterDiscovery.Headroom(scan, settings.MemoryMaxAge, now) == null ? "capacity_pending" : null

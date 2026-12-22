@@ -41,6 +41,8 @@ test('inventory respects rig filters, preserves exclusions and distinguishes unk
   assert.deepEqual(inventoryRows(null, ''), [])
   const inventory = [{ nodeId: 'west', inventory: [{ state: 'busy', busy: 1, total: 2 }] },
     { nodeId: 'east', inventory: [{ reason: 'unsafe_id' }, { state: 'resident', busy: 0, total: 2 }] }]
+  inventory[0].aliases = ['west', 'backup']
+  assert.deepEqual(inventoryRows(inventory, 'backup'), inventoryRows(inventory, 'west'))
   assert.equal(inventoryRows(inventory, '').length, 3)
   assert.deepEqual(inventoryRows(inventory, 'east').map(row => [row.reason, row.slots]), [['unsafe_id', '—'], [undefined, '0 / 2']])
 })

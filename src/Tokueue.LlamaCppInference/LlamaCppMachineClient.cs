@@ -328,7 +328,7 @@ public sealed partial class LlamaCppMachineClient(
         {
             TotalSlots = reportedTotal ?? slots.Total,
             BusySlots = reportedTotal is null || reportedTotal == slots.Total ? slots.Busy : null,
-            ContextTokens = Minimum(slots.Context, reportedContext)
+            ContextTokens = slots.CompleteContext || reportedContext.HasValue ? Minimum(slots.Context, reportedContext) : null
         };
     }
 

@@ -100,7 +100,7 @@ export function buildRoutingMap(live, filter) {
 }
 
 export function inventoryRows(nodes, rig) {
-  return (nodes ?? []).filter(node => !rig || node.nodeId === rig).flatMap(node =>
+  return (nodes ?? []).filter(node => !rig || node.nodeId === rig || node.aliases?.includes(rig)).flatMap(node =>
     (node.inventory.length ? node.inventory : [{ state: 'unknown', model: 'No models observed' }]).map(item => ({
       ...item, rig: node.nodeId, discovery: node.discovery, issue: node.issue, observed: node.lastSuccess,
       slots: item.busy == null || item.total == null ? '—' : `${item.busy} / ${item.total}`,
