@@ -16,7 +16,7 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
     // If you encounter a merge conflict in the line below, it means you need to
     // discard one of the migration branches and recreate its migrations on top of
     // the other branch. See https://aka.ms/efcore-docs-migrations-conflicts for more info.
-    public override string LastMigrationId => "20261207083603_AsyncOnlyPayloads";
+    public override string LastMigrationId => "20261220231231_DashboardAccounts";
 
     protected override void BuildModel(ModelBuilder modelBuilder)
     {
@@ -26,6 +26,21 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
             .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
         NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
+
+        modelBuilder.Entity("AccountKeys", b =>
+            {
+                b.Property<Guid>("AccountId")
+                    .HasColumnType("uuid");
+
+                b.Property<Guid>("KeysId")
+                    .HasColumnType("uuid");
+
+                b.HasKey("AccountId", "KeysId");
+
+                b.HasIndex("KeysId");
+
+                b.ToTable("AccountKeys");
+            });
 
         modelBuilder.Entity("Tokueue.Core.CallbackDelivery", b =>
             {
@@ -51,6 +66,15 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
 
                 b.Property<DateTimeOffset?>("NextAttemptAt")
                     .HasColumnType("timestamp with time zone");
+
+                b.Property<byte[]>("RejectionBody")
+                    .HasColumnType("bytea");
+
+                b.Property<string>("RejectionContentType")
+                    .HasColumnType("text");
+
+                b.Property<int?>("RejectionStatus")
+                    .HasColumnType("integer");
 
                 b.Property<string>("Status")
                     .IsRequired()
@@ -160,14 +184,55 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
                     });
             });
 
+        modelBuilder.Entity("Tokueue.Data.Postgres.Account", b =>
+            {
+                b.Property<Guid>("Id")
+                    .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<bool>("GlobalAdmin")
+                    .HasColumnType("boolean");
+
+                b.Property<string>("Issuer")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.Property<string>("Subject")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.HasKey("Id");
+
+                b.HasIndex("Issuer", "Subject")
+                    .IsUnique();
+
+                b.ToTable("Accounts");
+            });
+
         modelBuilder.Entity("Tokueue.Data.Postgres.ApiKey", b =>
             {
                 b.Property<Guid>("Id")
                     .ValueGeneratedOnAdd()
                     .HasColumnType("uuid");
 
+                b.Property<bool>("AllowWithoutVerification")
+                    .HasColumnType("boolean");
+
                 b.Property<DateTimeOffset>("CreatedAt")
                     .HasColumnType("timestamp with time zone");
+
+                b.Property<byte[]>("EncryptedSecret")
+                    .HasColumnType("bytea");
+
+                b.Property<string>("Name")
+                    .IsRequired()
+                    .HasColumnType("text");
+
+                b.Property<string>("RequestValidator")
+                    .HasColumnType("text");
+
+                b.Property<string>("ResponseValidator")
+                    .HasColumnType("text");
 
                 b.Property<DateTimeOffset?>("RevokedAt")
                     .HasColumnType("timestamp with time zone");
@@ -221,6 +286,9 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
                 b.Property<DateTimeOffset>("AcceptedAt")
                     .HasColumnType("timestamp with time zone");
 
+                b.Property<Guid?>("ApiKeyId")
+                    .HasColumnType("uuid");
+
                 b.Property<string>("Outcome")
                     .IsRequired()
                     .HasColumnType("text");
@@ -253,6 +321,9 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
             {
                 b.Property<Guid>("Id")
                     .ValueGeneratedOnAdd()
+                    .HasColumnType("uuid");
+
+                b.Property<Guid?>("ApiKeyId")
                     .HasColumnType("uuid");
 
                 b.Property<DateTimeOffset>("AssignedAt")
@@ -355,6 +426,21 @@ partial class TokueueDbContextModelSnapshot : ModelSnapshot
                 b.HasKey("ObservedAt", "Rig");
 
                 b.ToTable("StatusSlotSamples");
+            });
+
+        modelBuilder.Entity("AccountKeys", b =>
+            {
+                b.HasOne("Tokueue.Data.Postgres.Account", null)
+                    .WithMany()
+                    .HasForeignKey("AccountId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
+
+                b.HasOne("Tokueue.Data.Postgres.ApiKey", null)
+                    .WithMany()
+                    .HasForeignKey("KeysId")
+                    .OnDelete(DeleteBehavior.Cascade)
+                    .IsRequired();
             });
 
         modelBuilder.Entity("Tokueue.Core.CallbackDelivery", b =>

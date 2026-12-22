@@ -14,7 +14,8 @@ public enum DispatchCompletion
 
 public sealed record OutstandingSubmission(
     QueuedSubmission Submission, ExecutionStatus Status, SubmissionMode Mode, Guid Owner, DateTimeOffset? NextAttemptAt,
-    string ModelGroup, Capability[] RequiredCapabilities, InferenceDemand? Demand, int InterruptedRetries)
+    string ModelGroup, Capability[] RequiredCapabilities, InferenceDemand? Demand, int InterruptedRetries,
+    string? RequestValidator = null, string? ResponseValidator = null, bool AllowWithoutVerification = false)
 {
     public bool CanDispatch(Guid instanceId, DateTimeOffset now) =>
         Status == ExecutionStatus.Queued && (Mode == SubmissionMode.Asynchronous || Owner == instanceId) &&
@@ -30,7 +31,8 @@ public static class DispatchStore
     public static Task<OutstandingSubmission[]> ReadOutstandingAsync(TokueueDbContext database, CancellationToken cancellationToken) =>
         database.Submissions.AsNoTracking()
             .Where(submission => submission.Status == ExecutionStatus.Queued || submission.Status == ExecutionStatus.Dispatching)
-            .Select(submission => new OutstandingSubmission(
+            .Join(database.ApiKeys, submission => submission.ApiKeyId, key => key.Id,
+                (submission, key) => new OutstandingSubmission(
                 new QueuedSubmission(submission.Id, submission.RequestId, submission.ApiKeyId, submission.AcceptedAt,
                     submission.ExpectedLatency, submission.SpecificModel, submission.PromptCacheKey, submission.OneShot),
                 submission.Status, submission.Mode, submission.AcceptingInstanceId, submission.NextAttemptAt,
@@ -38,7 +40,7 @@ public static class DispatchStore
                 submission.InputBytes.HasValue && submission.EstimatedPromptTokens.HasValue
                     ? new InferenceDemand(submission.InputBytes.Value, submission.EstimatedPromptTokens.Value,
                         submission.RequestedCompletionTokens)
-                    : null, submission.InterruptedRetries))
+                    : null, submission.InterruptedRetries, key.RequestValidator, key.ResponseValidator, key.AllowWithoutVerification))
             .ToArrayAsync(cancellationToken);
 
     public static Task<string?> ReadLegacyPayloadAsync(TokueueDbContext database, Guid submissionId, CancellationToken cancellationToken) =>

@@ -53,7 +53,7 @@ public sealed partial class DispatchTests
         Guid deliveryId;
         TimeSpan inferenceDuration;
         double measuredInferenceSeconds;
-        await using (var original = Start(backend, callbackDestination: destination).WithWebHostBuilder(host =>
+        await using (var original = Start(backend, callbackDestination: destination).WithWebHostBuilder(DashboardIdentity.Configure).WithWebHostBuilder(host =>
             host.ConfigureLogging(logging => logging.AddProvider(logs))))
         {
             using var client = original.CreateClient();
@@ -111,6 +111,7 @@ public sealed partial class DispatchTests
             completed["SubmissionId"].Should().Be(asyncSubmission);
             completed["RouterInstanceId"].Should().Be(dispatchRouter);
             Volatile.Read(ref received).Should().Be(0);
+            client.Login();
             using var live = System.Text.Json.JsonDocument.Parse(await client.GetStringAsync("/api/status/v1/live", TestCancellation));
             var backlog = live.RootElement.GetProperty("callbacks");
             backlog.GetProperty("backlog").GetInt64().Should().Be(1);

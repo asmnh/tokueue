@@ -4,6 +4,7 @@ namespace Tokueue.Data.Postgres;
 
 public sealed class StatusAdmission
 {
+    public Guid? ApiKeyId { get; init; }
     public Guid SubmissionId { get; init; }
     public DateTimeOffset AcceptedAt { get; init; }
     public required string Source { get; init; }
@@ -12,6 +13,7 @@ public sealed class StatusAdmission
 
 public sealed class StatusExecution
 {
+    public Guid? ApiKeyId { get; init; }
     public Guid Id { get; init; }
     public DateTimeOffset AssignedAt { get; init; }
     public required string Rig { get; init; }

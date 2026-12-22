@@ -6,7 +6,7 @@ namespace Tokueue.Api.Status;
 
 internal static class StatusEndpoints
 {
-    public static void MapPublicStatus(this WebApplication app)
+    public static void MapDashboard(this WebApplication app)
     {
         app.UseStaticFiles(new StaticFileOptions
         {
@@ -26,23 +26,52 @@ internal static class StatusEndpoints
         {
             IFileInfo page = environment.WebRootFileProvider.GetFileInfo("status/index.html");
             http.Response.Headers.CacheControl = "no-cache";
+            http.Response.Headers.ContentSecurityPolicy = "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'";
             return page.Exists ? Results.Stream(page.CreateReadStream(), "text/html; charset=utf-8") : Results.NotFound();
-        }).AllowAnonymous();
+        });
 
-        var api = app.MapGroup("/api/status/v1").AllowAnonymous();
-        api.AddEndpointFilter(async (context, next) =>
+        var auth = app.Services.GetRequiredService<DashboardAuth>();
+        app.MapGet("/api/status/oidc", IResult (HttpContext http) =>
+        {
+            http.Response.Headers.CacheControl = "no-store";
+            if (auth.Disabled) return Results.NoContent();
+            return auth.Configured ? Results.Ok(auth) : Results.StatusCode(503);
+        });
+        var authenticated = app.MapGroup("/api/status/v1");
+        if (!auth.Disabled) authenticated.RequireAuthorization();
+        authenticated.AddEndpointFilter((context, next) =>
         {
             context.HttpContext.Response.Headers.CacheControl = "no-store";
+            return next(context);
+        });
+        // Keep health readable with a valid token even when the accounts database is offline.
+        authenticated.MapGet("/health", (PublicStatus status, CancellationToken token) => status.HealthAsync(token));
+        var accounts = authenticated.MapGroup("");
+        accounts.AddEndpointFilter(async (context, next) =>
+        {
             try
             {
+                var http = context.HttpContext;
+                var access = http.RequestServices.GetRequiredService<DashboardAccess>();
+                await access.LoadAsync(http.User.FindFirst("sub")?.Value, http.RequestAborted);
                 return await next(context);
+            }
+            catch (System.Security.Cryptography.CryptographicException)
+            {
+                return Results.Json(new { error = "key_encryption_unavailable" }, statusCode: 503);
             }
             catch (Exception error) when (DispatchStore.IsStorageFailure(error))
             {
                 return Results.Json(new { error = "status_storage_unavailable" }, statusCode: 503);
             }
         });
-        api.MapGet("/health", (PublicStatus status, CancellationToken token) => status.HealthAsync(token));
+        accounts.MapAccounts();
+        var api = accounts.MapGroup("");
+        api.AddEndpointFilter((context, next) =>
+        {
+            var access = context.HttpContext.RequestServices.GetRequiredService<DashboardAccess>();
+            return access.Admin || access.Keys.Length != 0 ? next(context) : ValueTask.FromResult<object?>(Results.Forbid());
+        });
         api.MapGet("/live", (PublicStatus status, CancellationToken token) => status.LiveAsync(token));
         api.MapGet("/running", (PublicStatus status, string? source, string? rig, string? model, int? limit, CancellationToken token) =>
             limit is < 1 or > 200 || new[] { source, rig, model }.Any(value => value?.Length > 80)

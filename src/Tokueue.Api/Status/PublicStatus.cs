@@ -8,7 +8,7 @@ namespace Tokueue.Api.Status;
 
 internal sealed partial class PublicStatus(
     IDbContextFactory<TokueueDbContext> factory, RoutingConfiguration routing, StatusSettings settings,
-    DispatchObservations observations, DispatchCapacity capacity, DispatchStatus dispatch, ModelResidency residency, TimeProvider clock)
+    DispatchObservations observations, DispatchCapacity capacity, DispatchStatus dispatch, ModelResidency residency, TimeProvider clock, DashboardAccess access)
 {
     private static readonly TimeSpan SchedulerFreshness = TimeSpan.FromSeconds(4);
     private const string OtherSources = "Other sources";
@@ -58,7 +58,7 @@ internal sealed partial class PublicStatus(
                 SELECT a."Source", count(*) AS volume, min(s."AcceptedAt") AS oldest,
                     row_number() OVER (ORDER BY count(*) DESC, a."Source") AS rank
                 FROM "Submissions" s JOIN "StatusAdmissions" a ON a."SubmissionId" = s."Id"
-                WHERE s."Status" = 'Queued' AND NOT (s."Id" = ANY({assigned}))
+                WHERE ({access.Admin} OR s."ApiKeyId" = ANY({access.Keys})) AND s."Status" = 'Queued' AND NOT (s."Id" = ANY({assigned}))
                 GROUP BY a."Source"
             ), collapsed AS (
                 SELECT CASE WHEN rank <= 128 THEN "Source" ELSE {OtherSources} END AS source,
@@ -69,7 +69,7 @@ internal sealed partial class PublicStatus(
             """).ToListAsync(token);
         var callbacks = await database.CallbackDeliveries.Where(item =>
                 item.Status == DeliveryStatus.Pending || item.Status == DeliveryStatus.Delivering)
-            .Join(database.Submissions, delivery => delivery.SubmissionId, submission => submission.Id, (_, submission) => submission.CompletedAt)
+            .Join(database.Submissions.Where(s => access.Admin || access.Keys.Contains(s.ApiKeyId)), delivery => delivery.SubmissionId, submission => submission.Id, (_, submission) => submission.CompletedAt)
             .GroupBy(_ => 1).Select(group => new { Count = group.LongCount(), Oldest = group.Min() }).SingleOrDefaultAsync(token);
         await snapshot.CommitAsync(token);
 
@@ -155,7 +155,7 @@ internal sealed partial class PublicStatus(
         return database;
     }
 
-    private static async Task<Dictionary<Guid, ActiveRow>> ActiveRowsAsync(TokueueDbContext database,
+    private async Task<Dictionary<Guid, ActiveRow>> ActiveRowsAsync(TokueueDbContext database,
         ActiveDispatch[] active, CancellationToken token)
     {
         if (active.Length == 0)
@@ -164,6 +164,7 @@ internal sealed partial class PublicStatus(
         }
         var ids = active.Select(item => item.Id).ToArray();
         return await database.Submissions.AsNoTracking().Where(item => ids.Contains(item.Id) &&
+                (access.Admin || access.Keys.Contains(item.ApiKeyId)) &&
                 (item.Status == ExecutionStatus.Queued || item.Status == ExecutionStatus.Dispatching))
             .Join(database.StatusAdmissions, item => item.Id, status => status.SubmissionId,
                 (item, status) => new ActiveRow(item.Id, status.Source, item.Status))

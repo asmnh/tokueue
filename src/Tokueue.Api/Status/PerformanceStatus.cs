@@ -33,7 +33,7 @@ internal sealed partial class PublicStatus
                 min("DispatchedAt") FILTER (WHERE "OutputTokens" IS NOT NULL AND "FinishedAt" > "DispatchedAt") AS "Output",
                 (SELECT min("ObservedAt") FROM "StatusLoads") AS "ColdLoad",
                 (SELECT min("ObservedAt") FROM "StatusSlotSamples" WHERE "Busy" IS NOT NULL) AS "Slots"
-            FROM "StatusExecutions"
+            FROM "StatusExecutions" WHERE ({access.Admin} OR "ApiKeyId" = ANY({access.Keys}))
             """).SingleAsync(token);
 
         var execution = await database.Database.SqlQuery<PerformanceRow>($"""
@@ -52,7 +52,7 @@ internal sealed partial class PublicStatus
                     sum("OutputTokens") FILTER (WHERE "FinishedAt" > "DispatchedAt")::double precision AS "OutputTokens",
                     range_agg(tstzrange("DispatchedAt", "FinishedAt")) FILTER
                         (WHERE "OutputTokens" IS NOT NULL AND "FinishedAt" > "DispatchedAt") AS measured
-                FROM "StatusExecutions" WHERE "AssignedAt" >= {start} AND "AssignedAt" < {now}
+                FROM "StatusExecutions" WHERE ({access.Admin} OR "ApiKeyId" = ANY({access.Keys})) AND "AssignedAt" >= {start} AND "AssignedAt" < {now}
                 GROUP BY GROUPING SETS (("Rig", "Model"), ("Rig"), ("Model"))
             )
             SELECT summary.*, (SELECT sum(extract(epoch FROM upper(span) - lower(span)))::double precision
@@ -86,7 +86,7 @@ internal sealed partial class PublicStatus
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY "ExecutionSeconds") AS "ExecutionP95",
                 percentile_cont(0.5) WITHIN GROUP (ORDER BY "DecodeTokensPerSecond") AS "DecodeMedian"
             FROM unnest({starts}::timestamptz[], {ends}::timestamptz[]) WITH ORDINALITY AS b(start_at, end_at, bucket)
-            JOIN "StatusExecutions" e ON e."AssignedAt" >= b.start_at AND e."AssignedAt" < b.end_at
+            JOIN "StatusExecutions" e ON e."AssignedAt" >= b.start_at AND e."AssignedAt" < b.end_at AND ({access.Admin} OR "ApiKeyId" = ANY({access.Keys}))
             GROUP BY bucket
             """).ToDictionaryAsync(item => item.Bucket, token);
         await snapshot.CommitAsync(token);

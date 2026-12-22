@@ -24,7 +24,9 @@ internal sealed partial class PublicStatus
         await using var database = await DatabaseAsync(token);
         await using var snapshot = await database.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var collection = await database.StatusCoverage.Select(item => item.CollectionStartedAt).SingleAsync(token);
-        var earliest = await database.StatusAdmissions.MinAsync(item => (DateTimeOffset?)item.AcceptedAt, token);
+        var earliest = await database.StatusAdmissions
+            .Where(a => access.Admin || a.ApiKeyId.HasValue && access.Keys.Contains(a.ApiKeyId.Value))
+            .MinAsync(item => (DateTimeOffset?)item.AcceptedAt, token);
         var coverageStart = earliest < collection ? earliest.Value : collection;
         var buckets = StatusPeriods.Buckets(period, now, settings.Zone, coverageStart);
         var starts = buckets.Select(item => item.Start).ToArray();
@@ -33,13 +35,13 @@ internal sealed partial class PublicStatus
         var rows = await database.Database.SqlQuery<HistoryRow>($"""
             WITH leaders AS (
                 SELECT "Source" FROM "StatusAdmissions"
-                WHERE "AcceptedAt" >= {first} AND "AcceptedAt" < {now}
+                WHERE ({access.Admin} OR "ApiKeyId" = ANY({access.Keys})) AND "AcceptedAt" >= {first} AND "AcceptedAt" < {now}
                 GROUP BY "Source" ORDER BY count(*) DESC, "Source" LIMIT {HistorySourceLimit}
             ), counts AS (
                 SELECT b.bucket, CASE WHEN leaders."Source" IS NULL THEN {OtherSources} ELSE a."Source" END AS source,
                     a."Outcome"
                 FROM unnest({starts}::timestamptz[], {ends}::timestamptz[]) WITH ORDINALITY AS b(start_at, end_at, bucket)
-                JOIN "StatusAdmissions" a ON a."AcceptedAt" >= b.start_at AND a."AcceptedAt" < b.end_at
+                JOIN "StatusAdmissions" a ON a."AcceptedAt" >= b.start_at AND a."AcceptedAt" < b.end_at AND ({access.Admin} OR "ApiKeyId" = ANY({access.Keys}))
                 LEFT JOIN leaders ON leaders."Source" = a."Source"
             )
             SELECT bucket AS "Bucket", source AS "Source", count(*) AS "Volume",

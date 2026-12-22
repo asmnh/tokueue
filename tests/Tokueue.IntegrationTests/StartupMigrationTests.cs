@@ -27,6 +27,7 @@ public class StartupMigrationTests
             await using var api = new WebApplicationFactory<Program>().WithWebHostBuilder(
                 builder =>
                 {
+                    DashboardIdentity.Configure(builder);
                     builder.UseUrls("http://127.0.0.1:0");
                     builder.UseSetting("ConnectionStrings:Postgres", connectionString);
                     builder.UseSetting("Bootstrap:ApiKey", "migration-integration-key");
@@ -38,6 +39,7 @@ public class StartupMigrationTests
                         }));
                 });
             using var client = api.CreateClient();
+            client.Login();
             api.Services.GetRequiredService<IInferenceMachineClient>().Should().BeOfType<LlamaCppMachineClient>();
             api.Services.GetRequiredService<ModelDownloadOptions>().Enabled.Should().Be(start == 1);
             api.Services.GetRequiredService<RoutingConfiguration>().Observation.PollInterval.Should()
@@ -58,6 +60,7 @@ public class StartupMigrationTests
             migrations.Should().ContainSingle(id => id.EndsWith("_Admission"));
             migrations.Should().ContainSingle(id => id.EndsWith("_SynchronousDispatch"));
             migrations.Should().ContainSingle(id => id.EndsWith("_PublicStatus"));
+            migrations.Should().ContainSingle(id => id.EndsWith("_DashboardAccounts"));
             migrations.Should().OnlyHaveUniqueItems();
             var historyText = await client.GetStringAsync("/api/status/v1/history", cancellationToken);
             using var history = System.Text.Json.JsonDocument.Parse(historyText);

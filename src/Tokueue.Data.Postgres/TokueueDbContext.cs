@@ -6,6 +6,7 @@ namespace Tokueue.Data.Postgres;
 
 public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options) : DbContext(options)
 {
+    public DbSet<Account> Accounts => Set<Account>();
     public DbSet<ApiKey> ApiKeys => Set<ApiKey>();
     public DbSet<DatabaseInitialization> DatabaseInitializations => Set<DatabaseInitialization>();
     public DbSet<RoutingOverride> RoutingOverrides => Set<RoutingOverride>();
@@ -20,6 +21,11 @@ public sealed class TokueueDbContext(DbContextOptions<TokueueDbContext> options)
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
+        builder.Entity<Account>(entity =>
+        {
+            entity.HasIndex(account => new { account.Issuer, account.Subject }).IsUnique();
+            entity.HasMany(account => account.Keys).WithMany().UsingEntity("AccountKeys");
+        });
         builder.Entity<ApiKey>(entity =>
         {
             entity.Property(key => key.Verifier).HasMaxLength(64);

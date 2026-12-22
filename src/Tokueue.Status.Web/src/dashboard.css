@@ -131,3 +131,24 @@ footer { margin-top: 38px; padding: 16px 0 25px; border-top: 1px solid var(--str
 @media (prefers-reduced-motion: reduce) {
   .flow { animation: none; display: none; }
 }
+
+.login { max-width: 440px; padding: 32px; margin-block: 15vh; }
+.login h1 { margin-top: 32px; }
+.login p, .management p, .management small { color: var(--muted); }
+.action { cursor: pointer; color: var(--text); background: var(--raised); border: 1px solid var(--stroke); border-radius: 6px; padding: 7px 13px; font-size: .9rem; }
+.action.primary { color: #0c2123; background: var(--accent); font-weight: 650; }
+.action:hover { border-color: var(--accent); }
+.action:disabled { opacity: .6; }
+.account-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-block: 12px; overflow-wrap: anywhere; }
+.account-bar > :first-child { margin-right: auto; }
+.account-bar > span { color: var(--muted); font-size: .88rem; }
+.management { max-width: 900px; overflow-wrap: anywhere; }
+.management .panel { padding: 12px 20px; margin-bottom: 12px; }
+.management h2 { margin: 28px 0 12px; }
+.management small, .management label, .management code { display: block; margin-block: 6px; }
+.management code { user-select: all; color: var(--accent); }
+.management input:not([type=checkbox]) { display: block; width: 100%; padding: 9px; color: var(--text); font: inherit; background: var(--bg); border: 1px solid var(--stroke); border-radius: 6px; }
+.management input { accent-color: var(--accent); }
+.management .destructive { color: #ffb4a9; }
+.management .key-confirm { border-top: 1px solid var(--stroke); padding-bottom: 8px; }
+.management .key-confirm .action, .management form .action { margin: 12px 8px 6px 0; }
