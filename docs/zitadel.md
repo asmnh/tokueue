@@ -10,6 +10,8 @@ Shared access creates no accounts. Removing all three settings on a previously s
 
 With OIDC enabled, the dashboard uses a browser authorization code flow with PKCE. Tokueue validates the Zitadel JWT access token directly. It issues no session cookie or replacement token. The inference endpoints still require a Tokueue API key.
 
+The dashboard sends `X-Tokueue-Dashboard: 1` on writes. Include this header on POST and PUT requests from API clients in either mode. Keep the status API same-origin and preserve the header at the proxy.
+
 ## Use shared administration
 
 Open `/status` and choose **API keys**. All visitors see the same keys, history and fleet. There is no sign-out or per-user assignment in this mode. Configure the [encryption key](#supply-runtime-settings) to generate or rotate credentials. A bootstrap key remains usable for inference without this setting.

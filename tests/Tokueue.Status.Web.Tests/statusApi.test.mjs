@@ -27,6 +27,7 @@ test('dashboard mutations use JSON and expire the session on unauthorized reques
   const request = mock.method(globalThis, 'fetch', async () => ({ ok: true, status: 204 }))
   assert.equal(await dashboard('keys', { method: 'PUT', body: '{}' }), null)
   const [, options] = request.mock.calls[0].arguments
+  assert.equal(options.headers['X-Tokueue-Dashboard'], '1')
   assert.equal(options.headers['Content-Type'], 'application/json')
   assert.equal(options.redirect, 'error')
   request.mock.mockImplementation(async () => ({ ok: false, status: 401 }))
@@ -53,6 +54,8 @@ test('only an explicit no-content response enables shared dashboard requests', a
   assert.equal(await connect(), null)
   await dashboard('me')
   assert.equal('Authorization' in request.mock.calls.at(-1).arguments[1].headers, false)
+  await dashboard('keys/id/revoke', { method: 'POST' })
+  assert.equal(request.mock.calls.at(-1).arguments[1].headers['X-Tokueue-Dashboard'], '1')
   setAccessToken(null)
   await assert.rejects(dashboard('me'), /Sign in/)
 })

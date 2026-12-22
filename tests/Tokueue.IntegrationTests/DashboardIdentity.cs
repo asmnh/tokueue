@@ -37,6 +37,8 @@ internal static class DashboardIdentity
             Claims = new Dictionary<string, object> { ["sub"] = subject, ["azp"] = application },
             SigningCredentials = new(SigningKey, SecurityAlgorithms.RsaSha256)
         });
+        client.DefaultRequestHeaders.Remove("X-Tokueue-Dashboard");
+        client.DefaultRequestHeaders.Add("X-Tokueue-Dashboard", "1");
         client.DefaultRequestHeaders.Authorization = new("Bearer", token);
     }
 }

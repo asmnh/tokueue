@@ -20,6 +20,7 @@ export async function dashboard(endpoint, options = {}) {
     cache: 'no-store',
     redirect: 'error',
     headers: {
+      ...(options.method && options.method !== 'GET' ? { 'X-Tokueue-Dashboard': '1' } : {}),
       ...(shared ? {} : { Authorization: 'Bearer ' + accessToken }),
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
     },

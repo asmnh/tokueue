@@ -302,6 +302,55 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
     }
 
     [Fact]
+    public async Task Forecast_uses_fleet_timings_but_observed_wait_is_key_scoped()
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(20));
+        var token = limit.Token;
+        var backend = new FleetBackend(2);
+        await using var api = CreateFleetApi(await postgres.CreateDatabaseAsync(token), backend);
+        using var owner = api.CreateClient();
+        using var member = api.CreateClient();
+        owner.Login();
+        member.Login("member");
+        const string root = "/api/status/v1/";
+        var created = await owner.PostAsJsonAsync(root + "keys", new { name = "other" }, token);
+        var key = (await created.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("id");
+        var account = await member.GetFromJsonAsync<JsonElement>(root + "me", token);
+        (await owner.PutAsJsonAsync(root + "accounts/" + account.GetProperty("id"),
+            new { globalAdmin = false, keyIds = new[] { key } }, token)).EnsureSuccessStatusCode();
+        await using var db = await api.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>().CreateDbContextAsync(token);
+        var now = DateTimeOffset.UtcNow;
+        db.StatusExecutions.Add(new StatusExecution
+        {
+            Id = Guid.NewGuid(), Rig = "local", Model = "local", ModelGroup = "default",
+            AssignedAt = now.AddSeconds(-12), DispatchedAt = now.AddSeconds(-10), FinishedAt = now,
+            QueueSeconds = 2, ExecutionSeconds = 10, ApiKeyId = (await db.ApiKeys.SingleAsync(k => k.Name == "Bootstrap", token)).Id,
+            Mode = SubmissionMode.Synchronous, LatencyClass = LatencyClass.Conversation
+        });
+        await db.SaveChangesAsync(token);
+        var first = Submit(owner, "first", "default", token);
+        var second = Submit(owner, "second", "default", token);
+        try
+        {
+            using var active = await Observe(owner, "live", x => x.GetProperty("running").GetInt32() == 2, token);
+            static JsonElement Row(JsonElement x) => x.GetProperty("classes").EnumerateArray()
+                .Single(c => c.GetProperty("latencyClass").GetString() == "Conversation");
+            const string path = "queue?modelGroup=default";
+            using var baseline = await Observe(owner, path, x => Row(x).GetProperty("forecast").GetProperty("seconds").ValueKind == JsonValueKind.Number, token);
+            Assert.Equal(1, Row(baseline.RootElement).GetProperty("observedWait").GetProperty("samples").GetInt32());
+            var scoped = Row(await member.GetFromJsonAsync<JsonElement>(root + path, token));
+            Assert.Equal(0, scoped.GetProperty("observedWait").GetProperty("samples").GetInt32());
+            Assert.True(scoped.GetProperty("forecast").GetProperty("seconds").GetDouble() > 0);
+        }
+        finally
+        {
+            backend.ReleaseInference.TrySetResult();
+            await Task.WhenAll(first, second);
+        }
+    }
+
+    [Fact]
     public async Task Staggered_requests_fill_both_slots_and_the_dashboard_explains_the_next_waiter()
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -429,6 +478,11 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
             Assert.Contains("Permission is hereby granted", notices);
             using var shell = await client.GetAsync("/status", cancellation);
             Assert.Equal("no-cache", shell.Headers.CacheControl?.ToString());
+            using var index = await client.GetAsync("/status/index.html", cancellation);
+            index.EnsureSuccessStatusCode();
+            const string policy = "Content-Security-Policy";
+            Assert.Contains("frame-ancestors 'none'", shell.Headers.GetValues(policy).Single());
+            Assert.Equal(shell.Headers.GetValues(policy), index.Headers.GetValues(policy));
             var html = await shell.Content.ReadAsStringAsync(cancellation);
             Assert.Contains("id=\"app\"", html);
             var assetUrls = System.Text.RegularExpressions.Regex.Matches(html, """(?:src|href)="(/status/assets/[^"]+)(?=")""")

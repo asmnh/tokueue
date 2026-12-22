@@ -6,6 +6,8 @@ namespace Tokueue.Api.Status;
 
 internal static class StatusEndpoints
 {
+    private const string DashboardPolicy = "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'";
+
     public static void MapDashboard(this WebApplication app)
     {
         app.UseStaticFiles(new StaticFileOptions
@@ -19,6 +21,7 @@ internal static class StatusEndpoints
                 else if (asset.Context.Request.Path.StartsWithSegments("/status"))
                 {
                     asset.Context.Response.Headers.CacheControl = "no-cache";
+                    asset.Context.Response.Headers.ContentSecurityPolicy = DashboardPolicy;
                 }
             }
         });
@@ -26,7 +29,7 @@ internal static class StatusEndpoints
         {
             IFileInfo page = environment.WebRootFileProvider.GetFileInfo("status/index.html");
             http.Response.Headers.CacheControl = "no-cache";
-            http.Response.Headers.ContentSecurityPolicy = "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; script-src 'self'";
+            http.Response.Headers.ContentSecurityPolicy = DashboardPolicy;
             return page.Exists ? Results.Stream(page.CreateReadStream(), "text/html; charset=utf-8") : Results.NotFound();
         });
 
@@ -42,6 +45,10 @@ internal static class StatusEndpoints
         authenticated.AddEndpointFilter((context, next) =>
         {
             context.HttpContext.Response.Headers.CacheControl = "no-store";
+            var request = context.HttpContext.Request;
+            if (!HttpMethods.IsGet(request.Method) && !HttpMethods.IsHead(request.Method) &&
+                request.Headers["X-Tokueue-Dashboard"] != "1")
+                return ValueTask.FromResult<object?>(Results.StatusCode(StatusCodes.Status403Forbidden));
             return next(context);
         });
         // Keep health readable with a valid token even when the accounts database is offline.
