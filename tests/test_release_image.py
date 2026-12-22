@@ -18,8 +18,10 @@ class ReleaseImage(unittest.TestCase):
                 image = "ghcr.io/asmnh/tokueue"
                 if version == "v0.1.0":
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.strip(),
-                        f"buildx imagetools create --tag {image}:v0.1.0 {image}:sha-{'a' * 40}")
+                    self.assertEqual(result.stdout.splitlines(), [
+                        f"buildx imagetools create --tag {image}:v0.1.0-arm64 {image}:sha-{'a' * 40}-arm64",
+                        f"buildx imagetools create --tag {image}:v0.1.0-amd64 --tag {image}:v0.1.0 {image}:sha-{'a' * 40}-amd64",
+                    ])
                 else:
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
