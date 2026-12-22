@@ -150,9 +150,11 @@ internal sealed class AdmissionEndpoint
     {
         try
         {
-            using var body = await JsonDocument.ParseAsync(request.Body,
-                new JsonDocumentOptions { AllowDuplicateProperties = false }, cancellationToken);
-            var requestBody = body.RootElement.GetRawText();
+            // Preserve surrounding whitespace for the validator as well as the JSON value.
+            using var reader = new StreamReader(request.Body, new UTF8Encoding(false, true),
+                detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+            var requestBody = await reader.ReadToEndAsync(cancellationToken);
+            using var body = JsonDocument.Parse(requestBody, new JsonDocumentOptions { AllowDuplicateProperties = false });
             var input = AdmissionInput.Parse(body.RootElement, request.Headers);
             AdmissionInput.ValidateForExecution(body.RootElement, asynchronous: input.CallbackUrl is not null);
             return (input, requestBody, RequestDemand.Measure(body.RootElement, requestBody));
@@ -162,7 +164,7 @@ internal sealed class AdmissionEndpoint
             throw new AdmissionException("invalid_request", "The server could not read the request body.",
                 statusCode: error.StatusCode);
         }
-        catch (Exception error) when (error is JsonException or InvalidOperationException)
+        catch (Exception error) when (error is JsonException or InvalidOperationException or DecoderFallbackException)
         {
             throw AdmissionException.InvalidJson();
         }
@@ -176,7 +178,7 @@ internal sealed class AdmissionEndpoint
         {
             var result = waiter.Chunks is { } chunks
                 ? await WriteStreamAsync(context, waiter.Response, chunks, waiter.Cancellation)
-                : JsonResponse(await waiter.Response.WaitAsync(waiter.Cancellation));
+                : CallerResponse(await waiter.Response.WaitAsync(waiter.Cancellation));
             completed = true;
             return result;
         }
@@ -226,7 +228,7 @@ internal sealed class AdmissionEndpoint
         var result = await completion.WaitAsync(cancellationToken);
         if (!response.HasStarted)
         {
-            return JsonResponse(result);
+            return CallerResponse(result);
         }
 
         if (!result.IsSuccess)
@@ -239,11 +241,23 @@ internal sealed class AdmissionEndpoint
 
     private static Task WriteEventAsync(HttpResponse response, string data, CancellationToken cancellationToken)
     {
-        var lines = data.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n')
-            .Replace("\n", "\ndata: ", StringComparison.Ordinal);
-        return response.WriteAsync($"data: {lines}\n\n", cancellationToken);
+        return response.WriteAsync(CallValidator.Event(data), cancellationToken);
     }
 
-    private static IResult JsonResponse(InferenceResponse response) =>
-        Results.Content(response.Body, "application/json", Encoding.UTF8, response.StatusCode);
+    private static IResult CallerResponse(InferenceResponse response) =>
+        response.RawBody is { } bytes
+            ? new RejectionResult(response.StatusCode, response.ContentType, bytes)
+            : Results.Content(response.Body, response.ContentType, Encoding.UTF8, response.StatusCode);
+
+    private sealed record RejectionResult(int StatusCode, string ContentType, byte[] Body) : IResult
+    {
+        public Task ExecuteAsync(HttpContext context)
+        {
+            context.Response.StatusCode = StatusCode;
+            context.Response.ContentType = ContentType;
+            context.Response.Headers.ContentSecurityPolicy = "default-src 'none'; sandbox";
+            context.Response.Headers.XContentTypeOptions = "nosniff";
+            return context.Response.Body.WriteAsync(Body, context.RequestAborted).AsTask();
+        }
+    }
 }

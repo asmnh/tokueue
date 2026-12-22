@@ -24,6 +24,8 @@ public sealed record InferenceUsage(long? PromptTokens, long? CompletionTokens, 
 
 public sealed record InferenceResponse(int StatusCode, string Body)
 {
+    public byte[]? RawBody { get; init; }
+    public string ContentType { get; init; } = "application/json";
     public InferenceUsage? Usage { get; init; }
     public double? DecodeTokensPerSecond { get; init; }
 

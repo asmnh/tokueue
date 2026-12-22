@@ -30,7 +30,8 @@ public sealed class CallbackTransport
     }
 
     public async Task<CallbackSendResult> SendAsync(
-        string destination, Guid submissionId, Guid deliveryId, string json, CancellationToken cancellationToken)
+        string destination, Guid submissionId, Guid deliveryId, string json, CancellationToken cancellationToken,
+        byte[]? rejectionBody = null, string? rejectionContentType = null, int? rejectionStatus = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var endpoint = policy.Find(destination);
@@ -67,6 +68,13 @@ public sealed class CallbackTransport
             {
                 Content = new StringContent(json, Encoding.UTF8, "application/json")
             };
+            if (rejectionBody is not null)
+            {
+                request.Content.Dispose();
+                request.Content = new ByteArrayContent(rejectionBody);
+                request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(rejectionContentType!);
+                request.Headers.Add("X-Tokueue-Validator-Status", rejectionStatus.ToString());
+            }
             request.Headers.Add("X-Tokueue-Submission-Id", submissionId.ToString());
             request.Headers.Add("X-Tokueue-Delivery-Id", deliveryId.ToString());
 

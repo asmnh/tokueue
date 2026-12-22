@@ -11,6 +11,7 @@ public sealed class FleetDispatch(
     SynchronousScheduler scheduler,
     IDbContextFactory<TokueueDbContext> factory,
     IInferenceClient inference,
+    CallValidator validator,
     DispatchObservations observations,
     ModelResidency residency,
     DispatchCapacity capacity,
@@ -495,8 +496,18 @@ public sealed class FleetDispatch(
         InferenceResponse response;
         try
         {
-            if (work.Waiter?.ChunkWriter is { } chunks)
+            var row = work.Row;
+            var rejection = row.RequestValidator is { } before
+                ? await validator.CheckAsync(before, row.AllowWithoutVerification, submission, request.Model,
+                    request.Body, "application/json", cancellationToken)
+                : null;
+            if (rejection is not null)
             {
+                response = rejection;
+            }
+            else if (work.Waiter?.ChunkWriter is { } chunks)
+            {
+                var buffer = row.ResponseValidator is null ? null : new System.Text.StringBuilder();
                 response = await inference.StreamChatAsync(request, (chunk, cancellation) =>
                 {
                     if (firstTokenSeconds is null && chunk.HasOutput)
@@ -509,12 +520,25 @@ public sealed class FleetDispatch(
                             attemptId, submission.RequestId, submission.Id, scheduler.InstanceId, target.NodeId, target.ModelId,
                             clock.GetElapsedTime(started));
                     }
-                    return chunks.WriteAsync(chunk, cancellation);
+                    if (buffer is null) return chunks.WriteAsync(chunk, cancellation);
+                    buffer.Append(CallValidator.Event(chunk.Body));
+                    if (buffer.Length > 32 * 1024 * 1024) throw new InvalidDataException();
+                    return ValueTask.CompletedTask;
                 }, cancellationToken);
+                if (buffer is { Length: > 0 })
+                {
+                    buffer.Append(CallValidator.Event(response.IsSuccess ? "[DONE]" : response.Body));
+                    response = response with { Body = buffer.ToString(), ContentType = "text/event-stream" };
+                }
             }
             else
             {
                 response = await inference.CompleteChatAsync(request, cancellationToken);
+            }
+            if (rejection is null && row.ResponseValidator is { } after)
+            {
+                response = await validator.CheckAsync(after, row.AllowWithoutVerification, submission, request.Model,
+                    response.Body, response.ContentType, cancellationToken) ?? response;
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -572,7 +596,7 @@ public sealed class FleetDispatch(
             var now = clock.GetUtcNow();
             var measurement = new StatusExecution
             {
-                Id = attemptId, AssignedAt = now, Rig = StatusLabel.Routing(target.NodeId, "rig"),
+                ApiKeyId = work.Row.Submission.ApiKeyId, Id = attemptId, AssignedAt = now, Rig = StatusLabel.Routing(target.NodeId, "rig"),
                 Model = StatusLabel.Routing(target.ModelId, "model"), ModelGroup = StatusLabel.Routing(work.Row.ModelGroup, "group"),
                 Mode = work.Mode, LatencyClass = work.Row.Submission.ExpectedLatency
             };
@@ -597,7 +621,8 @@ public sealed class FleetDispatch(
         {
             await using var database = await factory.CreateDbContextAsync(stoppingToken);
             return await SubmissionStore.CompleteExecutionAsync(database, work.Row, expected, terminal, response.Body,
-                completedAt, work.Cancellation, stoppingToken, measurement);
+                completedAt, work.Cancellation, stoppingToken, measurement,
+                response.RawBody is null ? null : new ValidatorRejection(response.StatusCode, response.ContentType, response.RawBody));
         }
         catch (Exception error) when (DispatchStore.IsStorageFailure(error))
         {

@@ -153,29 +153,31 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
         await using (var predecessor = OpenDatabase())
         {
             await predecessor.Database.MigrateAsync(recoveryMigration, TestCancellation);
-            var key = new ApiKey { Id = Guid.NewGuid(), Verifier = "legacy-key", CreatedAt = Now };
-            predecessor.ApiKeys.Add(key);
+            // The predecessor schema predates encrypted credentials and validator settings.
+            var keyId = Guid.NewGuid();
+            await predecessor.Database.ExecuteSqlAsync($"""
+                INSERT INTO "ApiKeys" ("Id", "Verifier", "CreatedAt") VALUES ({keyId}, 'legacy-key', {Now})
+                """, TestCancellation);
             predecessor.DatabaseInitializations.Add(new DatabaseInitialization { Id = 1, InitializedAt = Now });
             predecessor.Submissions.Add(new Submission
             {
                 Id = id,
                 RequestId = Guid.NewGuid(),
                 AcceptingInstanceId = Guid.NewGuid(),
-                ApiKeyId = key.Id,
+                ApiKeyId = keyId,
                 Mode = SubmissionMode.Asynchronous,
                 Status = ExecutionStatus.Dispatching,
                 ModelGroup = "default",
                 RequiredCapabilities = [],
                 SourceSystem = "interrupted-replay",
                 RequestBody = """{"model":"default","messages":[{"role":"user","content":"Legacy request"}]}""",
-                AcceptedAt = Now,
-                Callback = new CallbackDelivery
-                {
-                    Id = deliveryId, SubmissionId = id, Destination = "https://callback.test/receive",
-                    Status = DeliveryStatus.WaitingForOutcome
-                }
+                AcceptedAt = Now
             });
             await predecessor.SaveChangesAsync(TestCancellation);
+            await predecessor.Database.ExecuteSqlAsync($"""
+                INSERT INTO "CallbackDeliveries" ("Id", "SubmissionId", "Destination", "Status", "AttemptCount")
+                VALUES ({deliveryId}, {id}, 'https://callback.test/receive', 'WaitingForOutcome', 0)
+                """, TestCancellation);
 
             // This legacy marker has no matching attempt row. The first restart grants and records one retry.
             await using var transaction = await predecessor.Database.BeginTransactionAsync(TestCancellation);
@@ -512,7 +514,7 @@ public sealed class RetentionTests(AdmissionPostgres postgres) : IClassFixture<A
         SELECT jsonb_build_object(
             'submissions', jsonb_agg((to_jsonb(s) - 'InterruptedRetries') -
                 CASE WHEN s."Mode" = 'Synchronous' THEN ARRAY['RequestBody','Outcome','PromptCacheKey'] ELSE ARRAY[]::text[] END ORDER BY s."Id"),
-            'deliveries', jsonb_agg(to_jsonb(d) ORDER BY d."Id") FILTER (WHERE d."Id" IS NOT NULL AND
+            'deliveries', jsonb_agg(to_jsonb(d) - ARRAY['RejectionBody','RejectionStatus','RejectionContentType'] ORDER BY d."Id") FILTER (WHERE d."Id" IS NOT NULL AND
                 s."SourceSystem" NOT IN ('callback-inflight', 'callback-final-inflight')))
         FROM "Submissions" s LEFT JOIN "CallbackDeliveries" d ON d."SubmissionId" = s."Id"
         WHERE s."SourceSystem" IN ('queued-deferred', 'pending-outcome', 'delivered-old', 'exhausted-old', 'completed-sync',

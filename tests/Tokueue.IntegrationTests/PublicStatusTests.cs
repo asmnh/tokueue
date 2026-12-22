@@ -15,7 +15,7 @@ using Xunit;
 
 namespace Tokueue.IntegrationTests;
 
-public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>
+public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>
 {
     [Fact]
     public async Task Routes_keep_sources_and_rig_model_destinations_joined_from_queue_through_completion()
@@ -27,6 +27,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
         var backend = new FleetBackend();
         await using var api = CreateFleetApi(connection, backend);
         using var client = api.CreateClient();
+        client.Login();
         using var abandoned = CancellationTokenSource.CreateLinkedTokenSource(token);
         var east = Submit(client, "alpha", "default", token);
         await backend.EastStarted.Task.WaitAsync(token);
@@ -98,6 +99,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
         await api.DisposeAsync();
         await using var restarted = CreateFleetApi(connection, new FleetBackend());
         using var restartedClient = restarted.CreateClient();
+        restartedClient.Login();
         using var afterRestart = JsonDocument.Parse(await restartedClient.GetStringAsync("/api/status/v1/models?period=allTime", token));
         var persisted = afterRestart.RootElement.GetProperty("rows").EnumerateArray().Single(row =>
             row.GetProperty("rig").GetString() == "west" && row.GetProperty("model").GetString() == "local");
@@ -118,6 +120,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
         var connection = await postgres.CreateDatabaseAsync(token);
         await using var api = CreateFleetApi(connection, new FleetBackend());
         using var client = api.CreateClient();
+        client.Login();
         using var ready = await Observe(client, "health", status => status.GetProperty("routerReady").GetBoolean() &&
             status.GetProperty("fleet").GetProperty("availability").GetString() == "available", token);
 
@@ -145,6 +148,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
         var connection = await postgres.CreateDatabaseAsync(token);
         await using var api = CreateFleetApi(connection, new FleetBackend());
         using var client = api.CreateClient();
+        client.Login();
         var factory = api.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>();
         await using var database = await factory.CreateDbContextAsync(token);
         var time = DateTimeOffset.UtcNow.AddMinutes(-1);
@@ -213,6 +217,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
     private static WebApplicationFactory<Program> CreateFleetApi(string connection, FleetBackend backend) =>
         new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
+            DashboardIdentity.Configure(builder);
             builder.UseSetting("ConnectionStrings:Postgres", connection);
             builder.UseSetting("Bootstrap:ApiKey", FleetKey);
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(new Dictionary<string, string?>
@@ -285,7 +290,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
     }
 
     [Fact]
-    public async Task Public_surface_is_read_only_and_history_survives_source_retention_and_restart()
+    public async Task Status_views_are_read_only_and_history_survives_source_retention_and_restart()
     {
         var cancellation = TestContext.Current.CancellationToken;
         const string key = "public-status-private-key";
@@ -297,6 +302,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
 
         WebApplicationFactory<Program> CreateApi() => new WebApplicationFactory<Program>().WithWebHostBuilder(builder =>
         {
+            DashboardIdentity.Configure(builder);
             builder.UseSetting("ConnectionStrings:Postgres", connectionString);
             builder.UseSetting("Bootstrap:ApiKey", key);
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
@@ -306,6 +312,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
         await using (var api = CreateApi())
         {
             using var client = api.CreateClient();
+            client.Login();
             foreach (var path in new[] { "/status", "/api/status/v1/health", "/api/status/v1/live", "/api/status/v1/running",
                          "/api/status/v1/queue", "/api/status/v1/history", "/api/status/v1/models" })
             {
@@ -383,6 +390,7 @@ public class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<Admis
 
         await using var restarted = CreateApi();
         using var restartedClient = restarted.CreateClient();
+        restartedClient.Login();
         using var retained = JsonDocument.Parse(await restartedClient.GetStringAsync("/api/status/v1/history?period=allTime", cancellation));
         var totals = retained.RootElement.GetProperty("totals");
         Assert.Equal(1, totals.GetProperty("volume").GetInt64());

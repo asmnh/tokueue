@@ -27,6 +27,7 @@ internal sealed partial class PublicStatus
         await using var database = await DatabaseAsync(token);
         await using var snapshot = await database.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var queue = await database.Submissions
+            .Where(item => access.Admin || access.Keys.Contains(item.ApiKeyId))
             .Where(item => item.Status == ExecutionStatus.Queued && (group == null || item.ModelGroup.ToLower() == group.ToLower()) &&
                 (mode == null || item.Mode == mode))
             .GroupBy(item => item.ExpectedLatency)
@@ -44,7 +45,7 @@ internal sealed partial class PublicStatus
                 percentile_cont(0.5) WITHIN GROUP (ORDER BY "QueueSeconds") AS "Median",
                 percentile_cont(0.9) WITHIN GROUP (ORDER BY "QueueSeconds") AS "P90"
             FROM "StatusExecutions"
-            WHERE "DispatchedAt" >= {since} AND "DispatchedAt" <= {now} AND "QueueSeconds" IS NOT NULL
+            WHERE ({access.Admin} OR "ApiKeyId" = ANY({access.Keys})) AND "DispatchedAt" >= {since} AND "DispatchedAt" <= {now} AND "QueueSeconds" IS NOT NULL
               AND ({groupLabel}::text IS NULL OR lower("ModelGroup") = lower({groupLabel}::text))
               AND ({modeValue}::text IS NULL OR "Mode" = {modeValue}::text)
             GROUP BY "LatencyClass"
@@ -52,7 +53,7 @@ internal sealed partial class PublicStatus
         var samples = await database.Database.SqlQuery<ObservedTiming>($"""
             WITH execution AS (
                 SELECT "Rig", "Model", percentile_cont(0.5) WITHIN GROUP (ORDER BY "ExecutionSeconds") AS duration
-                FROM "StatusExecutions" WHERE "AssignedAt" >= {since} AND "AssignedAt" <= {now} AND "ExecutionSeconds" > 0
+                FROM "StatusExecutions" WHERE ({access.Admin} OR "ApiKeyId" = ANY({access.Keys})) AND "AssignedAt" >= {since} AND "AssignedAt" <= {now} AND "ExecutionSeconds" > 0
                 GROUP BY "Rig", "Model"
             ), loads AS (
                 SELECT "Rig", "Model", percentile_cont(0.5) WITHIN GROUP (ORDER BY "DurationSeconds") AS duration

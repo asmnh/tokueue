@@ -5,6 +5,8 @@ using Tokueue.Core;
 
 namespace Tokueue.Data.Postgres;
 
+public sealed record ValidatorRejection(int Status, string ContentType, byte[] Body);
+
 public static class SubmissionStore
 {
     public static async Task PersistAdmissionAsync(
@@ -20,8 +22,8 @@ public static class SubmissionStore
         if (publicSource is not null)
         {
             await database.Database.ExecuteSqlAsync($"""
-                INSERT INTO "StatusAdmissions" ("SubmissionId", "AcceptedAt", "Source", "Outcome")
-                VALUES ({submission.Id}, {submission.AcceptedAt}, {publicSource}, {submission.Status.ToString()})
+                INSERT INTO "StatusAdmissions" ("ApiKeyId", "SubmissionId", "AcceptedAt", "Source", "Outcome")
+                VALUES ({submission.ApiKeyId}, {submission.Id}, {submission.AcceptedAt}, {publicSource}, {submission.Status.ToString()})
                 ON CONFLICT ("SubmissionId") DO NOTHING
                 """, cancellationToken);
         }
@@ -98,7 +100,7 @@ public static class SubmissionStore
     public static async Task<DispatchCompletion> CompleteExecutionAsync(
         TokueueDbContext database, OutstandingSubmission row, ExecutionStatus? expectedStatus, ExecutionStatus terminalStatus,
         string outcome, DateTimeOffset completedAt, CancellationToken caller,
-        CancellationToken cancellationToken, StatusExecutionResult? measurement = null)
+        CancellationToken cancellationToken, StatusExecutionResult? measurement = null, ValidatorRejection? rejection = null)
     {
         caller.ThrowIfCancellationRequested();
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
@@ -141,7 +143,15 @@ public static class SubmissionStore
 
         if (row.Mode == SubmissionMode.Asynchronous)
         {
-            await QueueCallbacksAsync(database.CallbackDeliveries.Where(delivery => delivery.SubmissionId == row.Submission.Id),
+            var deliveries = database.CallbackDeliveries.Where(delivery => delivery.SubmissionId == row.Submission.Id);
+            if (rejection is not null)
+            {
+                await deliveries.ExecuteUpdateAsync(setters => setters
+                    .SetProperty(d => d.RejectionStatus, rejection.Status)
+                    .SetProperty(d => d.RejectionContentType, rejection.ContentType)
+                    .SetProperty(d => d.RejectionBody, rejection.Body), cancellationToken);
+            }
+            await QueueCallbacksAsync(deliveries,
                 completedAt, cancellationToken);
         }
         caller.ThrowIfCancellationRequested();

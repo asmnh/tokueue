@@ -39,7 +39,9 @@ builder.Services.AddSingleton<DispatchObservations>();
 builder.Services.AddSingleton<DispatchCapacity>();
 builder.Services.AddSingleton<DispatchStatus>();
 builder.Services.AddSingleton(_ => activeStatus ?? throw new InvalidOperationException("Status startup has not completed."));
-builder.Services.AddSingleton<PublicStatus>();
+DashboardAuth.Register(builder);
+builder.Services.AddSingleton<KeySecrets>();
+builder.Services.AddScoped<PublicStatus>();
 builder.Services.AddSingleton<FleetMeasurements>();
 builder.Services.AddHostedService(services => services.GetRequiredService<FleetMeasurements>());
 builder.Services.AddSingleton<Action<StatusSlots>>(services => services.GetRequiredService<FleetMeasurements>().ObserveSlots);
@@ -71,12 +73,22 @@ builder.Services.AddSingleton(services =>
 builder.Services.AddSingleton<IdleModelReconciliation>();
 builder.Services.AddHostedService<FleetObserver>();
 builder.Services.AddSingleton<IAsynchronousRouting, AsynchronousRouting>();
+builder.Services.AddHttpClient<CallValidator>(client =>
+    client.Timeout = TimeSpan.FromMilliseconds(builder.Configuration.GetValue<int>("ApiKeys:ValidatorTimeoutMs")))
+    .RemoveAllLoggers()
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+    {
+        AllowAutoRedirect = false, UseCookies = false, UseProxy = false, ActivityHeadersPropagator = null,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+        RequestHeaderEncodingSelector = (name, _) => name == "X-Tokueue-Model" ? System.Text.Encoding.UTF8 : null
+    });
 builder.Services.AddHostedService<FleetDispatch>();
 builder.Services.AddSingleton<Func<DueCallback, CancellationToken, Task<CallbackSendResult>>>(services =>
 {
     var transport = services.GetRequiredService<CallbackTransport>();
     return (callback, cancellationToken) => transport.SendAsync(
-        callback.Destination, callback.SubmissionId, callback.Id, callback.Body, cancellationToken);
+        callback.Destination, callback.SubmissionId, callback.Id, callback.Body, cancellationToken,
+        callback.RejectionBody, callback.RejectionContentType, callback.RejectionStatus);
 });
 builder.Services.AddHostedService<CallbackDeliveryWorker>();
 builder.Services.AddSingleton<RetentionStore>();
@@ -96,7 +108,7 @@ app.Use((context, next) => HttpTelemetry.TrackAsync(context, next, instanceId, c
 
 app.MapPost("/v1/chat/completions", AdmissionEndpoint.HandleAsync);
 app.MapGet("/v1/models", ModelsEndpoint.ListAsync);
-app.MapPublicStatus();
+app.MapDashboard();
 
 using var telemetry = PilotTelemetry.Start(
     app.Services.GetRequiredService<DispatchObservations>(), app.Services.GetRequiredService<DispatchStatus>(),
