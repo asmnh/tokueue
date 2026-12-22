@@ -47,6 +47,10 @@ public sealed class RuntimeDiscoveryTests(AdmissionPostgres postgres) : IClassFi
         Assert.Equal(["default", "qwen3.8-flash-coder"], await List(client, token));
         router.Registered[Small] = 17;
         var automatic = await Find(client, Small, token);
+        var models = (await client.GetFromJsonAsync<JsonElement>("/v1/models", token)).GetProperty("data");
+        var cold = models.EnumerateArray().Single(item => item.GetProperty("id").GetString() == automatic);
+        Assert.Equal(8192, cold.GetProperty("context_length").GetInt32());
+        Assert.Empty(router.Resident);
         using var first = await Complete(client, automatic, token);
         Assert.Equal(HttpStatusCode.OK, first.StatusCode);
         using var coder = await Complete(client, "qwen3.8-flash-coder", token);
@@ -282,7 +286,7 @@ public sealed class RuntimeDiscoveryTests(AdmissionPostgres postgres) : IClassFi
                         var loaded = Resident.ContainsKey(m.Key);
                         return new
                         {
-                            id = m.Key,
+                            id = m.Key, context_length = 8192,
                             status = new { value = loaded ? "loaded" : "unloaded",
                                 args = new[] { "llama-server", "--offline", "/" + PathMarker }, preset = $"[{m.Key}]\noffline = 1\n" },
                             tokueue = new { kind = "chat", local = true, complete = true, revision = new string(Revision, 64),

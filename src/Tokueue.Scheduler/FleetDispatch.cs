@@ -278,13 +278,9 @@ public sealed class FleetDispatch(
     private async Task RefuseIncompatibleAsync(DispatchWork work, CancellationToken stoppingToken)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(work.Cancellation, stoppingToken);
-        var removed = work.Request.Targets.Count == 0 && RouterDiscovery.IsAutomaticId(work.Row.ModelGroup) &&
-            !observations.Current.Routes!.HasGroup(work.Row.ModelGroup);
-        var code = removed ? "model_removed" : "model_not_eligible";
-        var response = removed
-            ? InferenceResponse.Error(400, code, "The requested model revision is no longer available.", "model")
-            : InferenceResponse.Error(400, code,
-            "The model group has no compatible node and model for this request.", "model");
+        var reason = observations.Current.Refusal(work.Row.ModelGroup, work.Row.RequiredCapabilities,
+            work.Request.Demand, clock.GetUtcNow());
+        var response = InferenceResponse.Error(400, reason.Code, reason.Message, "model");
         if (await RefuseAsync(work.Request.Submission.Id, work.Mode, work.Cancellation, response,
             () =>
             {
@@ -297,7 +293,7 @@ public sealed class FleetDispatch(
             var request = work.Request.Submission;
             logger.LogInformation(
                 "Refused request {RequestId}, submission {SubmissionId} on {RouterInstanceId} for {ModelGroup} as {Reason}",
-                request.RequestId, request.Id, scheduler.InstanceId, work.Row.ModelGroup, code);
+                request.RequestId, request.Id, scheduler.InstanceId, work.Row.ModelGroup, reason.Code);
             work.Waiter?.Complete(response);
         }
     }

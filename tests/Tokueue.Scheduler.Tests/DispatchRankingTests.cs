@@ -11,6 +11,18 @@ public sealed class DispatchRankingTests
     private static readonly DispatchTarget Beta = new("beta", "model", new Uri("http://beta.example"), "model");
 
     [Fact]
+    public void Separate_output_limit_is_inclusive_and_prompt_estimates_are_not_hard_limits()
+    {
+        var observation = new DispatchObservation(ContextTokens: 100) { MaxInputTokens = 55, MaxOutputTokens = 20 };
+        var demand = new InferenceDemand(500, 300, 20);
+        observation.CanRun(demand, Now).Should().BeTrue();
+        observation.ProvesIncompatible(demand, Now).Should().BeFalse();
+        demand = demand with { RequestedCompletionTokens = 21 };
+        observation.CanRun(demand, Now).Should().BeFalse();
+        observation.ProvesIncompatible(demand, Now).Should().BeTrue();
+    }
+
+    [Fact]
     public void Latency_orders_equal_age_requests_and_aging_eventually_beats_a_steady_stream_of_immediate_arrivals()
     {
         var waiting = Enumerable.Range(0, 5)

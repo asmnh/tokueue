@@ -36,6 +36,23 @@ public sealed class DiscoveryTests
     }
 
     [Fact]
+    public void Automatic_alias_uses_fresh_per_slot_limits_and_does_not_fall_back_to_stale_profile_capacity()
+    {
+        var catalog = new FleetCatalog(Config(), Now);
+        var cold = Chat with { ContextTokens = 8192, MaxInputTokens = 6000, MaxOutputTokens = 1024 };
+        var first = catalog.Observe("east", Scan(0, cold), Now);
+        var alias = Assert.Single(first.Routing.Groups.Keys, id => id.StartsWith("auto-"));
+        Assert.Equal(new ModelLimits(8192, 6000, 1024),
+            ModelLimits.ForGroup(first.Routing, alias, first.Observations, Now));
+        var loaded = cold with { Residency = MachineResidency.Loaded, ContextTokens = 4096 };
+        var next = catalog.Observe("east", Scan(1, loaded), Now.AddSeconds(1));
+        Assert.Equal(new ModelLimits(4096, 4096, 1024),
+            ModelLimits.ForGroup(next.Routing, alias, next.Observations, Now.AddSeconds(1)));
+        var failed = catalog.Observe("east", Scan(2) with { CompleteInventory = false }, Now.AddSeconds(2));
+        Assert.Equal(default, ModelLimits.ForGroup(failed.Routing, alias, failed.Observations, Now.AddSeconds(2)));
+    }
+
+    [Fact]
     public void Atomic_catalog_preserves_manual_routes_deduplicates_and_is_stable_across_nodes()
     {
         var catalog = new FleetCatalog(Config(), Now);

@@ -21,6 +21,33 @@ public sealed class LlamaCppStreamingTests
     private const string Done = "data: [DONE]\n\n";
     private const string BackendError = """{"error":{"message":"Backend rejected the request.","type":"invalid_request_error","code":400}}""";
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public async Task Context_overflow_is_recognizable_for_HTTP_and_stream_errors(bool stream, bool sse)
+    {
+        const string overflow = """{"error":{"message":"too long","type":"exceed_context_size_error","code":400}}""";
+        using var http = new HttpClient(new Handler((_, _) => Task.FromResult(sse
+            ? StreamResponse(Frame(overflow))
+            : new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent(overflow) })));
+        var result = stream ? (await Complete(http)).Item1 : await new LlamaCppClient(http).CompleteChatAsync(Request, Cancellation);
+        Error(result, 400, "context_length_exceeded");
+    }
+
+    [Theory]
+    [InlineData("context_length_exceeded", "400")]
+    [InlineData("invalid_request_error", "\"context_length_exceeded\"")]
+    public async Task Overflow_after_output_is_a_client_error_without_a_successful_summary(string type, string code)
+    {
+        var error = $$$"""{"error":{"message":"too long","type":"{{{type}}}","code":{{{code}}}}}""";
+        using var http = WithStream(Frame(Chunk(Content)) + Frame(error));
+        var (result, chunks) = await Complete(http);
+        chunks.Should().ContainSingle();
+        Error(result, 400, "context_length_exceeded");
+        result.Usage.Should().BeNull();
+    }
+
     [Fact]
     public async Task Valid_chunks_arrive_before_the_backend_closes_and_the_result_keeps_only_counts()
     {

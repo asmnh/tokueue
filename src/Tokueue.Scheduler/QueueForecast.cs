@@ -17,7 +17,7 @@ public static class QueueForecast
         var fresh = observations.Where(entry => entry.Value.ObservedAt.HasValue && entry.Value.ValidUntil > now)
             .ToDictionary(entry => entry.Key, entry => entry.Value);
         var eligible = arrival.Targets.Where(target => fresh.TryGetValue(target.Pair, out var item) &&
-            (item.CanDispatch == true || item.CanPrepareWhenFree) && arrival.Demand.FitsContext(item.ContextTokens)).ToArray();
+            (item.CanDispatch == true || item.CanPrepareWhenFree) && item.FitsLimits(arrival.Demand)).ToArray();
         var rigs = eligible.Select(target => target.PhysicalNode).Distinct().Count();
         WaitForecast Unavailable(string reason) => new(now, rigs, null, reason);
         if (rigs == 0)

@@ -205,7 +205,11 @@ public sealed class FleetObserver(
                 IsLoading: ready && report?.Residency == MachineResidency.Loading,
                 CanPrepareWhenFree: canPrepareWhenFree,
                 MachineReady: ready,
-                IsSleeping: ready && report?.Residency == MachineResidency.Sleeping));
+                IsSleeping: ready && report?.Residency == MachineResidency.Sleeping)
+            {
+                MaxInputTokens = report?.MaxInputTokens,
+                MaxOutputTokens = report?.MaxOutputTokens
+            });
         }
     }
 
