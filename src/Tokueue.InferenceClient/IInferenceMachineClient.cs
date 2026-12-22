@@ -30,6 +30,8 @@ public sealed record MachineModel(
     int? ContextTokens = null,
     bool ColdStartAllowed = false)
 {
+    public int? MaxInputTokens { get; init; }
+    public int? MaxOutputTokens { get; init; }
     public ChatProfile? Profile { get; init; }
     public int? MeasuredMiB { get; init; }
     public bool Pinned { get; init; }

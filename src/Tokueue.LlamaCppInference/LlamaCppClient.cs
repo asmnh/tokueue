@@ -118,14 +118,20 @@ public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
             var validEnvelope = statusCode is >= 200 and < 300
                 ? IsCompletion(body.RootElement)
                 : statusCode is >= 400 and < 600 && IsError(body.RootElement);
-            return validEnvelope && HasValidText(body.RootElement, allowNul: false)
-                ? new InferenceResponse(statusCode, json)
-                {
-                    Usage = statusCode < 300 ? ReadCompletionUsage(body.RootElement) : null,
-                    DecodeTokensPerSecond = statusCode < 300 && body.RootElement.GetProperty("choices").GetArrayLength() == 1
-                        ? ReadDecodeRate(body.RootElement) : null
-                }
-                : InvalidBackendResponse();
+            if (!validEnvelope || !HasValidText(body.RootElement, allowNul: false))
+            {
+                return InvalidBackendResponse();
+            }
+            if (statusCode >= 400)
+            {
+                return BackendFailure(body.RootElement.GetProperty("error"), statusCode, json);
+            }
+            return new InferenceResponse(statusCode, json)
+            {
+                Usage = ReadCompletionUsage(body.RootElement),
+                DecodeTokensPerSecond = body.RootElement.GetProperty("choices").GetArrayLength() == 1
+                    ? ReadDecodeRate(body.RootElement) : null
+            };
         }
         catch (Exception error) when (error is JsonException or DecoderFallbackException or InvalidOperationException)
         {
@@ -214,6 +220,12 @@ public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
         ReadString(call, "type") == "function" && ReadString(call, "id") is { Length: > 0 } &&
         call.TryGetProperty("function", out var function) && function.ValueKind == JsonValueKind.Object &&
         ReadString(function, "name") is { Length: > 0 } && ReadString(function, "arguments") is not null;
+
+    private static InferenceResponse BackendFailure(JsonElement error, int status, string json) =>
+        ReadString(error, "type") is "exceed_context_size_error" or "context_length_exceeded" ||
+        ReadString(error, "code") == "context_length_exceeded"
+            ? InferenceResponse.Error(400, "context_length_exceeded", ReadString(error, "message")!, ReadString(error, "param"))
+            : new InferenceResponse(status, json);
 
     private static bool IsError(JsonElement body) =>
         body.ValueKind == JsonValueKind.Object &&

@@ -25,6 +25,45 @@ public sealed class LlamaCppMachineClientTests
         [{"id":0,"is_processing":true,"n_ctx":1024},{"id":1,"is_processing":false,"n_ctx":512}]
         """;
 
+    [Theory]
+    [InlineData("262144", 512)]
+    [InlineData("256", 256)]
+    [InlineData("0", 512)]
+    [InlineData("-1", 512)]
+    [InlineData("2147483648", 512)]
+    [InlineData("\"128\"", 512)]
+    public async Task Inventory_and_parallel_slots_use_the_smallest_positive_per_slot_limit(string value, int expected)
+    {
+        var catalog = $$$"""{"data":[{"id":"alpha","context_length":{{{value}}},"status":{"value":"loaded"}}]}""";
+        using var wire = new Wire(Get("/props", RouterProps), Get("/models", catalog),
+            Get("/slots?model=alpha&autoload=0", MixedSlots));
+
+        var observation = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+
+        observation.Models.Single().ContextTokens.Should().Be(expected);
+        wire.Verify();
+    }
+
+    [Fact]
+    public async Task A_missing_slot_size_does_not_erase_a_smaller_observed_limit()
+    {
+        const string slots = """[{"id":0,"is_processing":false},{"id":1,"n_ctx":256,"is_processing":true}]""";
+        using var wire = new Wire(Get("/props", FixedProps), Get("/models", FixedInventory), Get("/slots", slots));
+        var observation = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+        observation.Models.Single().ContextTokens.Should().Be(256);
+        wire.Verify();
+    }
+
+    [Fact]
+    public async Task Fixed_inventory_bounds_worker_properties_even_with_slots_disabled()
+    {
+        const string catalog = """{"data":[{"id":"alpha","context_length":384}]}""";
+        using var wire = new Wire(Get("/props", FixedProps.Replace("true", "false")), Get("/models", catalog));
+        var observation = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+        observation.Models.Single().ContextTokens.Should().Be(384);
+        wire.Verify();
+    }
+
     [Fact]
     public async Task Observes_one_fixed_model_with_aliases_busy_count_and_conservative_context()
     {
@@ -176,7 +215,8 @@ public sealed class LlamaCppMachineClientTests
         loaded.TotalSlots.Should().Be(1);
         loaded.BusySlots.Should().Be(0);
         loaded.ContextTokens.Should().Be(768);
-        observation.Models.Skip(1).Should().OnlyContain(model =>
+        observation.Models[1].ContextTokens.Should().Be(128000);
+        observation.Models.Skip(2).Should().OnlyContain(model =>
             model.TotalSlots == null && model.BusySlots == null && model.ContextTokens == null);
         wire.Verify();
     }

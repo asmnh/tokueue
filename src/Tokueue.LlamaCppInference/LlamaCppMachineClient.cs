@@ -214,6 +214,12 @@ public sealed partial class LlamaCppMachineClient(
                 return null;
             }
 
+            var model = new MachineModel(id, aliases.AsReadOnly(), MachineResidency.Unknown,
+                ContextTokens: PositiveInt(Property(item, "context_length")))
+            {
+                MaxInputTokens = PositiveInt(Property(item, "max_input_tokens")),
+                MaxOutputTokens = PositiveInt(Property(item, "max_output_tokens"))
+            };
             if (mode == MachineMode.Fixed)
             {
                 var residency = Property(props, "is_sleeping").ValueKind switch
@@ -222,8 +228,11 @@ public sealed partial class LlamaCppMachineClient(
                     JsonValueKind.False => MachineResidency.Loaded,
                     _ => MachineResidency.Unknown
                 };
-                models.Add(new MachineModel(id, aliases.AsReadOnly(), residency, TotalSlotsFrom(props),
-                    ContextTokens: ContextFrom(props)));
+                models.Add(model with
+                {
+                    Residency = residency, TotalSlots = TotalSlotsFrom(props),
+                    ContextTokens = Minimum(model.ContextTokens, ContextFrom(props))
+                });
             }
             else
             {
@@ -231,8 +240,7 @@ public sealed partial class LlamaCppMachineClient(
                 var residency = RouterResidency(status);
                 var coldStartAllowed = residency is MachineResidency.Registered or MachineResidency.Failed &&
                     (allowDownloads || UsesOfflineWorker(status, id));
-                models.Add(Describe(item, status, new MachineModel(id, aliases.AsReadOnly(), residency,
-                    ColdStartAllowed: coldStartAllowed)));
+                models.Add(Describe(item, status, model with { Residency = residency, ColdStartAllowed = coldStartAllowed }));
             }
         }
 
@@ -309,20 +317,18 @@ public sealed partial class LlamaCppMachineClient(
         var slots = await ReadSlotsAsync(baseUrl, query, cancellationToken);
         var reportedTotal = model.TotalSlots;
         var reportedContext = model.ContextTokens;
-        if (mode == MachineMode.Router && (slots.Total is null || slots.Context is null))
+        if (mode == MachineMode.Router && !slots.CompleteContext)
         {
             var childProps = (await GetAsync(baseUrl, "/props", query, cancellationToken)).Body;
             reportedTotal = TotalSlotsFrom(childProps);
-            reportedContext = ContextFrom(childProps);
+            reportedContext = Minimum(reportedContext, ContextFrom(childProps));
         }
 
         return model with
         {
             TotalSlots = reportedTotal ?? slots.Total,
             BusySlots = reportedTotal is null || reportedTotal == slots.Total ? slots.Busy : null,
-            ContextTokens = slots.Context is int slotContext && reportedContext is int configuredContext
-                ? Math.Min(slotContext, configuredContext)
-                : slots.Context ?? reportedContext
+            ContextTokens = Minimum(slots.Context, reportedContext)
         };
     }
 
@@ -330,7 +336,7 @@ public sealed partial class LlamaCppMachineClient(
     {
         var props = (await GetAsync(baseUrl, "/props", ChildQuery(model.Id), cancellationToken)).Body;
         return Property(props, "is_sleeping").ValueKind == JsonValueKind.True
-            ? model with { TotalSlots = TotalSlotsFrom(props), ContextTokens = ContextFrom(props) }
+            ? model with { TotalSlots = TotalSlotsFrom(props), ContextTokens = Minimum(model.ContextTokens, ContextFrom(props)) }
             : model;
     }
 
@@ -345,7 +351,8 @@ public sealed partial class LlamaCppMachineClient(
         var count = slots.GetArrayLength();
         var ids = new HashSet<int>();
         int? busy = 0;
-        int? context = int.MaxValue;
+        int? context = null;
+        var complete = true;
         foreach (var slot in slots.EnumerateArray())
         {
             if (NonnegativeInt(Property(slot, "id")) is not int id || id >= count || !ids.Add(id))
@@ -358,11 +365,11 @@ public sealed partial class LlamaCppMachineClient(
                 JsonValueKind.False => busy,
                 _ => null
             };
-            context = PositiveInt(Property(slot, "n_ctx")) is int tokens && context is int current
-                ? Math.Min(tokens, current)
-                : null;
+            var tokens = PositiveInt(Property(slot, "n_ctx"));
+            complete &= tokens.HasValue;
+            context = Minimum(context, tokens);
         }
-        return new SlotObservation(count, busy, context);
+        return new SlotObservation(count, busy, context, complete);
     }
 
     private static (MachineOperationResult Result, MachineModel? Model) FindManagementTarget(
@@ -469,6 +476,9 @@ public sealed partial class LlamaCppMachineClient(
 
     private static int? TotalSlotsFrom(JsonElement props) => PositiveInt(Property(props, "total_slots"));
 
+    private static int? Minimum(int? left, int? right) =>
+        left is int a && right is int b ? Math.Min(a, b) : left ?? right;
+
     private static int? ContextFrom(JsonElement props) =>
         PositiveInt(Property(Property(props, "default_generation_settings"), "n_ctx"));
 
@@ -498,7 +508,7 @@ public sealed partial class LlamaCppMachineClient(
 
     private sealed record Catalog(MachineObservation Observation, JsonElement Properties);
 
-    private readonly record struct SlotObservation(int? Total, int? Busy, int? Context);
+    private readonly record struct SlotObservation(int? Total, int? Busy, int? Context, bool CompleteContext);
 
     private readonly record struct HttpResult(int Status, JsonElement Body)
     {

@@ -74,6 +74,23 @@ function chooseNode(node) {
         <div>{{ residents.length ? residents.map(model => `${model.model} (${model.state})`).join(' · ') : 'No resident or loading models observed' }}</div>
       </div>
     </div>
+    <template v-if="live?.modelLimits?.length">
+      <div class="subheading">
+        <h3>Model limits</h3>
+        <span>Tokens per request across eligible routes. A dash means unknown.</span>
+      </div>
+      <div class="table-wrap panel inventory" tabindex="0" aria-label="Model limits">
+        <table>
+          <thead><tr><th>Model group</th><th>Total context</th><th>Max input</th><th>Max output</th></tr></thead>
+          <tbody>
+            <tr v-for="item in live.modelLimits" :key="item.modelGroup">
+              <td class="inventory-id">{{ item.modelGroup }}</td><td>{{ count(item.contextLength) }}</td>
+              <td>{{ count(item.maxInputTokens) }}</td><td>{{ count(item.maxOutputTokens) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </template>
     <template v-if="live?.inventory">
       <div class="subheading">
         <h3>Model inventory</h3>

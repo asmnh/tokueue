@@ -32,13 +32,19 @@ public sealed record DispatchObservation(
     bool MachineReady = false,
     bool IsSleeping = false)
 {
+    public int? MaxInputTokens { get; init; }
+    public int? MaxOutputTokens { get; init; }
+
+    public bool FitsLimits(InferenceDemand demand) =>
+        demand.FitsContext(ContextTokens) && !(demand.RequestedCompletionTokens > MaxOutputTokens);
+
     public bool CanRun(InferenceDemand demand, DateTimeOffset now) =>
-        IsFresh(now) && CanDispatch is not false && !FixedModelMismatch && AvailableSlots is not <= 0 && demand.FitsContext(ContextTokens);
+        IsFresh(now) && CanDispatch is not false && !FixedModelMismatch && AvailableSlots is not <= 0 && FitsLimits(demand);
 
     public bool ProvesIncompatible(InferenceDemand demand, DateTimeOffset now) =>
-        IsFresh(now) && (FixedModelMismatch || !demand.FitsContext(ContextTokens));
+        IsFresh(now) && (FixedModelMismatch || !FitsLimits(demand));
 
-    private bool IsFresh(DateTimeOffset now) => ValidUntil is null || ValidUntil > now;
+    public bool IsFresh(DateTimeOffset now) => ValidUntil is null || ValidUntil > now;
 }
 
 public interface IRoutingTable
@@ -61,6 +67,25 @@ public record FleetSnapshot(IReadOnlyDictionary<DispatchPair, DispatchObservatio
 {
     public bool AwaitingDiscovery(string group) => RouterDiscovery.IsAutomaticId(group) &&
         Nodes.Any(node => node.Discovery == "starting");
+
+    // Recheck rejected requests without the token budget to distinguish overflow
+    // from a capability, byte, memory or model mismatch.
+    public (string Code, string Message) Refusal(string group, IReadOnlyList<Capability> required,
+        InferenceDemand demand, DateTimeOffset now)
+    {
+        if (RouterDiscovery.IsAutomaticId(group) && !Routes!.HasGroup(group))
+        {
+            return ("model_removed", "The requested model revision is no longer available.");
+        }
+        var unlimited = demand with { RequestedCompletionTokens = null };
+        if (demand.RequestedCompletionTokens.HasValue &&
+            Routes!.EnumerateTargets(group, required, unlimited).Any(target =>
+                Observations.GetValueOrDefault(target.Pair)?.ProvesIncompatible(unlimited, now) != true))
+        {
+            return ("context_length_exceeded", "The requested completion exceeds the available context or output limit.");
+        }
+        return ("model_not_eligible", "The model group has no compatible node and model for this request.");
+    }
 }
 
 public sealed class DispatchObservations(SynchronousScheduler scheduler)

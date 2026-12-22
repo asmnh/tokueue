@@ -49,6 +49,35 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         return ValueTask.CompletedTask;
     }
 
+    [Theory]
+    [InlineData("unloaded", 8192)]
+    [InlineData("loaded", 2048)]
+    public async Task Model_list_and_dashboard_agree_on_per_request_limits_without_inference(string residency, int expected)
+    {
+        var machine = new FakeMachine(Router: true, Slots: 4, Residency: residency, Advertised: 262144);
+        await using var backend = await FakeBackend.StartAsync(_ => Task.FromResult((200, Completion)), () => machine);
+        await using var api = Start(backend).WithWebHostBuilder(DashboardIdentity.Configure)
+            .WithWebHostBuilder(builder => builder.ConfigureAppConfiguration((_, configuration) =>
+                configuration.AddInMemoryCollection(new Dictionary<string, string?> { ["Routing:Models:local:ContextTokens"] = "8192" })));
+        using var client = api.CreateClient();
+        var observations = api.Services.GetRequiredService<DispatchObservations>();
+        await Observe(() => Task.FromResult(observations.Snapshot.Values.Any(item => item.MachineReady)));
+        client.DefaultRequestHeaders.Authorization = new("Bearer", Key);
+        using var list = JsonDocument.Parse(await client.GetStringAsync("/v1/models", TestCancellation));
+        var alias = list.RootElement.GetProperty("data")[0];
+        alias.GetProperty("context_length").GetInt32().Should().Be(expected);
+        alias.GetProperty("max_input_tokens").GetInt32().Should().Be(Math.Min(expected, 4096));
+        alias.GetProperty("max_output_tokens").GetInt32().Should().Be(1024);
+        client.Login();
+        using var live = JsonDocument.Parse(await client.GetStringAsync("/api/status/v1/live", TestCancellation));
+        var group = live.RootElement.GetProperty("modelLimits")[0];
+        group.GetProperty("contextLength").GetInt32().Should().Be(expected);
+        group.GetProperty("maxInputTokens").GetInt32().Should().Be(Math.Min(expected, 4096));
+        group.GetProperty("maxOutputTokens").GetInt32().Should().Be(1024);
+        live.RootElement.GetProperty("rigs")[0].GetProperty("models")[0].GetProperty("contextLength").GetInt32().Should().Be(expected);
+        backend.CallCount.Should().Be(0);
+    }
+
     [Fact]
     public async Task Immediate_completion_preserves_the_OpenAI_payload_and_is_committed_before_the_HTTP_reply()
     {
@@ -718,7 +747,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         var outcome = await rejected.Content.ReadAsStringAsync(TestCancellation);
         using var json = JsonDocument.Parse(outcome);
         var error = json.RootElement.GetProperty("error");
-        error.GetProperty("code").GetString().Should().Be("model_not_eligible");
+        error.GetProperty("code").GetString().Should().Be(wrongModel ? "model_not_eligible" : "context_length_exceeded");
         error.GetProperty("type").GetString().Should().Be("invalid_request_error");
         error.GetProperty("param").GetString().Should().Be("model");
 
@@ -747,7 +776,8 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
         using var client = api.CreateClient();
         using var rejected = await Complete(client, cancellationToken: TestCancellation);
         rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
-        (await ReadErrorCode(rejected)).Should().Be("model_not_eligible");
+        (await ReadErrorCode(rejected)).Should().Be(option.EndsWith("ContextTokens", StringComparison.Ordinal)
+            ? "context_length_exceeded" : "model_not_eligible");
         (await Scalar<long>("""SELECT COUNT(*) FROM "Submissions" """)).Should().Be(0);
         backend.CallCount.Should().Be(0);
     }
@@ -1870,7 +1900,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
     private sealed record BackendCall(string Body, string Authorization, CancellationToken Aborted, string Query);
     private sealed record FakeMachine(
         bool Online = true, int Slots = 1, int Busy = 0, int Context = 2048, bool Router = false,
-        string Residency = "loaded", string ModelAlias = "backend-model");
+        string Residency = "loaded", string ModelAlias = "backend-model", int? Advertised = null);
 
     private sealed class FakeBackend : IAsyncDisposable
     {
@@ -1904,7 +1934,8 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
             app.MapGet("/models", () =>
             {
                 var node = observe();
-                return Results.Json(new { data = new[] { new { id = node.ModelAlias, status = new { value = node.Residency } } } });
+                return Results.Json(new { data = new[] { new { id = node.ModelAlias, status = new { value = node.Residency },
+                    context_length = node.Advertised, max_input_tokens = 4096, max_output_tokens = 1024 } } });
             });
             app.MapGet("/slots", () =>
             {

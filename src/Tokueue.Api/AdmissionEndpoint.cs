@@ -113,10 +113,10 @@ internal sealed class AdmissionEndpoint
         {
             var targets = routing.EnumerateTargets(input.ModelGroup, input.RequiredCapabilities, demand);
             if (targets.Count == 0 ||
-                DispatchObservations.AllIncompatible(targets, demand, fleet.Observations, dispatch.Clock.GetUtcNow()))
+                DispatchObservations.AllIncompatible(targets, demand, fleet.Observations, now))
             {
-                throw new AdmissionException(
-                    "model_not_eligible", "The model group has no compatible node and model for this request.", "model");
+                var reason = fleet.Refusal(input.ModelGroup, input.RequiredCapabilities, demand, now);
+                throw new AdmissionException(reason.Code, reason.Message, "model");
             }
             waiter = dispatch.Scheduler.Register(submissionId, targets, waiterCancellation, requestBody, demand, input.PromptCacheKey, input.Streaming);
         }

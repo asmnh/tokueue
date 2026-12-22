@@ -108,6 +108,7 @@ internal sealed partial class PublicStatus(
                 models = entries.Select(pair => new
                 {
                     model = ModelLabel(pair.Key.ModelId), state = Residency(pair.Value),
+                    ModelLimits.ForTarget(routing.Models[pair.Key.ModelId], pair.Value, now).ContextLength,
                     availableSlots = pair.Value.MachineReady && state.Fresh ? pair.Value.AvailableSlots : null
                 }).OrderBy(item => item.model)
             };
@@ -120,7 +121,12 @@ internal sealed partial class PublicStatus(
             preparing = preparing.LongLength, running = open.LongLength - preparing.LongLength, oldestQueuedSeconds = Age(now, oldest),
             callbacks = new { backlog = callbacks?.Count ?? 0, oldestPendingSeconds = Age(now, callbacks?.Oldest) },
             sources = routes.GroupBy(item => item.Source).Select(group => new { source = group.Key, count = group.Sum(item => item.Count) }),
-            rigs, routes, modelGroups = routing.Groups.Keys.Select(GroupLabel).Order()
+            rigs, routes, modelGroups = routing.Groups.Keys.Select(GroupLabel).Order(),
+            modelLimits = routing.Groups.Keys.Select(alias =>
+            {
+                var limits = ModelLimits.ForGroup(routing, alias, fleet, now);
+                return new { modelGroup = GroupLabel(alias), limits.ContextLength, limits.MaxInputTokens, limits.MaxOutputTokens };
+            }).OrderBy(item => item.modelGroup)
         });
     }
 

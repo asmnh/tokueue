@@ -416,7 +416,7 @@ public sealed class ResidencyDispatchTests(AdmissionPostgres postgres) : IClassF
 
     [Theory]
     [InlineData(true, HttpStatusCode.BadGateway, "model_preparation_failed")]
-    [InlineData(false, HttpStatusCode.BadRequest, "model_not_eligible")]
+    [InlineData(false, HttpStatusCode.BadRequest, "context_length_exceeded")]
     public async Task A_failed_load_or_insufficient_verified_context_never_starts_inference(
         bool rejectLoad, HttpStatusCode status, string code)
     {

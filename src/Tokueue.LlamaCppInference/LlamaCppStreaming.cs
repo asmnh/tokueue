@@ -86,7 +86,7 @@ public sealed partial class LlamaCppClient
                         }
 
                         var status = TryReadInt64(errorBody, "code", out var code) && code is >= 400 and < 600 ? (int)code : 502;
-                        return new InferenceResponse(status, json);
+                        return BackendFailure(errorBody, status, json);
                     }
 
                     if (choiceCount is null)
