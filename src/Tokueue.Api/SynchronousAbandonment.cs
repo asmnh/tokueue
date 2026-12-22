@@ -2,6 +2,7 @@ using System.Threading.Channels;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Tokueue.Data.Postgres;
+using Tokueue.Scheduler;
 
 namespace Tokueue.Api;
 
@@ -13,16 +14,17 @@ internal sealed class SynchronousAbandonment(
     private const int BatchSize = 256;
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(1);
     private static readonly TimeSpan ShutdownDrain = TimeSpan.FromSeconds(2);
-    private readonly Channel<(Guid Id, DateTimeOffset AbandonedAt)> pending =
-        Channel.CreateUnbounded<(Guid, DateTimeOffset)>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Channel<Disconnect> pending =
+        Channel.CreateUnbounded<Disconnect>(new UnboundedChannelOptions { SingleReader = true });
 
-    public void Enqueue(Guid submissionId) => pending.Writer.TryWrite((submissionId, DateTimeOffset.UtcNow));
+    public void Enqueue(Guid submissionId, DateTimeOffset droppedAt, DispatchTiming? timing) =>
+        pending.Writer.TryWrite(new(submissionId, droppedAt, timing?.Started, timing?.FirstTokenSeconds));
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (await pending.Reader.WaitToReadAsync(stoppingToken))
         {
-            var batch = new List<(Guid Id, DateTimeOffset AbandonedAt)>(BatchSize);
+            var batch = new List<Disconnect>(BatchSize);
             while (batch.Count < BatchSize && pending.Reader.TryRead(out var item))
             {
                 batch.Add(item);
@@ -33,7 +35,7 @@ internal sealed class SynchronousAbandonment(
     }
 
     private async Task ReconcileAsync(
-        List<(Guid Id, DateTimeOffset AbandonedAt)> batch, CancellationToken stoppingToken)
+        List<Disconnect> batch, CancellationToken stoppingToken)
     {
         while (true)
         {

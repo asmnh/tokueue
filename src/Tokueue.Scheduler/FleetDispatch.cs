@@ -460,7 +460,7 @@ public sealed class FleetDispatch(
             ReleaseCapacity(lease);
         }
 
-        status.Finish(submission.Id);
+        status.Finish(submission.Id, measurement);
         var completedAt = clock.GetUtcNow();
         var expected = dispatched ? ExecutionStatus.Dispatching : ExecutionStatus.Queued;
         var completion = await CommitAsync(work, attemptId, expected, response, completedAt, measurement, stoppingToken);
@@ -506,6 +506,7 @@ public sealed class FleetDispatch(
         var dispatchedAt = clock.GetUtcNow();
         using var backend = PilotTelemetry.Inference(submission.RequestId);
         status.Start(submission.Id, dispatchedAt);
+        if (work.Waiter is { } waiter) waiter.Timing = new(dispatchedAt);
         double? firstTokenSeconds = null;
         InferenceResponse response;
         try
@@ -532,6 +533,7 @@ public sealed class FleetDispatch(
                     if (firstTokenSeconds is null && chunk.HasOutput)
                     {
                         firstTokenSeconds = clock.GetElapsedTime(started).TotalSeconds;
+                        work.Waiter.Timing = new(dispatchedAt, firstTokenSeconds);
                         status.FirstToken(submission.Id, firstTokenSeconds.Value);
                         logger.LogInformation(
                             "First output for dispatch {DispatchAttemptId}, request {RequestId}, submission {SubmissionId} on {RouterInstanceId} " +

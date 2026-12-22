@@ -6,7 +6,8 @@ namespace Tokueue.Scheduler;
 
 public sealed record ActiveDispatch(
     Guid Id, DispatchTarget Target, string ModelGroup, SubmissionMode Mode, LatencyClass LatencyClass, InferenceDemand Demand,
-    DateTimeOffset AcceptedAt, DateTimeOffset AssignedAt, DateTimeOffset? DispatchedAt = null, double? FirstTokenSeconds = null);
+    DateTimeOffset AcceptedAt, DateTimeOffset AssignedAt, DateTimeOffset? DispatchedAt = null, double? FirstTokenSeconds = null,
+    StatusExecutionResult? Result = null);
 
 public sealed record ForecastWork(
     DispatchRequest Request, DateTimeOffset EligibleAt, IReadOnlyDictionary<DispatchPair, DateTimeOffset>? DeferredUntil = null);
@@ -15,10 +16,16 @@ public sealed record SchedulerStatus(
     DateTimeOffset ObservedAt, ForecastWork[] Queue, bool Truncated, CacheAffinity Affinity,
     IReadOnlyDictionary<string, long>? ResidencyGenerations = null);
 
-public sealed class DispatchStatus
+public sealed class DispatchStatus(int historySize = 50)
 {
     internal const int ForecastQueueLimit = 256;
     private readonly ConcurrentDictionary<Guid, ActiveDispatch> active = new();
+    private readonly List<ActiveDispatch> recent = [];
+    public ActiveDispatch[] Recent
+    {
+        get { lock (recent) return recent.ToArray(); }
+    }
+
     private SchedulerStatus? latest;
 
     public SchedulerStatus? Latest => Volatile.Read(ref latest);
@@ -36,7 +43,14 @@ public sealed class DispatchStatus
     {
         if (active.TryGetValue(id, out var item))
         {
-            active.TryUpdate(id, item with { DispatchedAt = now }, item);
+            var started = item with { DispatchedAt = now };
+            lock (recent)
+            {
+                active[id] = started;
+                recent.RemoveAll(job => job.Id == id);
+                recent.Insert(0, started);
+                if (recent.Count > historySize) recent.RemoveAt(historySize);
+            }
         }
     }
 
@@ -44,9 +58,23 @@ public sealed class DispatchStatus
     {
         if (active.TryGetValue(id, out var item))
         {
-            active.TryUpdate(id, item with { FirstTokenSeconds = seconds }, item);
+            var updated = item with { FirstTokenSeconds = seconds };
+            if (active.TryUpdate(id, updated, item)) UpdateRecent(updated);
         }
     }
 
-    internal void Finish(Guid id) => active.TryRemove(id, out _);
+    internal void Finish(Guid id, StatusExecutionResult? result = null)
+    {
+        if (active.TryRemove(id, out var item) && result is not null)
+            UpdateRecent(item with { Result = result });
+    }
+
+    private void UpdateRecent(ActiveDispatch item)
+    {
+        lock (recent)
+        {
+            var index = recent.FindIndex(job => job.Id == item.Id);
+            if (index >= 0) recent[index] = item;
+        }
+    }
 }

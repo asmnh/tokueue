@@ -363,6 +363,10 @@ public sealed partial class DispatchTests
                 SELECT COUNT(*) FROM "Submissions"
                 WHERE "SourceSystem" = 'broken-sse' AND "Status" = 'Abandoned' AND "CompletedAt" IS NOT NULL AND "Outcome" IS NULL
                 """, 1);
+            await Observe("""
+                SELECT COUNT(*) FROM "StatusAdmissions" WHERE "Outcome" = 'Abandoned'
+                AND "FirstTokenSeconds" >= 0 AND "DispatchedAt" <= "CompletedAt" AND "InputBytes" > 0
+                """, 1);
             using var next = await Complete(client, cancellationToken: deadline.Token);
             next.StatusCode.Should().Be(HttpStatusCode.OK);
         }

@@ -37,7 +37,7 @@ builder.Services.AddHostedService(services => services.GetRequiredService<Synchr
 builder.Services.AddSingleton(new SynchronousScheduler(instanceId));
 builder.Services.AddSingleton<DispatchObservations>();
 builder.Services.AddSingleton<DispatchCapacity>();
-builder.Services.AddSingleton<DispatchStatus>();
+builder.Services.AddSingleton(services => new DispatchStatus(services.GetRequiredService<StatusSettings>().RequestHistorySize));
 builder.Services.AddSingleton(_ => activeStatus ?? throw new InvalidOperationException("Status startup has not completed."));
 DashboardAuth.Register(builder);
 builder.Services.AddSingleton<KeySecrets>();

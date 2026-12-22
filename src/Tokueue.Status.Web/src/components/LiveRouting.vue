@@ -142,29 +142,33 @@ function chooseNode(node) {
       </div>
     </template>
     <div class="subheading">
-      <h3>Active requests</h3>
+      <h3>Requests</h3>
+      <div class="controls request-options">
+        <label><input type="checkbox" :checked="routes.queued" @change="status.selectRoute({ queued: $event.target.checked })"> Include queued</label>
+        <label><input type="checkbox" :checked="routes.past" @change="status.selectRoute({ past: $event.target.checked })"> Include past</label>
+      </div>
       <span id="request-count">
         <template v-if="status.running.error && status.running.data">Last request list · refresh unavailable</template>
         <template v-else-if="status.running.data">{{ count(requests.length) }}{{ status.running.data.truncated ? '+ requests' : requests.length === 1 ? ' request' : ' requests' }}</template>
       </span>
     </div>
-    <div class="table-wrap panel" tabindex="0" aria-label="Active requests table">
+    <div class="table-wrap panel" tabindex="0" aria-label="Requests table">
       <table class="requests">
         <thead><tr>
           <th>Source</th><th>Latency</th><th>Mode</th><th>Requested group</th><th>Rig</th><th>Model</th><th>Phase</th>
-          <th>Queue wait</th><th>Execution</th><th>Input est.</th><th>Output limit</th><th>First token</th><th>Generated</th><th>Live tok/s</th>
+          <th>Total</th><th>Queue wait</th><th>Execution</th><th>Input bytes</th><th>Input est.</th><th>Output limit</th><th>First token</th><th>Generated</th><th>Decode tok/s</th>
         </tr></thead>
         <tbody id="requests">
           <tr v-for="(item, index) in requests" :key="index">
             <td>{{ item.source }}</td><td>{{ item.latencyClass }}</td><td>{{ item.mode }}</td><td>{{ item.modelGroup }}</td>
-            <td>{{ item.rig }}</td><td>{{ item.model }}</td><td><span :class="['phase', item.phase]">{{ item.phase }}</span></td>
-            <td>{{ elapsed(item.queueWaitSeconds) }}</td><td>{{ elapsed(item.executionSeconds) }}</td><td>{{ count(item.estimatedInputTokens) }}</td>
+            <td>{{ item.rig ?? '—' }}</td><td>{{ item.model ?? '—' }}</td><td><span :class="['phase', item.phase]">{{ item.phase }}</span></td>
+            <td>{{ elapsed(item.totalSeconds) }}</td><td>{{ elapsed(item.queueWaitSeconds) }}</td><td>{{ elapsed(item.executionSeconds) }}</td><td>{{ count(item.inputBytes) }}</td><td>{{ count(item.estimatedInputTokens) }}</td>
             <td>{{ count(item.requestedOutputLimit) }}</td><td>{{ elapsed(item.firstTokenSeconds) }}</td>
             <td>{{ count(item.generatedTokens) }}</td><td>{{ count(item.outputTokensPerSecond) }}</td>
           </tr>
           <tr v-if="!requests.length">
-            <td class="empty" colspan="14">
-              {{ status.running.error && !status.running.data ? 'Request list unavailable.' : status.running.data ? 'No active requests match this selection.' : 'Waiting for active requests' }}
+            <td class="empty" colspan="16">
+              {{ status.running.error && !status.running.data ? 'Request list unavailable.' : status.running.data ? 'No requests match this selection.' : 'Waiting for requests' }}
             </td>
           </tr>
         </tbody>

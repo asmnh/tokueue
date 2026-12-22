@@ -17,6 +17,8 @@ public sealed record DispatchTarget(string NodeId, string ModelId, Uri BaseUrl, 
         address.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
 }
 
+public sealed record DispatchTiming(DateTimeOffset Started, double? FirstTokenSeconds = null);
+
 public sealed class SynchronousWaiter(
     CancellationToken cancellation, IReadOnlyList<DispatchTarget> targets, InferenceDemand demand, string requestBody, string? promptCacheKey, bool streaming)
 {
@@ -29,6 +31,8 @@ public sealed class SynchronousWaiter(
         })
         : null;
     private int committed;
+    private volatile DispatchTiming? timing;
+    public DispatchTiming? Timing { get => timing; internal set => timing = value; }
 
     public CancellationToken Cancellation { get; } = cancellation;
     public IReadOnlyList<DispatchTarget> Targets { get; } = targets;

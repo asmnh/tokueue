@@ -139,7 +139,7 @@ internal sealed class AdmissionEndpoint
             {
                 dispatch.Scheduler.Unregister(submissionId);
                 // The connection can fail after PostgreSQL commits but before the API receives the acknowledgment.
-                dispatch.Abandonment.Enqueue(submissionId);
+                dispatch.Abandonment.Enqueue(submissionId, dispatch.Clock.GetUtcNow(), waiter.Timing);
             }
             throw;
         }
@@ -203,8 +203,10 @@ internal sealed class AdmissionEndpoint
             if (!completed)
             {
                 // Transport write failures can surface before RequestAborted and the producer may be blocked.
+                var droppedAt = dispatch.Clock.GetUtcNow();
+                var timing = waiter.Timing;
                 await waiting.CancelAsync();
-                dispatch.Abandonment.Enqueue(submissionId);
+                dispatch.Abandonment.Enqueue(submissionId, droppedAt, timing);
             }
             dispatch.Scheduler.Unregister(submissionId);
         }

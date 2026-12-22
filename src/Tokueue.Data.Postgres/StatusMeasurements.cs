@@ -9,6 +9,11 @@ public sealed class StatusAdmission
     public DateTimeOffset AcceptedAt { get; init; }
     public required string Source { get; init; }
     public ExecutionStatus Outcome { get; init; }
+    public DateTimeOffset? CompletedAt { get; init; }
+    public int? InputBytes { get; init; }
+    public DateTimeOffset? DispatchedAt { get; init; }
+    public double? FirstTokenSeconds { get; init; }
+    public bool? DroppedInQueue { get; init; }
 }
 
 public sealed class StatusExecution

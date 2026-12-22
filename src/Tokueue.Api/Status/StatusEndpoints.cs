@@ -73,10 +73,10 @@ internal static class StatusEndpoints
             return access.Admin || access.Keys.Length != 0 ? next(context) : ValueTask.FromResult<object?>(Results.Forbid());
         });
         api.MapGet("/live", (PublicStatus status, CancellationToken token) => status.LiveAsync(token));
-        api.MapGet("/running", (PublicStatus status, string? source, string? rig, string? model, int? limit, CancellationToken token) =>
+        api.MapGet("/running", (PublicStatus status, string? source, string? rig, string? model, int? limit, bool? queued, bool? past, CancellationToken token) =>
             limit is < 1 or > 200 || new[] { source, rig, model }.Any(value => value?.Length > 80)
                 ? Task.FromResult(Results.BadRequest(new { error = "invalid_filter" }))
-                : status.RunningAsync(source, rig, model, limit ?? 100, token));
+                : status.RunningAsync(source, rig, model, limit, queued == true, past == true, token));
         api.MapGet("/queue", (PublicStatus status, string? modelGroup, string? mode, CancellationToken token) =>
         {
             SubmissionMode? filter = mode?.ToLowerInvariant() switch

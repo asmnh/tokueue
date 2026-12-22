@@ -18,6 +18,41 @@ namespace Tokueue.IntegrationTests;
 public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixture<AdmissionPostgres>
 {
     [Fact]
+    public async Task Processed_disconnect_has_frozen_timings_and_history_size_follows_host_settings()
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(25));
+        var token = limit.Token;
+        var backend = new FleetBackend();
+        await using var api = CreateFleetApi(await postgres.CreateDatabaseAsync(token), backend)
+            .WithWebHostBuilder(builder => builder.UseSetting("Status:RequestHistorySize", "1"));
+        using var client = api.CreateClient();
+        client.Login();
+        using var disconnect = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var first = Submit(client, "first", "default", disconnect.Token);
+        await backend.EastStarted.Task.WaitAsync(token);
+        await disconnect.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        using var past = await Observe(client, "running?past=true", data =>
+            data.GetProperty("requests").EnumerateArray().Any(row => row.GetProperty("phase").GetString() == "abandoned"), token);
+        var job = Assert.Single(past.RootElement.GetProperty("requests").EnumerateArray());
+        var total = job.GetProperty("totalSeconds").GetDouble();
+        Assert.Equal(total, job.GetProperty("queueWaitSeconds").GetDouble() + job.GetProperty("executionSeconds").GetDouble(), tolerance: 0.000002);
+        using var history = await Observe(client, "history", data => data.GetProperty("totals").GetProperty("abandoned").GetInt32() == 1, token);
+        var drops = history.RootElement.GetProperty("totals").GetProperty("drops");
+        Assert.Equal(total, drops.GetProperty("totalSeconds").GetDouble(), tolerance: 0.000002);
+        Assert.Equal(job.GetProperty("executionSeconds").GetDouble(), drops.GetProperty("executionSeconds").GetDouble(), tolerance: 0.000002);
+        Assert.Equal(0, drops.GetProperty("firstTokenSamples").GetInt32());
+        backend.ReleaseInference.TrySetResult();
+        using var next = await Submit(client, "second", "default", token);
+        next.EnsureSuccessStatusCode();
+        using var latest = JsonDocument.Parse(await client.GetStringAsync("/api/status/v1/running?past=true", token));
+        var success = Assert.Single(latest.RootElement.GetProperty("requests").EnumerateArray());
+        Assert.Equal("second", success.GetProperty("source").GetString());
+        Assert.Equal(24, success.GetProperty("generatedTokens").GetInt32());
+    }
+
+    [Fact]
     public async Task Routes_keep_sources_and_rig_model_destinations_joined_from_queue_through_completion()
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -49,6 +84,12 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
             AssertRoute(routes, "alpha", "cold", "cold", "preparing");
             AssertRoute(routes, "beta", null, null, "queued");
 
+            using var queued = JsonDocument.Parse(await client.GetStringAsync("/api/status/v1/running?queued=true", token));
+            var jobs = queued.RootElement.GetProperty("requests").EnumerateArray().ToArray();
+            Assert.Equal(4, jobs.Length);
+            var pending = Assert.Single(jobs, job => job.GetProperty("phase").GetString() == "queued");
+            Assert.True(pending.GetProperty("inputBytes").GetInt32() > 0);
+            Assert.Equal(JsonValueKind.Null, pending.GetProperty("executionSeconds").ValueKind);
             using var alpha = JsonDocument.Parse(await client.GetStringAsync("/api/status/v1/running?source=alpha", token));
             Assert.Equal(2, alpha.RootElement.GetProperty("requests").GetArrayLength());
             using var beta = JsonDocument.Parse(await client.GetStringAsync("/api/status/v1/running?source=beta&rig=west&model=local", token));
@@ -93,6 +134,10 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
         Assert.Equal(3, history.Count(item => item.Outcome == ExecutionStatus.Succeeded));
         Assert.Single(history, item => item.Outcome == ExecutionStatus.Abandoned);
         Assert.Equal(3, await database.StatusExecutions.CountAsync(token));
+        using var past = JsonDocument.Parse(await client.GetStringAsync("/api/status/v1/running?past=true", token));
+        var finished = past.RootElement.GetProperty("requests").EnumerateArray().ToArray();
+        Assert.Equal(3, finished.Length);
+        Assert.All(finished, job => Assert.Equal("succeeded", job.GetProperty("phase").GetString()));
         var retention = api.Services.GetRequiredService<RetentionStore>();
         var cutoff = DateTimeOffset.UtcNow;
         Assert.Equal(4, await retention.PurgeBatchAsync(cutoff, cutoff, 10, token));
@@ -109,6 +154,12 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
         Assert.Equal(4, totals.GetProperty("volume").GetInt64());
         Assert.Equal(3, totals.GetProperty("succeeded").GetInt64());
         Assert.Equal(1, totals.GetProperty("abandoned").GetInt64());
+        var drops = totals.GetProperty("drops");
+        Assert.True(drops.GetProperty("inputBytes").GetDouble() > 0);
+        Assert.Equal(drops.GetProperty("totalSeconds").GetDouble(), drops.GetProperty("queueSeconds").GetDouble());
+        Assert.Equal(JsonValueKind.Null, drops.GetProperty("firstTokenSeconds").ValueKind);
+        using var empty = JsonDocument.Parse(await restartedClient.GetStringAsync("/api/status/v1/running?past=true", token));
+        Assert.Empty(empty.RootElement.GetProperty("requests").EnumerateArray());
     }
 
     [Fact]
