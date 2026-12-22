@@ -34,8 +34,7 @@ public static class QueueForecast
             return Unavailable("forecast_limit");
         }
 
-        // Every allocation and release below is on a private copy. Observed slots and local
-        // reservations remain separate, as in DispatchCapacity.
+        // Only the private copy and projected observations change during simulation.
         var simulated = capacity.Snapshot();
         var leased = simulated.ForecastLeases.ToDictionary(lease => lease.SubmissionId);
         var pending = scheduler.Queue.Where(item => !leased.ContainsKey(item.Request.Submission.Id)).ToList();
@@ -99,6 +98,10 @@ public static class QueueForecast
             var resources = fresh[routes[0].Pair].Resources;
             foreach (var model in resources?.Models.Where(model => model.Occupied && model.ConsumesSlots && model.BusySlots != 0) ?? [])
             {
+                // Matches finish with their lease. Only excess observations need a separate timer.
+                var matching = leased.Values.Count(lease => lease.Executing && lease.Node == routes[0].PhysicalNode &&
+                    lease.Model == model.Id);
+                if (model.BusySlots <= matching) continue;
                 var samples = routes.Where(target => (fresh[target.Pair].CanonicalModel ?? target.BackendModel) == model.Id)
                     .Select(target => timing.GetValueOrDefault(target.Pair)?.ExecutionSeconds).Max();
                 At(model.BusySlots.HasValue ? samples : null, now, () =>
@@ -119,7 +122,16 @@ public static class QueueForecast
             var sample = timing.GetValueOrDefault(item.Target.Pair);
             if (item.DispatchedAt is { } dispatched)
             {
-                At(Remaining(sample?.ExecutionSeconds, now, dispatched), now, lease.Dispose);
+                At(Remaining(sample?.ExecutionSeconds, now, dispatched), now, () =>
+                {
+                    lease.Dispose();
+                    if (lease.Executing && nodes.TryGetValue(lease.Node, out var routes))
+                    {
+                        UpdateNode(routes, fresh, model => model.Id == lease.Model && model.BusySlots > 0
+                            ? model with { BusySlots = model.BusySlots - 1, Reclaimable = model.BusySlots == 1 }
+                            : model);
+                    }
+                });
                 continue;
             }
             var load = Prepare(item.Target, now, Remaining(sample?.LoadSeconds, now, item.AssignedAt));

@@ -43,8 +43,7 @@ public sealed class DispatchCapacity
                 {
                     current = [];
                 }
-                if (evicting.Contains((lease.Node, lease.Model)) ||
-                    !HasSlot(lease, current, observation) || !HasMemory(lease, current, observation?.Resources))
+                if (Admission(lease.Node, lease.Model, current, observation?.Resources).Free == 0)
                 {
                     continue;
                 }
@@ -140,34 +139,90 @@ public sealed class DispatchCapacity
         }
     }
 
-    private static bool HasSlot(
-        Lease candidate, IEnumerable<Lease> others, DispatchObservation? observation,
-        int? verifiedTotalSlots = null, int? verifiedBusySlots = null)
+    public (int? Free, string? Reason) Inspect(DispatchTarget target, DispatchObservation? observation, DateTimeOffset now)
     {
-        var resources = observation?.Resources;
-        var leases = others.ToArray();
-        var report = resources?.Models.FirstOrDefault(model => model.Id == candidate.Model);
-        var nodeLimit = resources?.MaxSlots ?? 1;
-        var modelLimit = Math.Min(verifiedTotalSlots ?? nodeLimit, report?.TotalSlots ?? nodeLimit);
-
-        // llama.cpp reports counts without identifying which requests own the slots.
-        // Keep local reservations separate from those counts and count each observed model once.
-        var observedBusy = resources?.Models.Sum(model => (long)(model.BusySlots ?? 0)) ?? 0;
-        var sampledModelBusy = report?.BusySlots ?? 0;
-        var modelBusy = Math.Max(verifiedBusySlots ?? 0, sampledModelBusy);
-        var nodeBusy = observedBusy - sampledModelBusy + modelBusy;
-        return leases.Length + nodeBusy < nodeLimit &&
-            leases.Count(lease => lease.Model == candidate.Model) + modelBusy < modelLimit;
+        if (observation is null || !observation.IsFresh(now)) return (null, "stale_observations");
+        if (!observation.MachineReady) return (0, "rig_unavailable");
+        if (observation.FixedModelMismatch) return (0, "model_unavailable");
+        var (node, model) = target.PhysicalModel(observation.CanonicalModel);
+        lock (gate)
+        {
+            var slots = Admission(node, model, byNode.GetValueOrDefault(node) ?? [], observation.Resources);
+            if (slots.Free == 0) return slots;
+            if (observation.CanDispatch == false)
+                return (0, observation.IsResident == true || observation.IsSleeping ? "memory_limit" : "model_unavailable");
+            if (observation.AvailableSlots is <= 0) return (0, "model_full");
+            return slots;
+        }
     }
 
-    private static bool HasMemory(Lease candidate, IEnumerable<Lease> others, NodeCapacity? resources)
+    public string[] WaitReasons(ForecastWork work, IReadOnlyDictionary<DispatchPair, DispatchObservation> observations,
+        DateTimeOffset now)
+    {
+        if (work.EligibleAt > now) return ["retry_pending"];
+        var reasons = new HashSet<string>();
+        foreach (var target in work.Request.Targets)
+        {
+            var observation = observations.GetValueOrDefault(target.Pair);
+            if (work.DeferredUntil?.GetValueOrDefault(target.Pair) > now)
+                reasons.Add("retry_pending");
+            else if (observation?.IsFresh(now) == true && !observation.FitsLimits(work.Request.Demand))
+                reasons.Add("context_limit");
+            else if (Inspect(target, observation, now).Reason is { } reason)
+                reasons.Add(reason);
+            else
+                return ["awaiting_dispatch"];
+        }
+        return reasons.ToArray();
+    }
+
+    private (int Free, string? Reason) Admission(string node, string model, List<Lease> leases, NodeCapacity? resources)
+    {
+        if (evicting.Contains((node, model))) return (0, "evicting");
+        var slots = Slots(model, leases, resources);
+        return slots.Free > 0 && !HasMemory(model, leases, resources) ? (0, "memory_limit") : slots;
+    }
+
+    private static (int Free, string? Reason) Slots(string model, IReadOnlyList<Lease> leases,
+        NodeCapacity? resources, int? verifiedTotalSlots = null, int? verifiedBusySlots = null)
+    {
+        var nodeLimit = resources?.MaxSlots ?? 1;
+        var modelLimit = verifiedTotalSlots ?? nodeLimit;
+        var modelBusy = verifiedBusySlots ?? 0;
+        long nodeUsed = leases.Count;
+
+        // Tokueue owns the backend. Only executing leases on the same canonical model
+        // overlap a probe. Preparing leases and any excess observed work still count.
+        foreach (var report in resources?.Models ?? [])
+        {
+            if (report.Id == model)
+            {
+                modelLimit = Math.Min(modelLimit, report.TotalSlots ?? nodeLimit);
+                modelBusy = Math.Max(modelBusy, report.BusySlots ?? 0);
+            }
+            else if (report.BusySlots is > 0)
+            {
+                nodeUsed += Math.Max(0, report.BusySlots.Value -
+                    leases.Count(lease => lease.Executing && lease.Model == report.Id));
+            }
+        }
+
+        var excess = Math.Max(0, modelBusy - leases.Count(lease => lease.Executing && lease.Model == model));
+        var nodeFree = nodeLimit - nodeUsed - excess;
+        var modelFree = modelLimit - (long)leases.Count(lease => lease.Model == model) - excess;
+        if (nodeFree <= 0) return (0, "rig_full");
+        if (modelFree <= 0) return (0, "model_full");
+        return ((int)Math.Min(nodeFree, modelFree), null);
+    }
+
+    private static bool HasMemory(string modelId, IEnumerable<Lease> others, NodeCapacity? resources)
     {
         if (resources is null)
         {
             return true;
         }
 
-        var reserved = others.Select(lease => lease.Model).Append(candidate.Model).ToHashSet(StringComparer.Ordinal);
+        var reserved = others.Select(lease => lease.Model).Append(modelId).ToHashSet(StringComparer.Ordinal);
         var occupied = resources.Models.Where(model => model.Occupied).ToArray();
         var protectedCount = occupied.Count(model => !model.Reclaimable || reserved.Contains(model.Id));
         var pending = reserved.Where(id => !occupied.Any(model => model.Id == id)).ToArray();
@@ -235,7 +290,7 @@ public sealed class DispatchCapacity
                 var index = leases.IndexOf(this);
                 var competing = leases.Where((lease, position) =>
                     position < index || (position > index && lease.Executing)).ToArray();
-                return HasSlot(this, competing, observation) && HasMemory(this, competing, observation?.Resources);
+                return Slots(Model, competing, observation?.Resources).Free > 0 && HasMemory(Model, competing, observation?.Resources);
             }
         }
 
@@ -245,8 +300,8 @@ public sealed class DispatchCapacity
             lock (owner.gate)
             {
                 if (released || Executing || !Matches(observation) ||
-                    !HasSlot(this, owner.byNode[Node].Where(lease => lease.Executing), observation,
-                        verifiedTotalSlots, verifiedBusySlots))
+                    Slots(Model, owner.byNode[Node].Where(lease => lease.Executing).ToArray(), observation?.Resources,
+                        verifiedTotalSlots, verifiedBusySlots).Free == 0)
                 {
                     return false;
                 }

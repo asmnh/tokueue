@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useStatusStore } from '../stores/status.js'
 import { count, elapsed } from '../format.js'
-import { modelKey, sourceLabels, inventoryRows } from '../routing.js'
+import { modelKey, sourceLabels, inventoryRows, dispatchRows } from '../routing.js'
 import RoutingMap from './RoutingMap.vue'
 
 const status = useStatusStore()
@@ -17,6 +17,7 @@ const modelOptions = computed(() => (live.value?.rigs ?? [])
     value: modelKey(item.rig, model.model),
     label: item.rig + ' / ' + model.model,
   }))))
+const capacity = computed(() => dispatchRows(live.value?.rigs, routes.value))
 const inventory = computed(() => inventoryRows(live.value?.inventory, routes.value.rig))
 const requests = computed(() => status.running.data?.requests ?? [])
 const filtered = computed(() => routes.value.source || routes.value.rig || routes.value.model)
@@ -74,6 +75,28 @@ function chooseNode(node) {
         <div>{{ residents.length ? residents.map(model => `${model.model} (${model.state})`).join(' · ') : 'No resident or loading models observed' }}</div>
       </div>
     </div>
+    <template v-if="capacity.length">
+      <div class="subheading">
+        <h3>Dispatch capacity</h3>
+        <span>Models share rig slots. Busy slots and reservations can overlap.</span>
+      </div>
+      <div class="table-wrap panel inventory" tabindex="0" aria-label="Dispatch capacity">
+        <table>
+          <thead><tr>
+            <th>Rig</th><th>Model</th><th>Can accept</th><th>Dispatch status</th>
+            <th>Rig busy / total</th><th>Visible reservations</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="row in capacity" :key="modelKey(row.rig, row.model)">
+              <td>{{ row.rig }}</td><td class="inventory-id">{{ row.model }}</td>
+              <td><strong>{{ count(row.dispatchableSlots) }}</strong></td><td>{{ row.reason }}</td>
+              <td>{{ count(row.slots.busy) }} / {{ count(row.slots.capacity) }}</td>
+              <td>{{ count(row.slots.reserved) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </template>
     <template v-if="live?.modelLimits?.length">
       <div class="subheading">
         <h3>Model limits</h3>
