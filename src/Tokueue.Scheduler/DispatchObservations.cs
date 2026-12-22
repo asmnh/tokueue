@@ -59,6 +59,7 @@ public sealed record InventoryEntry(string? Model, string? Backend, string Origi
 public sealed record NodeReport(string NodeId, DateTimeOffset ObservedAt, DateTimeOffset ValidUntil, bool Ready,
     int Resident, int Loading, DateTimeOffset? LastSuccess, string? Discovery, IReadOnlyList<InventoryEntry> Inventory)
 {
+    public IReadOnlyList<string> Aliases { get; init; } = [];
     public string? Issue { get; init; }
 }
 

@@ -45,6 +45,16 @@ public sealed class LlamaCppMachineClientTests
     }
 
     [Fact]
+    public async Task Partial_slot_context_without_a_fallback_stays_unknown()
+    {
+        const string slots = """[{"id":0,"is_processing":false},{"id":1,"n_ctx":256,"is_processing":true}]""";
+        using var wire = new Wire(Get("/props", FixedProps.Replace("1024", "0")), Get("/models", FixedInventory), Get("/slots", slots));
+        var observation = await wire.Client.ObserveAsync(BaseUrl, Cancellation);
+        observation.Models.Single().ContextTokens.Should().BeNull();
+        wire.Verify();
+    }
+
+    [Fact]
     public async Task A_missing_slot_size_does_not_erase_a_smaller_observed_limit()
     {
         const string slots = """[{"id":0,"is_processing":false},{"id":1,"n_ctx":256,"is_processing":true}]""";

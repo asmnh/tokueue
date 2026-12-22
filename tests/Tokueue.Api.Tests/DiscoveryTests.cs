@@ -36,6 +36,33 @@ public sealed class DiscoveryTests
     }
 
     [Fact]
+    public void First_incomplete_scan_cannot_confirm_removal_even_after_expiry()
+    {
+        var config = Config();
+        var id = new FleetCatalog(config, Now).Observe("east", Scan(0, Chat), Now)
+            .Routing.Groups.Keys.Single(x => x.StartsWith("auto-"));
+        var catalog = new FleetCatalog(config, Now);
+        catalog.Observe("west", Scan(0), Now);
+        var failed = catalog.Observe("east", Scan(90) with { Availability = MachineAvailability.Unavailable }, Now.AddSeconds(90));
+        Assert.True(failed.AwaitingDiscovery(id));
+        var partial = catalog.Observe("east", Scan(91) with { CompleteInventory = false }, Now.AddSeconds(91));
+        Assert.True(partial.AwaitingDiscovery(id));
+        Assert.False(catalog.Observe("east", Scan(92), Now.AddSeconds(92)).AwaitingDiscovery(id));
+    }
+
+    [Fact]
+    public void Physical_inventory_reports_aliases_before_and_after_a_scan()
+    {
+        var config = Config();
+        var catalog = new FleetCatalog(config with { Nodes = config.Nodes.ToDictionary(pair => pair.Key, _ => config.Nodes["east"]) }, Now);
+        foreach (var frame in new[] { catalog.Current, catalog.Observe("east", Scan(1, Chat), Now.AddSeconds(1)) })
+        {
+            var node = Assert.Single(frame.Nodes);
+            Assert.Equal(new[] { "east", "west" }, node.Aliases);
+        }
+    }
+
+    [Fact]
     public void Automatic_alias_uses_fresh_per_slot_limits_and_does_not_fall_back_to_stale_profile_capacity()
     {
         var catalog = new FleetCatalog(Config(), Now);
