@@ -44,6 +44,7 @@ internal sealed class AdmissionEndpoint
     private static async Task<(Guid Id, SynchronousWaiter? Waiter)> AdmitAsync(
         HttpContext context, DispatchContext dispatch, CancellationToken waiterCancellation)
     {
+        using var admission = PilotTelemetry.Admit();
         var started = dispatch.Clock.GetTimestamp();
         var requestAborted = context.RequestAborted;
         var verifier = ApiKeyAuthentication.RequireVerifier(context.Request.Headers);

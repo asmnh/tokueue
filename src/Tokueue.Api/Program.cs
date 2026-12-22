@@ -98,6 +98,9 @@ app.MapPost("/v1/chat/completions", AdmissionEndpoint.HandleAsync);
 app.MapGet("/v1/models", ModelsEndpoint.ListAsync);
 app.MapPublicStatus();
 
+using var telemetry = PilotTelemetry.Start(
+    app.Services.GetRequiredService<DispatchObservations>(), app.Services.GetRequiredService<DispatchStatus>(),
+    app.Configuration["Telemetry:Endpoint"]);
 await app.RunAsync();
 
 public partial class Program;
