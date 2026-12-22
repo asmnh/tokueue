@@ -59,7 +59,9 @@ internal sealed class AdmissionEndpoint
         }
 
         var (input, requestBody, demand) = await ReadInputAsync(context.Request, requestAborted);
-        if (!dispatch.Routing.Groups.ContainsKey(input.ModelGroup))
+        var fleet = dispatch.Observations.Current;
+        var routing = (RoutingConfiguration)fleet.Routes!;
+        if (!routing.Groups.ContainsKey(input.ModelGroup))
         {
             throw new AdmissionException("model_not_found", "The requested model group is unknown.", "model");
         }
@@ -109,9 +111,9 @@ internal sealed class AdmissionEndpoint
         SynchronousWaiter? waiter = null;
         if (callback is null)
         {
-            var targets = dispatch.Routing.EnumerateTargets(input.ModelGroup, input.RequiredCapabilities, demand);
+            var targets = routing.EnumerateTargets(input.ModelGroup, input.RequiredCapabilities, demand);
             if (targets.Count == 0 ||
-                DispatchObservations.AllIncompatible(targets, demand, dispatch.Observations.Snapshot, dispatch.Clock.GetUtcNow()))
+                DispatchObservations.AllIncompatible(targets, demand, fleet.Observations, dispatch.Clock.GetUtcNow()))
             {
                 throw new AdmissionException(
                     "model_not_eligible", "The model group has no compatible node and model for this request.", "model");

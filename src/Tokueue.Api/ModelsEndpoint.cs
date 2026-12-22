@@ -1,12 +1,13 @@
 using Microsoft.EntityFrameworkCore;
 using Tokueue.Data.Postgres;
+using Tokueue.Scheduler;
 
 namespace Tokueue.Api;
 
 internal sealed class ModelsEndpoint
 {
     public static async Task<IResult> ListAsync(
-        HttpContext context, IDbContextFactory<TokueueDbContext> factory, RoutingConfiguration routing, ILogger<ModelsEndpoint> logger)
+        HttpContext context, IDbContextFactory<TokueueDbContext> factory, DispatchObservations observations, ILogger<ModelsEndpoint> logger)
     {
         context.Response.Headers.CacheControl = "no-store";
         try
@@ -15,7 +16,7 @@ internal sealed class ModelsEndpoint
             var cancellationToken = context.RequestAborted;
             await using var database = await factory.CreateDbContextAsync(cancellationToken);
             await ApiKeyAuthentication.RequireActiveKeyAsync(database, verifier, cancellationToken);
-            return CreateList(routing);
+            return CreateList((RoutingConfiguration)observations.Current.Routes!);
         }
         catch (AdmissionException error)
         {

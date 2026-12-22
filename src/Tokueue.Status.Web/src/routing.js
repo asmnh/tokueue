@@ -23,6 +23,14 @@ export function buildRoutingMap(live, filter) {
   const sources = sourceLabels(live, filter.source)
   const rigs = live.rigs.map(rig => rig.rig)
   const models = live.rigs.flatMap(rig => rig.models.map(model => ({ rig: rig.rig, model: model.model })))
+  // Active leases can outlive a catalog withdrawal.
+  const known = new Set(models.map(item => modelKey(item.rig, item.model)))
+  for (const { rig, model } of live.routes) {
+    if (rig && model && !known.has(modelKey(rig, model))) {
+      models.push({ rig, model })
+      known.add(modelKey(rig, model))
+    }
+  }
   const height = Math.max(185, 70 + 42 * Math.max(sources.length, rigs.length, models.length))
   const y = (index, length) => 50 + (height - 82) * (index + 0.5) / Math.max(1, length)
   const middle = y(0, 1)
@@ -89,4 +97,12 @@ export function buildRoutingMap(live, filter) {
     })),
   ]
   return { height, paths, markers, nodes }
+}
+
+export function inventoryRows(nodes, rig) {
+  return (nodes ?? []).filter(node => !rig || node.nodeId === rig).flatMap(node =>
+    (node.inventory.length ? node.inventory : [{ state: 'unknown', model: 'No models observed' }]).map(item => ({
+      ...item, rig: node.nodeId, discovery: node.discovery, issue: node.issue, observed: node.lastSuccess,
+      slots: item.busy == null || item.total == null ? '—' : `${item.busy} / ${item.total}`,
+    })))
 }

@@ -79,8 +79,19 @@ export function createStatusState(request = fetchStatus) {
   const stale = computed(() => fleet.state.value.error
     || (fleet.state.value.data != null && (!fleet.state.value.data.fleet?.fresh || snapshotAge.value > 6)))
 
-  function refreshLive() {
-    return Promise.all([fleet.refresh(), readiness.refresh()])
+  async function refreshLive() {
+    const [ok] = await Promise.all([fleet.refresh(), readiness.refresh()])
+    if (!ok) return
+    const live = fleet.state.value.data
+    const group = queueFilters.value.modelGroup
+    if (group && live.modelGroups && !live.modelGroups.includes(group)) {
+      await selectQueue({ modelGroup: '' })
+    }
+    const { rig, model } = route.value
+    if (model && live.rigs && !live.rigs.some(item => item.rig === rig && item.models.some(m => m.model === model))
+      && !live.routes.some(item => item.rig === rig && item.model === model)) {
+      await selectRoute({ model: '' })
+    }
   }
 
   function refreshRunning() {

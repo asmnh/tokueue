@@ -1001,6 +1001,28 @@ public sealed class ModelResidencyTests
         fake.Controls.Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task Discovery_requires_a_new_sample_after_load_and_defers_while_any_load_is_unsettled()
+    {
+        var fake = new Machine(("node", 2, [Cold("a"), Cold("b")]));
+        var policy = Policy("node", 100, ("a", 30), ("b", 30)) with { MemoryMaxAge = TimeSpan.FromMinutes(1) };
+        var manager = Create(fake, [policy]);
+        fake.Sample = new(DateTimeOffset.UtcNow, 50);
+        var replaced = Target("a") with { Revision = new string('a',64) };
+        Assert.Equal(ResidencyStatus.Deferred, (await Acquire(manager, replaced)).Status);
+        Assert.Empty(fake.Controls);
+        using var first = (await Acquire(manager, Target("a"))).Lease;
+        Assert.NotNull(first);
+        Assert.Equal(ResidencyStatus.Deferred, (await Acquire(manager, Target("b"))).Status);
+        fake.Set(Target("a").BaseUrl, Cold("a") with { Residency = MachineResidency.Loading });
+        fake.Sample = new(DateTimeOffset.UtcNow, 50);
+        Assert.Equal(ResidencyStatus.Deferred, (await Acquire(manager, Target("b"))).Status);
+        fake.Set(Target("a").BaseUrl, Warm("a"));
+        fake.Sample = new(DateTimeOffset.UtcNow, 50);
+        using var next = (await Acquire(manager, Target("b"))).Lease;
+        Assert.NotNull(next);
+    }
+
     private static ModelResidency Create(
         Machine fake, IReadOnlyList<ResidencyNodePolicy> policies, TimeSpan? timeout = null, TimeProvider? clock = null,
         DispatchCapacity? capacity = null) =>
@@ -1042,6 +1064,7 @@ public sealed class ModelResidencyTests
                 (snapshot.Limit, new ConcurrentDictionary<string, MachineModel>(snapshot.Models.ToDictionary(model => model.Id))));
         }
 
+        public MemorySample? Sample { get; set; }
         public MachineMode Mode { get; init; } = MachineMode.Router;
         public ConcurrentQueue<string> Controls { get; } = new();
         public Func<Uri, string, CancellationToken, Task<MachineOperationResult>>? OnLoad { get; set; }
@@ -1061,7 +1084,7 @@ public sealed class ModelResidencyTests
             var node = nodes[baseUrl.Host];
             return new MachineObservation(
                 DateTimeOffset.UtcNow, Mode, MachineAvailability.Ready, node.Limit,
-                node.Models.Values.ToArray());
+                node.Models.Values.ToArray()) { Memory = Sample, CompleteInventory = Sample != null };
         }
 
         public Task<MachineOperationResult> LoadModelAsync(Uri baseUrl, string model, CancellationToken cancellationToken)

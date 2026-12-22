@@ -65,10 +65,12 @@ public sealed partial class LlamaCppClient(HttpClient client) : IInferenceClient
             Path = $"{request.BaseUrl.AbsolutePath.TrimEnd('/')}/v1/chat/completions",
             Query = string.Join('&', query.Append("autoload=0"))
         }.Uri;
-        return new HttpRequestMessage(HttpMethod.Post, endpoint)
+        var message = new HttpRequestMessage(HttpMethod.Post, endpoint)
         {
             Content = new StringContent(payload, Encoding.UTF8, "application/json")
         };
+        if (request.Revision is { } revision) message.Headers.Add("X-Tokueue-Revision", revision);
+        return message;
     }
 
     private static string BuildPayload(InferenceRequest request, JsonElement body, bool streaming)

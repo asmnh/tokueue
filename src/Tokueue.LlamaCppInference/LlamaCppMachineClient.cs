@@ -6,8 +6,8 @@ namespace Tokueue.LlamaCppInference;
 
 public sealed record ModelDownloadOptions(bool Enabled);
 
-public sealed class LlamaCppMachineClient(
-    HttpClient client, TimeProvider? timeProvider = null, ModelDownloadOptions? downloads = null) : IInferenceMachineClient
+public sealed partial class LlamaCppMachineClient(
+    HttpClient client, TimeProvider? timeProvider = null, ModelDownloadOptions? downloads = null) : IGuardedMachineClient
 {
     private static readonly JsonDocumentOptions JsonOptions = new() { AllowDuplicateProperties = false };
     private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
@@ -36,13 +36,21 @@ public sealed class LlamaCppMachineClient(
         return observation with { Models = models.AsReadOnly() };
     }
 
-    public async Task<MachineOperationResult> LoadModelAsync(Uri baseUrl, string model, CancellationToken cancellationToken)
+    public Task<MachineOperationResult> LoadModelAsync(Uri baseUrl, string model, CancellationToken cancellationToken) =>
+        LoadModelAsync(baseUrl, model, _ => true, cancellationToken);
+
+    public async Task<MachineOperationResult> LoadModelAsync(Uri baseUrl, string model,
+        Func<MachineObservation, bool> allow, CancellationToken cancellationToken)
     {
         var catalog = await ReadCatalogAsync(baseUrl, routerOnly: true, cancellationToken);
         var (result, target) = FindManagementTarget(catalog.Observation, model);
         if (target is null)
         {
             return result;
+        }
+        if (!allow(catalog.Observation))
+        {
+            return MachineOperationResult.PreconditionFailed;
         }
         if (target.Residency is MachineResidency.Loaded or MachineResidency.Loading or MachineResidency.Sleeping)
         {
@@ -65,10 +73,14 @@ public sealed class LlamaCppMachineClient(
             return MachineOperationResult.Rejected;
         }
 
-        return await ControlAsync(baseUrl, "/models/load", target.Id, cancellationToken);
+        return await ControlAsync(baseUrl, "/models/load", target.Id, cancellationToken, catalog.Observation.CompleteInventory ? target.Profile?.Revision : null);
     }
 
-    public async Task<MachineOperationResult> UnloadModelAsync(Uri baseUrl, string model, CancellationToken cancellationToken)
+    public Task<MachineOperationResult> UnloadModelAsync(Uri baseUrl, string model, CancellationToken cancellationToken) =>
+        UnloadModelAsync(baseUrl, model, _ => true, cancellationToken);
+
+    public async Task<MachineOperationResult> UnloadModelAsync(Uri baseUrl, string model,
+        Func<MachineObservation, bool> allow, CancellationToken cancellationToken)
     {
         var catalog = await ReadCatalogAsync(baseUrl, routerOnly: true, cancellationToken);
         var (result, target) = FindManagementTarget(catalog.Observation, model);
@@ -85,13 +97,18 @@ public sealed class LlamaCppMachineClient(
             return MachineOperationResult.Rejected;
         }
 
+        if (target.Pinned || !allow(catalog.Observation))
+        {
+            return MachineOperationResult.PreconditionFailed;
+        }
+        var revision = catalog.Observation.CompleteInventory ? target.Profile?.Revision : null;
         var query = ChildQuery(target.Id);
         var props = (await GetAsync(baseUrl, "/props", query, cancellationToken)).Body;
         var sleeping = Property(props, "is_sleeping").ValueKind;
         if (target.Residency == MachineResidency.Sleeping)
         {
             return sleeping == JsonValueKind.True
-                ? await ControlAsync(baseUrl, "/models/unload", target.Id, cancellationToken)
+                ? await ControlAsync(baseUrl, "/models/unload", target.Id, cancellationToken, revision)
                 : MachineOperationResult.Rejected;
         }
 
@@ -104,7 +121,7 @@ public sealed class LlamaCppMachineClient(
 
         var slots = await ReadSlotsAsync(baseUrl, query, cancellationToken);
         return slots.Total == total && slots.Busy == 0
-            ? await ControlAsync(baseUrl, "/models/unload", target.Id, cancellationToken)
+            ? await ControlAsync(baseUrl, "/models/unload", target.Id, cancellationToken, revision)
             : MachineOperationResult.Rejected;
     }
 
@@ -143,6 +160,13 @@ public sealed class LlamaCppMachineClient(
             Property(item, "memory").ValueKind != JsonValueKind.Undefined);
         return new(new(observedAt, mode, MachineAvailability.Ready, limit, models)
         {
+            CompleteInventory = mode == MachineMode.Router && limit.HasValue && !automaticMemoryEviction &&
+                Property(props.Body, "models_autoload").ValueKind == JsonValueKind.False &&
+                Property(Property(inventory.Body, "tokueue"), "revision_guard").ValueKind == JsonValueKind.True &&
+                Property(Property(inventory.Body, "tokueue"), "complete").ValueKind == JsonValueKind.True &&
+                NonnegativeInt(Property(Property(inventory.Body, "tokueue"), "count")) == models.Count &&
+                models.All(model => model.Residency != MachineResidency.Unknown),
+            Memory = ReadMemory(Property(inventory.Body, "tokueue")),
             UsesAutomaticMemoryEviction = automaticMemoryEviction
         }, props.Body);
     }
@@ -207,7 +231,8 @@ public sealed class LlamaCppMachineClient(
                 var residency = RouterResidency(status);
                 var coldStartAllowed = residency is MachineResidency.Registered or MachineResidency.Failed &&
                     (allowDownloads || UsesOfflineWorker(status, id));
-                models.Add(new MachineModel(id, aliases.AsReadOnly(), residency, ColdStartAllowed: coldStartAllowed));
+                models.Add(Describe(item, status, new MachineModel(id, aliases.AsReadOnly(), residency,
+                    ColdStartAllowed: coldStartAllowed)));
             }
         }
 
@@ -352,15 +377,17 @@ public sealed class LlamaCppMachineClient(
         };
 
     private async Task<MachineOperationResult> ControlAsync(
-        Uri baseUrl, string route, string model, CancellationToken cancellationToken)
+        Uri baseUrl, string route, string model, CancellationToken cancellationToken, string? revision)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, Endpoint(baseUrl, route, null))
         {
             Content = JsonContent.Create(new { model })
         };
+        if (revision != null) request.Headers.Add("X-Tokueue-Revision", revision);
         var response = await SendAsync(request, cancellationToken);
         return response.Status switch
         {
+            412 when revision != null => MachineOperationResult.PreconditionFailed,
             405 or 501 => MachineOperationResult.Unsupported,
             0 or 429 or >= 500 => MachineOperationResult.Unavailable,
             _ when response.IsSuccess && Property(response.Body, "success").ValueKind == JsonValueKind.True =>

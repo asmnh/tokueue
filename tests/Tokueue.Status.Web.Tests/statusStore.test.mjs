@@ -100,3 +100,19 @@ test('poll requests coalesce and stopping a store aborts pending requests', asyn
     assert.equal(store.live.value.pending, false)
   }
 })
+
+test('withdrawn group filters clear and model filters survive only through draining', async () => {
+  const live = { modelGroups: ['default'], rigs: [{ rig: 'east', models: [] }],
+    routes: [{ rig: 'east', model: 'removed' }] }
+  const store = createStatusState(async endpoint => endpoint === 'live' ? live : {})
+  await store.selectQueue({ modelGroup: 'removed', mode: 'async' })
+  await store.selectRoute({ rig: 'east', model: 'removed' })
+  await store.refreshLive()
+  assert.equal(store.queueFilters.value.modelGroup, '')
+  assert.equal(store.queueFilters.value.mode, 'async')
+  assert.equal(store.route.value.model, 'removed')
+  live.routes = []
+  await store.refreshLive()
+  assert.equal(store.route.value.model, '')
+  assert.equal(store.route.value.rig, 'east')
+})

@@ -27,6 +27,36 @@ public sealed class PilotTelemetryTests
     }
 
     [Fact]
+    public void Fleet_gauges_and_discovery_counters_have_no_user_controlled_dimensions()
+    {
+        var observations = new DispatchObservations(new(Guid.NewGuid()));
+        var now = DateTimeOffset.UtcNow;
+        var excluded = new InventoryEntry(null, "untrusted", "excluded", "unloaded", "unsafe_id", null, null, null, null, null, null);
+        observations.Publish(new FleetSnapshot(new Dictionary<DispatchPair, DispatchObservation>(), null,
+            [new("west", now, now.AddMinutes(1), true, 2, 1, now, "current", [excluded]),
+             new("east", now, now.AddMinutes(1), true, 1, 0, now, "current", [])]));
+        using var telemetry = PilotTelemetry.Start(observations, new(), "http://127.0.0.1:0");
+        var values = new Dictionary<string, long>();
+        using var meter = new MeterListener();
+        meter.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == "tokueue") listener.EnableMeasurementEvents(instrument);
+        };
+        meter.SetMeasurementEventCallback<int>((i,v,t,_) => { Assert.True(t.IsEmpty); values[i.Name] = v; });
+        meter.SetMeasurementEventCallback<long>((i,v,t,_) => { Assert.True(t.IsEmpty); values[i.Name] = v; });
+        meter.Start();
+        PilotTelemetry.Reconciled(true, true);
+        PilotTelemetry.Reconciled(false, false);
+        meter.RecordObservableInstruments();
+        Assert.Equal(1, values["tokueue_backend_available"]);
+        Assert.Equal(3, values["tokueue_model_resident"]);
+        Assert.Equal(1, values["tokueue_model_loading"]);
+        Assert.Equal(1, values["tokueue_discovery_excluded"]);
+        Assert.Equal(1, values["tokueue_discovery_failures"]);
+        Assert.Equal(1, values["tokueue_discovery_changes"]);
+    }
+
+    [Fact]
     public void Chat_ignores_external_context_and_releases_correlation_after_cancellation()
     {
         var id = Guid.NewGuid();

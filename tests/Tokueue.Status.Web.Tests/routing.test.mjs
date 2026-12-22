@@ -35,3 +35,28 @@ test('an absent selected source stays available to clear and safely highlights n
   assert.equal(graph.markers.length, 0)
   assert.equal(buildRoutingMap(null, filter), null)
 })
+
+test('inventory respects rig filters, preserves exclusions and distinguishes unknown from zero', async () => {
+  const { inventoryRows } = await import('../../src/Tokueue.Status.Web/src/routing.js')
+  assert.deepEqual(inventoryRows(null, ''), [])
+  const inventory = [{ nodeId: 'west', inventory: [{ state: 'busy', busy: 1, total: 2 }] },
+    { nodeId: 'east', inventory: [{ reason: 'unsafe_id' }, { state: 'resident', busy: 0, total: 2 }] }]
+  assert.equal(inventoryRows(inventory, '').length, 3)
+  assert.deepEqual(inventoryRows(inventory, 'east').map(row => [row.reason, row.slots]), [['unsafe_id', '—'], [undefined, '0 / 2']])
+})
+
+test('removed routes stay connected while a request drains', () => {
+  const running = { ...live, rigs: [{ rig: 'east', models: [] }, rigs[1]] }
+  const graph = buildRoutingMap(running, {})
+  assert.ok(graph.paths.every(p => !/undefined|NaN/.test(p.d)))
+  assert.equal(graph.nodes.filter(node => node.key === modelKey('east', 'local')).length, 1)
+})
+
+test('empty or failing nodes stay visible alongside populated inventories', async () => {
+  const { inventoryRows } = await import('../../src/Tokueue.Status.Web/src/routing.js')
+  const rows = inventoryRows([{ nodeId: 'west', inventory: [], issue: 'probe_failed' },
+    { nodeId: 'east', inventory: [{ model: 'coder' }] }], '')
+  assert.deepEqual(rows.map(row => row.rig), ['west', 'east'])
+  assert.equal(rows[0].issue, 'probe_failed')
+  assert.equal(rows[0].state, 'unknown')
+})

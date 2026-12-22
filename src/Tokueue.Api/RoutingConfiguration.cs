@@ -5,26 +5,38 @@ using Tokueue.Scheduler;
 
 namespace Tokueue.Api;
 
-public sealed record RoutingNode(Uri BaseUrl, int MaxSlots, int? MemoryBudgetMiB);
+public sealed record RoutingNode(Uri BaseUrl, int MaxSlots, int? MemoryBudgetMiB)
+{
+    public bool DiscoverModels { get; init; }
+}
 public sealed record RoutingModel(
     string BackendModel, IReadOnlyList<string> Nodes, IReadOnlyList<Capability> Capabilities,
-    int? EstimatedMemoryMiB, int? ContextTokens, int? MaxInputBytes, TimeSpan? EstimatedLoadTime);
-public sealed record ProbeSettings(TimeSpan PollInterval, TimeSpan ProbeTimeout, int MaxConcurrentProbes);
+    int? EstimatedMemoryMiB, int? ContextTokens, int? MaxInputBytes, TimeSpan? EstimatedLoadTime)
+{
+    public string? Revision { get; init; }
+}
+public sealed record ProbeSettings(TimeSpan PollInterval, TimeSpan ProbeTimeout, int MaxConcurrentProbes)
+{
+    public TimeSpan DiscoveryMaxAge { get; init; } = TimeSpan.FromSeconds(60);
+    public TimeSpan MemoryMaxAge { get; init; } = TimeSpan.FromSeconds(5);
+}
 public sealed record ModelGroup(IReadOnlyList<string> Models, IReadOnlyList<Capability> CapabilityTags);
 
 public sealed record RoutingConfiguration(
     IReadOnlyDictionary<string, RoutingNode> Nodes,
     IReadOnlyDictionary<string, RoutingModel> Models,
     IReadOnlyDictionary<string, ModelGroup> Groups,
-    ProbeSettings Observation)
+    ProbeSettings Observation) : IRoutingTable
 {
+    public bool HasGroup(string group) => Groups.ContainsKey(group);
+    public long Version { get; init; }
     public bool AllowModelDownloads { get; init; }
     public int MaxInterruptedRetries { get; init; }
 
     private static readonly FrozenDictionary<string, FrozenSet<string>> Fields =
         new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Nodes"] = new[] { "BaseUrl", "MaxSlots", "MemoryBudgetMiB" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
+            ["Nodes"] = new[] { "BaseUrl", "MaxSlots", "MemoryBudgetMiB", "DiscoverModels" }.ToFrozenSet(StringComparer.OrdinalIgnoreCase),
             ["Models"] = new[]
             {
                 "BackendModel", "Nodes", "Capabilities", "EstimatedMemoryMiB", "ContextTokens", "MaxInputBytes", "EstimatedLoadTimeMs"
@@ -34,7 +46,7 @@ public sealed record RoutingConfiguration(
     private static readonly FrozenDictionary<string, FrozenSet<string>> ScalarSections =
         new Dictionary<string, FrozenSet<string>>(StringComparer.OrdinalIgnoreCase)
         {
-            ["Observation"] = new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes" }
+            ["Observation"] = new[] { "PollIntervalMs", "ProbeTimeoutMs", "MaxConcurrentProbes", "DiscoveryMaxAgeMs", "MemoryMaxAgeMs" }
                 .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
             ["Residency"] = new[] { "PreparationTimeoutMs", "PollIntervalMs", "LoadSampleMaxAgeMs", "IdleCheckIntervalMs" }
                 .ToFrozenSet(StringComparer.OrdinalIgnoreCase),
@@ -73,10 +85,17 @@ public sealed record RoutingConfiguration(
             .Where(IsEnabled)
             .ToFrozenDictionary(group => group.Key, group => ReadGroup(group, models), StringComparer.OrdinalIgnoreCase);
 
+        var downloads = ReadBoolean(routing.GetSection("Downloads:Enabled"), defaultValue: false);
+        foreach (var physical in nodes.Values.GroupBy(n => DispatchTarget.PhysicalNodeKey(n.BaseUrl)))
+        {
+            if (physical.Any(n => n.DiscoverModels) && (downloads || physical.Any(n => !n.DiscoverModels || n.MemoryBudgetMiB is null)))
+                throw Invalid(routing, "discovery requires disabled downloads, a memory budget and consistent opt-in on every physical node alias");
+        }
+
         return new RoutingConfiguration(nodes, models, groups, ReadObservation(routing.GetSection("Observation")))
         {
             Residency = ReadResidency(routing.GetSection("Residency")),
-            AllowModelDownloads = ReadBoolean(routing.GetSection("Downloads:Enabled"), defaultValue: false),
+            AllowModelDownloads = downloads,
             MaxInterruptedRetries = ReadInt(routing.GetSection("AsyncExecution"), "MaxInterruptedRetries", minimum: 0) ?? 0
         };
     }
@@ -104,7 +123,7 @@ public sealed record RoutingConfiguration(
             return model.Nodes
                 .Where(nodeId => model.EstimatedMemoryMiB is not int estimate ||
                     Nodes[nodeId].MemoryBudgetMiB is not int budget || estimate <= budget)
-                .Select(nodeId => new DispatchTarget(nodeId, id, Nodes[nodeId].BaseUrl, model.BackendModel));
+                .Select(nodeId => new DispatchTarget(nodeId, id, Nodes[nodeId].BaseUrl, model.BackendModel) { Revision = model.Revision });
         }).ToArray());
     }
 
@@ -165,7 +184,11 @@ public sealed record RoutingConfiguration(
     private static ProbeSettings ReadObservation(IConfigurationSection section) =>
         new(TimeSpan.FromMilliseconds(ReadInt(section, "PollIntervalMs") ?? 2000),
             TimeSpan.FromMilliseconds(ReadInt(section, "ProbeTimeoutMs") ?? 1500),
-            ReadInt(section, "MaxConcurrentProbes") ?? 4);
+            ReadInt(section, "MaxConcurrentProbes") ?? 4)
+        {
+            DiscoveryMaxAge = TimeSpan.FromMilliseconds(ReadInt(section, "DiscoveryMaxAgeMs") ?? 60000),
+            MemoryMaxAge = TimeSpan.FromMilliseconds(ReadInt(section, "MemoryMaxAgeMs") ?? 5000)
+        };
 
     private static ResidencyOptions ReadResidency(IConfigurationSection section) =>
         new(TimeSpan.FromMilliseconds(ReadInt(section, "PreparationTimeoutMs") ?? ResidencyDefaults.PreparationTimeout.TotalMilliseconds),
@@ -196,7 +219,10 @@ public sealed record RoutingConfiguration(
         {
             throw Invalid(section, "BaseUrl must be an absolute HTTP or HTTPS URL without credentials or a fragment");
         }
-        return new RoutingNode(baseUrl!, ReadInt(section, "MaxSlots") ?? 1, ReadInt(section, "MemoryBudgetMiB"));
+        return new RoutingNode(baseUrl!, ReadInt(section, "MaxSlots") ?? 1, ReadInt(section, "MemoryBudgetMiB"))
+        {
+            DiscoverModels = ReadBoolean(section.GetSection("DiscoverModels"), false)
+        };
     }
 
     private static RoutingModel ReadModel(IConfigurationSection section, IReadOnlyDictionary<string, RoutingNode> nodes)
@@ -226,6 +252,8 @@ public sealed record RoutingConfiguration(
 
     private static ModelGroup ReadGroup(IConfigurationSection section, IReadOnlyDictionary<string, RoutingModel> models)
     {
+        if (RouterDiscovery.IsAutomaticId(section.Key))
+            throw Invalid(section, "revision-qualified automatic model groups are reserved");
         var members = ReadIdentifiers(section, "Models");
         var capabilityTags = ReadCapabilities(section, "CapabilityTags");
         if ((members.Count == 0) == (capabilityTags.Count == 0))
