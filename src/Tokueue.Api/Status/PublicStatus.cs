@@ -49,6 +49,7 @@ internal sealed partial class PublicStatus(
     {
         var now = clock.GetUtcNow();
         var fleet = frame.Observations;
+        var reservations = capacity.Snapshot();
         var active = dispatch.Active;
         await using var database = await DatabaseAsync(token);
         await using var snapshot = await database.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
@@ -105,11 +106,18 @@ internal sealed partial class PublicStatus(
                     capacity = resources?.MaxSlots ?? node.Value.MaxSlots, busy,
                     reserved = open.Count(item => item.Dispatch.Target.PhysicalNode == DispatchTarget.PhysicalNodeKey(node.Value.BaseUrl))
                 },
-                models = entries.Select(pair => new
+                models = entries.Select(pair =>
                 {
-                    model = ModelLabel(pair.Key.ModelId), state = Residency(pair.Value),
-                    ModelLimits.ForTarget(routing.Models[pair.Key.ModelId], pair.Value, now).ContextLength,
-                    availableSlots = pair.Value.MachineReady && state.Fresh ? pair.Value.AvailableSlots : null
+                    var model = routing.Models[pair.Key.ModelId];
+                    var target = new DispatchTarget(node.Key, pair.Key.ModelId, node.Value.BaseUrl, model.BackendModel);
+                    var availability = reservations.Inspect(target, pair.Value, now);
+                    return new
+                    {
+                        model = ModelLabel(pair.Key.ModelId), state = Residency(pair.Value),
+                        ModelLimits.ForTarget(model, pair.Value, now).ContextLength,
+                        availableSlots = pair.Value.MachineReady && state.Fresh ? pair.Value.AvailableSlots : null,
+                        dispatchableSlots = availability.Free, blockedReason = availability.Reason
+                    };
                 }).OrderBy(item => item.model)
             };
         }).OrderBy(item => item.rig).ToArray();

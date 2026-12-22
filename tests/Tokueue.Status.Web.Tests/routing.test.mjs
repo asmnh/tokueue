@@ -60,3 +60,29 @@ test('empty or failing nodes stay visible alongside populated inventories', asyn
   assert.equal(rows[0].issue, 'probe_failed')
   assert.equal(rows[0].state, 'unknown')
 })
+
+test('capacity rows show shared rig pressure and explain zero or unknown capacity without a selection', async () => {
+  const { dispatchRows, waitReason } = await import('../../src/Tokueue.Status.Web/src/routing.js')
+  const fleet = [{ rig: 'east', slots: { busy: 1, capacity: 2, reserved: 1 }, models: [
+    { model: 'coder', dispatchableSlots: 1 },
+    { model: 'other', dispatchableSlots: 0, blockedReason: 'memory_limit' },
+  ] }, { rig: 'west', slots: {}, models: [{ model: 'other', dispatchableSlots: null, blockedReason: 'stale_observations' }] }]
+  assert.deepEqual(dispatchRows(null, {}), [])
+  assert.deepEqual(dispatchRows(fleet, {}).map(row => [row.model, row.dispatchableSlots, row.reason]),
+    [['coder', 1, 'Ready'], ['other', 0, 'Memory budget or residency limit'], ['other', null, 'Fleet observations stale']])
+  assert.equal(dispatchRows(fleet, { rig: 'east', model: 'coder' })[0].slots.busy, 1)
+  assert.equal(dispatchRows(fleet, { rig: 'east', model: 'coder' }).length, 1)
+  assert.equal(waitReason('rig_full'), 'All rig slots in use')
+  assert.equal(waitReason('model_full'), 'All model slots in use')
+  assert.equal(waitReason('unrecognized'), 'Reason unavailable')
+})
+
+test('capacity rows distinguish model preparation and missing capacity from a ready worker', async () => {
+  const { dispatchRows } = await import('../../src/Tokueue.Status.Web/src/routing.js')
+  const rows = dispatchRows([{ rig: 'east', models: [
+    { model: 'loading', state: 'loading', dispatchableSlots: 1 },
+    { model: 'cold', state: 'cold', dispatchableSlots: 1 },
+    { model: 'unknown' },
+  ] }], {})
+  assert.deepEqual(rows.map(row => row.reason), ['Loading', 'Requires load', '—'])
+})

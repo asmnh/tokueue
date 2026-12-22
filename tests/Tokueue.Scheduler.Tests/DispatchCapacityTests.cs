@@ -136,7 +136,7 @@ public sealed class DispatchCapacityTests
     }
 
     [Fact]
-    public void A_busy_slot_cannot_be_attributed_to_a_local_call_merely_because_the_probe_started_later()
+    public void A_staggered_request_uses_the_second_slot_even_after_the_first_is_observed_busy()
     {
         var capacity = new DispatchCapacity();
         var resources = new NodeCapacity(2, null, null, [new("alpha", 2, 0, null, true, true)]);
@@ -145,15 +145,74 @@ public sealed class DispatchCapacityTests
         first.Lease.TryStart(snapshot[Alpha.Pair]).Should().BeTrue();
 
         var busy = resources with { Models = [new("alpha", 2, 1, null, true, false)] };
-        var stale = Snapshot(busy, (Alpha, "alpha"), (Alias, "alpha"));
-        capacity.Allocate([Candidate(Alias)], stale).Should().BeEmpty();
-
-        var fresh = stale.ToDictionary(entry => entry.Key, entry => entry.Value with { ObservedAt = Now.AddSeconds(2) });
-        capacity.Allocate([Candidate(Alias)], fresh).Should().BeEmpty();
-
-        var second = capacity.Allocate([Candidate(Alias)], snapshot).Single();
-        second.Lease.TryStart(snapshot[Alias.Pair]).Should().BeTrue();
+        var fresh = Snapshot(busy, (Alpha, "alpha"), (Alias, "alpha"));
+        var second = capacity.Allocate([Candidate(Alias)], fresh).Single();
+        second.Lease.CanPrepare(fresh[Alias.Pair]).Should().BeTrue();
+        second.Lease.TryStart(fresh[Alias.Pair], 2, 2).Should().BeFalse();
+        second.Lease.TryStart(fresh[Alias.Pair], 2, 1).Should().BeTrue();
         capacity.Allocate([Candidate(Alias)], snapshot).Should().BeEmpty();
+        capacity.Allocate([Candidate(Alpha)], fresh).Should().BeEmpty();
+        first.Lease.Dispose();
+        capacity.Allocate([Candidate(Alpha)], fresh).Should().ContainSingle();
+    }
+
+    [Fact]
+    public void Pending_leases_and_observations_on_other_models_cannot_overlap()
+    {
+        var capacity = new DispatchCapacity();
+        var resources = new NodeCapacity(2, null, null, [new("alpha", 2, 1, null, true, false)]);
+        var snapshot = Snapshot(resources, (Alpha, "alpha"), (Beta, "beta"));
+        var first = capacity.Allocate([Candidate(Alpha)], snapshot).Single();
+        capacity.Allocate([Candidate(Alpha)], snapshot).Should().BeEmpty();
+        first.Lease.TryStart(snapshot[Alpha.Pair]).Should().BeTrue();
+        var otherBusy = resources with { Models = [new("beta", 2, 1, null, true, false)] };
+        capacity.Allocate([Candidate(Alpha)], Snapshot(otherBusy, (Alpha, "alpha"))).Should().BeEmpty();
+        capacity.Allocate([Candidate(Beta)], snapshot).Should().ContainSingle();
+    }
+
+    [Fact]
+    public void Diagnostics_apply_the_same_physical_limits_as_allocation_and_never_reserve_a_slot()
+    {
+        var capacity = new DispatchCapacity();
+        var resources = new NodeCapacity(3, 10, 1, [new("alpha", 2, 1, 10, true, false)]);
+        var ready = new DispatchObservation(true, AvailableSlots: 1, CanDispatch: true, MachineReady: true,
+            Resources: resources, CanonicalModel: "alpha", ValidUntil: Now.AddSeconds(1));
+        string? Reason(DispatchObservation? report) => capacity.Inspect(Alpha, report, Now).Reason;
+        Assert.Equal("stale_observations", Reason(null));
+        Assert.Null(capacity.Inspect(Alpha, ready with { ValidUntil = Now }, Now).Free);
+        Assert.Equal("rig_unavailable", Reason(ready with { MachineReady = false }));
+        Assert.Equal("model_unavailable", Reason(ready with { FixedModelMismatch = true }));
+        Assert.Equal("model_unavailable", Reason(ready with { IsResident = false, CanDispatch = false }));
+        Assert.Equal("memory_limit", Reason(ready with { CanDispatch = false }));
+        Assert.Equal("memory_limit", Reason(ready with { IsResident = false, CanonicalModel = "beta" }));
+        Assert.Equal("model_full", Reason(ready with { AvailableSlots = 0 }));
+        Assert.Equal(1, capacity.Inspect(Alpha, ready, Now).Free);
+        using (capacity.TryBeginEviction(Alpha.BaseUrl, "alpha"))
+            Assert.Equal("evicting", Reason(ready));
+        var selected = capacity.Allocate([Candidate(Alpha)], Snapshot(resources, (Alpha, "alpha"))).Single();
+        Assert.Equal("model_full", Reason(ready));
+        Assert.True(selected.Lease.TryStart(ready));
+        Assert.Equal(1, capacity.Inspect(Alias, ready, Now).Free);
+        Assert.Equal("rig_full", Reason(ready with { Resources = resources with { MaxSlots = 1 } }));
+    }
+
+    [Fact]
+    public void Wait_reasons_respect_deferrals_demand_and_runnable_alternatives()
+    {
+        var capacity = new DispatchCapacity();
+        var request = new DispatchRequest(Candidate(Alpha).Submission, [Alpha, Beta], new(1, 1, 10));
+        var work = new ForecastWork(request, Now);
+        var observations = Snapshot((Alpha, "alpha"), (Beta, "beta"));
+        observations[Alpha.Pair] = observations[Alpha.Pair] with { MachineReady = true, ContextTokens = 5 };
+        string[] Reasons(ForecastWork row) => capacity.WaitReasons(row, observations, Now);
+        Assert.Equal(["retry_pending"], Reasons(work with { EligibleAt = Now.AddSeconds(1) }));
+        Assert.Equal(["context_limit", "rig_unavailable"], Reasons(work));
+        observations[Beta.Pair] = observations[Beta.Pair] with { MachineReady = true };
+        Assert.Equal(["awaiting_dispatch"], Reasons(work));
+        Assert.Equal(["context_limit", "retry_pending"], Reasons(work with
+        {
+            DeferredUntil = new Dictionary<DispatchPair, DateTimeOffset> { [Beta.Pair] = Now.AddSeconds(1) }
+        }));
     }
 
     [Fact]

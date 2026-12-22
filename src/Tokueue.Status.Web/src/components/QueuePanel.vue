@@ -1,6 +1,7 @@
 <script setup>
 import { computed } from 'vue'
 import { count, date, elapsed } from '../format.js'
+import { waitReason } from '../routing.js'
 import { useStatusStore } from '../stores/status.js'
 
 const status = useStatusStore()
@@ -40,14 +41,21 @@ function estimate(forecast) {
     <p class="section-note">Wait runs from admission to inference dispatch, including model preparation.</p>
     <div class="table-wrap panel" tabindex="0" aria-label="Queue wait table">
       <table>
-        <thead><tr><th>Latency class</th><th>Depth</th><th>Preparing</th><th>Oldest</th><th>Recent p50</th><th>Recent p90</th><th>New arrival</th><th>Eligible rigs</th></tr></thead>
+        <thead><tr><th>Latency class</th><th>Depth</th><th>Preparing</th><th>Why waiting</th><th>Oldest</th><th>Recent p50</th><th>Recent p90</th><th>New arrival</th><th>Eligible rigs</th></tr></thead>
         <tbody id="queue-rows">
           <tr v-for="item in queue?.classes" :key="item.latencyClass">
-            <td>{{ item.latencyClass }}</td><td>{{ count(item.depth) }}</td><td>{{ count(item.preparing) }}</td><td>{{ elapsed(item.oldestSeconds) }}</td>
+            <td>{{ item.latencyClass }}</td><td>{{ count(item.depth) }}</td><td>{{ count(item.preparing) }}</td>
+            <td>
+              <template v-if="item.waitReasons?.length">
+                <div v-for="reason in item.waitReasons" :key="reason">{{ waitReason(reason) }}</div>
+              </template>
+              <template v-else>—</template>
+            </td>
+            <td>{{ elapsed(item.oldestSeconds) }}</td>
             <td>{{ elapsed(item.observedWait.medianSeconds) }}<small>{{ count(item.observedWait.samples) }} samples</small></td>
             <td>{{ elapsed(item.observedWait.p90Seconds) }}</td><td>{{ estimate(item.forecast) }}</td><td>{{ count(item.forecast.eligibleRigCount) }}</td>
           </tr>
-          <tr v-if="!queue?.classes.length"><td class="empty" colspan="8">{{ status.queue.error ? 'Queue measurements unavailable.' : 'Waiting for queue measurements' }}</td></tr>
+          <tr v-if="!queue?.classes.length"><td class="empty" colspan="9">{{ status.queue.error ? 'Queue measurements unavailable.' : 'Waiting for queue measurements' }}</td></tr>
         </tbody>
       </table>
     </div>

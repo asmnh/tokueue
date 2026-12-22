@@ -106,3 +106,34 @@ export function inventoryRows(nodes, rig) {
       slots: item.busy == null || item.total == null ? '—' : `${item.busy} / ${item.total}`,
     })))
 }
+
+const waitReasons = {
+  rig_full: 'All rig slots in use',
+  model_full: 'All model slots in use',
+  memory_limit: 'Memory budget or residency limit',
+  rig_unavailable: 'Rig unavailable',
+  model_unavailable: 'Model unavailable',
+  stale_observations: 'Fleet observations stale',
+  evicting: 'Model unloading',
+  context_limit: 'Request exceeds token limits',
+  retry_pending: 'Waiting to retry',
+  awaiting_dispatch: 'Waiting for dispatch',
+  awaiting_scan: 'Awaiting scheduler update',
+  scheduler_stale: 'Scheduler observations stale',
+  sample_limit: 'Some requests outside scheduler sample',
+  preparing: 'Preparing model',
+}
+
+export function waitReason(code) {
+  return waitReasons[code] ?? 'Reason unavailable'
+}
+
+export function dispatchRows(rigs, filter) {
+  return (rigs ?? []).filter(item => !filter.rig || item.rig === filter.rig).flatMap(item =>
+    item.models.filter(model => !filter.model || model.model === filter.model).map(model => ({
+      ...model, rig: item.rig, slots: item.slots,
+      reason: model.blockedReason ? waitReason(model.blockedReason)
+        : model.dispatchableSlots == null ? '—'
+        : model.state === 'loading' ? 'Loading' : model.state === 'cold' ? 'Requires load' : 'Ready',
+    })))
+}

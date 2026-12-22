@@ -56,6 +56,8 @@ public class QueueForecastTests
         Assert.Single(allocations);
         var active = new ActiveDispatch(older.Submission.Id, Busy, "default", SubmissionMode.Synchronous, LatencyClass.Immediate,
             default, Now, Now, Now.AddSeconds(-2));
+        Assert.True(allocations[0].Lease.TryStart(observations[Busy.Pair]));
+        observations[Busy.Pair] = Observation(Busy, 1);
         for (var read = 0; read < 2; read++)
         {
             var estimate = Predict(arrival, observations, work, timings, capacity, [active]);

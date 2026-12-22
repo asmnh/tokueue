@@ -225,7 +225,9 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
                 ["Routing:Nodes:local:BaseUrl"] = "http://local-fleet",
                 ["Routing:Nodes:west:BaseUrl"] = "http://west-fleet",
                 ["Routing:Nodes:cold:BaseUrl"] = "http://cold-fleet",
-                ["Routing:Models:local:Nodes"] = "local,west",
+                ["Routing:Models:local:Nodes"] = backend.Slots == 1 ? "local,west" : "local",
+                ["Routing:Nodes:local:MaxSlots"] = backend.Slots.ToString(),
+                ["Routing:Observation:PollIntervalMs"] = "100",
                 ["Routing:Models:cold:BackendModel"] = "cold",
                 ["Routing:Models:cold:Nodes"] = "cold",
                 ["Routing:Groups:cold:Models"] = "cold"
@@ -248,8 +250,54 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
         return await client.SendAsync(request, token);
     }
 
-    private sealed class FleetBackend : IInferenceMachineClient, IInferenceClient
+    [Fact]
+    public async Task Staggered_requests_fill_both_slots_and_the_dashboard_explains_the_next_waiter()
     {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        limit.CancelAfter(TimeSpan.FromSeconds(20));
+        var token = limit.Token;
+        var backend = new FleetBackend(2);
+        await using var api = CreateFleetApi(await postgres.CreateDatabaseAsync(token), backend);
+        using var client = api.CreateClient();
+        client.Login();
+        static JsonElement Local(JsonElement live) => live.GetProperty("rigs").EnumerateArray()
+            .Single(rig => rig.GetProperty("rig").GetString() == "local");
+        static JsonElement Model(JsonElement live) => Local(live).GetProperty("models")[0];
+        static JsonElement Conversation(JsonElement queue) => queue.GetProperty("classes").EnumerateArray()
+            .Single(row => row.GetProperty("latencyClass").GetString() == "Conversation");
+        var first = Submit(client, "alpha", "default", token);
+        try
+        {
+            using var one = await Observe(client, "live", live =>
+                Local(live).GetProperty("slots").GetProperty("busy").ToString() == "1", token);
+            var second = Submit(client, "beta", "default", token);
+            using var two = await Observe(client, "live", live => live.GetProperty("running").GetInt32() == 2, token);
+            Assert.Equal(1, Model(one.RootElement).GetProperty("dispatchableSlots").GetInt32());
+            Assert.Equal(0, Model(two.RootElement).GetProperty("dispatchableSlots").GetInt32());
+            Assert.Equal("rig_full", Model(two.RootElement).GetProperty("blockedReason").GetString());
+            var third = Submit(client, "gamma", "default", token);
+            using var queued = await Observe(client, "queue?modelGroup=default&mode=sync", data =>
+                Conversation(data).GetProperty("waitReasons").EnumerateArray().Any(reason => reason.GetString() == "rig_full"), token);
+            Assert.Equal(1, Conversation(queued.RootElement).GetProperty("depth").GetInt32());
+            using var filtered = await Observe(client, "queue?mode=async", _ => true, token);
+            Assert.Empty(Conversation(filtered.RootElement).GetProperty("waitReasons").EnumerateArray());
+            backend.ReleaseInference.TrySetResult();
+            using var secondResult = await second;
+            using var thirdResult = await third;
+            Assert.True(secondResult.IsSuccessStatusCode && thirdResult.IsSuccessStatusCode);
+        }
+        finally
+        {
+            backend.ReleaseInference.TrySetResult();
+        }
+        using var firstResult = await first;
+        Assert.True(firstResult.IsSuccessStatusCode);
+    }
+
+    private sealed class FleetBackend(int slots = 1) : IInferenceMachineClient, IInferenceClient
+    {
+        public int Slots => slots;
+        private int busy;
         public TaskCompletionSource EastStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource WestStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ColdStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -263,7 +311,7 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
             return Task.FromResult(new MachineObservation(DateTimeOffset.UtcNow, cold ? MachineMode.Router : MachineMode.Fixed,
                 MachineAvailability.Ready, 1,
                 [new(cold ? "cold" : "local", [], loaded ? MachineResidency.Loaded : MachineResidency.Registered,
-                    loaded ? 1 : null, loaded ? 0 : null, 2048, ColdStartAllowed: cold)]));
+                    loaded ? slots : null, loaded ? Volatile.Read(ref busy) : null, 2048, ColdStartAllowed: cold)]));
         }
 
         public async Task<MachineOperationResult> LoadModelAsync(Uri address, string model, CancellationToken token)
@@ -280,7 +328,9 @@ public partial class PublicStatusTests(AdmissionPostgres postgres) : IClassFixtu
         {
             if (request.BaseUrl.Host == "local-fleet") EastStarted.TrySetResult();
             if (request.BaseUrl.Host == "west-fleet") WestStarted.TrySetResult();
-            await ReleaseInference.Task.WaitAsync(token);
+            if (slots > 1) Interlocked.Increment(ref busy);
+            try { await ReleaseInference.Task.WaitAsync(token); }
+            finally { if (slots > 1) Interlocked.Decrement(ref busy); }
             return new InferenceResponse(200, """{"result":"private-status-test-response"}""")
             {
                 Usage = new InferenceUsage(8, 24, 32),
