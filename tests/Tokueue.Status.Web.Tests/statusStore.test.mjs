@@ -116,3 +116,13 @@ test('withdrawn group filters clear and model filters survive only through drain
   assert.equal(store.route.value.model, '')
   assert.equal(store.route.value.rig, 'east')
 })
+
+test('request toggles survive route selection and clearing', async () => {
+  let query
+  const store = createStatusState(async (_, filters) => { query = filters })
+  await store.selectRoute({ queued: true, past: true })
+  await store.selectRoute({ source: 'app' })
+  await store.clearRoute()
+  assert.equal(query.queued, true)
+  assert.equal(query.past, true)
+})

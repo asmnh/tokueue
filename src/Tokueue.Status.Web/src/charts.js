@@ -1,11 +1,11 @@
 const plotHeight = 126
 const plotBottom = 140
 
-export function historyPlot(buckets, source, chartWidth) {
+export function historyPlot(buckets, source, chartWidth, metric = 'volume') {
   const values = buckets.map(bucket => {
     const points = source ? bucket.sources.filter(item => item.source === source) : bucket.sources
-    const volume = source ? points[0]?.outcomes.volume ?? 0 : bucket.totals?.volume ?? 0
-    return { ...bucket, points, volume }
+    const outcomes = source ? points[0]?.outcomes : bucket.totals
+    return { ...bucket, points, volume: outcomes?.[metric] ?? 0, drops: outcomes?.drops }
   })
   const peak = values.reduce((high, bucket) => Math.max(high, bucket.volume), 1)
   const slot = (chartWidth - 38) / Math.max(1, values.length)
@@ -13,7 +13,7 @@ export function historyPlot(buckets, source, chartWidth) {
   const bars = values.map((bucket, index) => {
     let y = plotBottom
     const segments = bucket.points.map(item => {
-      const height = item.outcomes.volume / peak * plotHeight
+      const height = item.outcomes[metric] / peak * plotHeight
       y -= height
       return { source: item.source, height, y }
     })

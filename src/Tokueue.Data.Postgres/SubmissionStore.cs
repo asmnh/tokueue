@@ -7,6 +7,8 @@ namespace Tokueue.Data.Postgres;
 
 public sealed record ValidatorRejection(int Status, string ContentType, byte[] Body);
 
+public sealed record Disconnect(Guid Id, DateTimeOffset AbandonedAt, DateTimeOffset? Started = null, double? FirstTokenSeconds = null);
+
 public static class SubmissionStore
 {
     public static async Task PersistAdmissionAsync(
@@ -213,21 +215,31 @@ public static class SubmissionStore
     public static async Task AbandonDisconnectedAsync(
         TokueueDbContext database,
         Guid instanceId,
-        IReadOnlyList<(Guid Id, DateTimeOffset AbandonedAt)> batch,
+        IReadOnlyList<Disconnect> batch,
         CancellationToken cancellationToken)
     {
         var ids = batch.Select(item => item.Id).ToArray();
+        var starts = batch.Select(item => item.Started).ToArray();
+        var tokens = batch.Select(item => item.FirstTokenSeconds).ToArray();
         var times = batch.Select(item => item.AbandonedAt).ToArray();
         await using var transaction = await database.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
         // An admission with a lost COMMIT acknowledgment may still be invisible until PostgreSQL releases its transaction lock.
         await LockAdmissionsAsync(database, ids, cancellationToken);
         await database.Database.ExecuteSqlAsync($"""
-            UPDATE "Submissions" AS s
-            SET "Status" = {ExecutionStatus.Abandoned.ToString()}, "NextAttemptAt" = NULL, "CompletedAt" = cancelled.abandoned_at
-            FROM unnest({ids}::uuid[], {times}::timestamptz[]) AS cancelled(id, abandoned_at)
-            WHERE s."Id" = cancelled.id AND s."AcceptingInstanceId" = {instanceId}
-                AND s."Mode" = {SubmissionMode.Synchronous.ToString()}
-                AND s."Status" IN ({ExecutionStatus.Queued.ToString()}, {ExecutionStatus.Dispatching.ToString()})
+            WITH cancelled AS (
+                SELECT * FROM unnest({ids}::uuid[], {times}::timestamptz[], {starts}::timestamptz[], {tokens}::float8[])
+                    AS t(id, abandoned_at, started, first_token)
+            ), changed AS (
+                UPDATE "Submissions" AS s
+                SET "Status" = {ExecutionStatus.Abandoned.ToString()}, "NextAttemptAt" = NULL, "CompletedAt" = cancelled.abandoned_at
+                FROM cancelled
+                WHERE s."Id" = cancelled.id AND s."AcceptingInstanceId" = {instanceId}
+                    AND s."Mode" = {SubmissionMode.Synchronous.ToString()}
+                    AND s."Status" IN ({ExecutionStatus.Queued.ToString()}, {ExecutionStatus.Dispatching.ToString()})
+                RETURNING s."Id", cancelled.started, cancelled.first_token
+            )
+            UPDATE "StatusAdmissions" a SET "DispatchedAt" = changed.started, "FirstTokenSeconds" = changed.first_token
+            FROM changed WHERE a."SubmissionId" = changed."Id"
             """, cancellationToken);
 
         await transaction.CommitAsync(cancellationToken);

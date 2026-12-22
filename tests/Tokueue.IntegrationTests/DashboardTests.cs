@@ -67,6 +67,10 @@ public partial class PublicStatusTests
         request.Headers.Add("X-SourceSystem", "mine");
         (await caller.SendAsync(request, token)).EnsureSuccessStatusCode();
         Assert.Contains("mine", await user.GetStringAsync(root + "history", token));
+        var visible = await user.GetStringAsync(root + "running?queued=true&past=true", token);
+        Assert.Contains("mine", visible);
+        Assert.DoesNotContain("other-source", visible);
+        Assert.DoesNotContain("private-status-test", visible);
         var mine = await user.GetFromJsonAsync<JsonElement>(root + "models", token);
         Assert.Contains(mine.GetProperty("rows").EnumerateArray(), row => row.GetProperty("attempts").GetInt32() == 1);
         (await owner.PutAsJsonAsync(account, new { globalAdmin = true, keyIds = Array.Empty<Guid>() }, token)).EnsureSuccessStatusCode();

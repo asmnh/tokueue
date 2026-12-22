@@ -1467,7 +1467,7 @@ public sealed partial class DispatchTests(AdmissionPostgres postgres) : IClassFi
 
         await using var store = await api.Services.GetRequiredService<IDbContextFactory<TokueueDbContext>>()
             .CreateDbContextAsync(TestCancellation);
-        var recover = SubmissionStore.AbandonDisconnectedAsync(store, instanceId, [(id, DateTimeOffset.UtcNow)], TestCancellation);
+        var recover = SubmissionStore.AbandonDisconnectedAsync(store, instanceId, [new(id, DateTimeOffset.UtcNow)], TestCancellation);
         await Observe("""
             SELECT COUNT(*) FROM pg_stat_activity
             WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%pg_advisory_xact_lock%'

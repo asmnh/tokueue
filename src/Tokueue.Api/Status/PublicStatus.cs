@@ -138,34 +138,80 @@ internal sealed partial class PublicStatus(
         });
     }
 
-    public async Task<IResult> RunningAsync(string? source, string? rig, string? model, int limit, CancellationToken token)
+    public async Task<IResult> RunningAsync(string? source, string? rig, string? model, int? requestedLimit,
+        bool queued, bool past, CancellationToken token)
     {
         var now = clock.GetUtcNow();
-        var active = dispatch.Active.Where(item => (rig is null || RigLabel(item.Target.NodeId) == rig) &&
-            (model is null || ModelLabel(item.Target.ModelId) == model)).ToArray();
+        bool Matches(ActiveDispatch job) => (rig is null || RigLabel(job.Target.NodeId) == rig) &&
+            (model is null || ModelLabel(job.Target.ModelId) == model);
+        var active = dispatch.Active.Where(Matches).ToArray();
         await using var database = await DatabaseAsync(token);
+        await using var snapshot = await database.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead, token);
         var rows = await ActiveRowsAsync(database, active, token);
-        var matching = ActiveItems(active, rows).Where(item => source is null || item.Source == source)
-            .OrderBy(item => item.Dispatch.AcceptedAt).ThenBy(item => item.Dispatch.Id).Take(limit + 1).ToArray();
-        return Results.Ok(new
+        var requests = ActiveItems(active, rows).Where(item => source is null || item.Source == source)
+            .OrderBy(item => item.Dispatch.AcceptedAt).ThenBy(item => item.Dispatch.Id)
+            .Select(item => Describe(item.Dispatch, item.Source, Phase(item.Dispatch), now)).ToList();
+
+        if (past)
         {
-            observedAt = now, limit, truncated = matching.Length > limit,
-            requests = matching.Take(limit).Select(item =>
+            var recent = dispatch.Recent.Where(Matches).ToArray();
+            var ids = recent.Select(job => job.Id).ToArray();
+            var outcomes = await database.StatusAdmissions.AsNoTracking()
+                .Where(a => ids.Contains(a.SubmissionId) && a.CompletedAt != null &&
+                    (access.Admin || a.ApiKeyId.HasValue && access.Keys.Contains(a.ApiKeyId.Value)) &&
+                    (source == null || a.Source == source))
+                .ToDictionaryAsync(a => a.SubmissionId, token);
+            foreach (var job in recent)
             {
-                var job = item.Dispatch;
-                return new
+                if (outcomes.TryGetValue(job.Id, out var admission))
                 {
-                    source = item.Source, rig = RigLabel(job.Target.NodeId), model = ModelLabel(job.Target.ModelId),
-                    modelGroup = GroupLabel(job.ModelGroup), latencyClass = job.LatencyClass.ToString(),
-                    mode = ModeLabel(job.Mode), phase = Phase(job), acceptedAt = job.AcceptedAt, dispatchedAt = job.DispatchedAt,
-                    queueWaitSeconds = Age(job.DispatchedAt ?? now, job.AcceptedAt),
-                    executionSeconds = Age(now, job.DispatchedAt), estimatedInputTokens = job.Demand.EstimatedPromptTokens,
-                    requestedOutputLimit = job.Demand.RequestedCompletionTokens, job.FirstTokenSeconds,
-                    generatedTokens = (long?)null, outputTokensPerSecond = (double?)null
-                };
-            })
-        });
+                    var terminal = admission.Outcome == ExecutionStatus.Abandoned
+                        ? job with { Result = null, FirstTokenSeconds = admission.FirstTokenSeconds }
+                        : job;
+                    requests.Add(Describe(terminal, admission.Source, admission.Outcome.ToString().ToLowerInvariant(),
+                        admission.CompletedAt!.Value));
+                }
+            }
+        }
+
+        // Keep all active and retained rows visible by default, with a bounded page of queued work.
+        var limit = requestedLimit ?? Math.Max(100, requests.Count + (queued ? 100 : 0));
+        if (queued && rig is null && model is null && requests.Count <= limit)
+        {
+            var assigned = rows.Keys.ToArray();
+            var waiting = await (from s in database.Submissions
+                join a in database.StatusAdmissions on s.Id equals a.SubmissionId
+                where s.Status == ExecutionStatus.Queued && !assigned.Contains(s.Id) &&
+                    (access.Admin || access.Keys.Contains(s.ApiKeyId)) && (source == null || a.Source == source)
+                orderby s.AcceptedAt, s.Id
+                select new { a.Source, s.ExpectedLatency, s.Mode, s.ModelGroup, s.AcceptedAt,
+                    s.InputBytes, s.EstimatedPromptTokens, s.RequestedCompletionTokens })
+                .Take(limit + 1 - requests.Count).ToListAsync(token);
+            requests.AddRange(waiting.Select(s => new
+            {
+                s.Source, rig = (string?)null, model = (string?)null, modelGroup = GroupLabel(s.ModelGroup),
+                latencyClass = s.ExpectedLatency.ToString(), mode = ModeLabel(s.Mode), phase = "queued", s.AcceptedAt,
+                dispatchedAt = (DateTimeOffset?)null, totalSeconds = Age(now, s.AcceptedAt), queueWaitSeconds = Age(now, s.AcceptedAt),
+                executionSeconds = (double?)null, s.InputBytes, estimatedInputTokens = s.EstimatedPromptTokens,
+                requestedOutputLimit = s.RequestedCompletionTokens, firstTokenSeconds = (double?)null,
+                generatedTokens = (long?)null, outputTokensPerSecond = (double?)null
+            }));
+        }
+        await snapshot.CommitAsync(token);
+        return Results.Ok(new { observedAt = now, limit, truncated = requests.Count > limit, requests = requests.Take(limit) });
     }
+
+    private static object Describe(ActiveDispatch job, string source, string phase, DateTimeOffset end) => new
+    {
+        source, rig = RigLabel(job.Target.NodeId), model = ModelLabel(job.Target.ModelId),
+        modelGroup = GroupLabel(job.ModelGroup), latencyClass = job.LatencyClass.ToString(),
+        mode = ModeLabel(job.Mode), phase, job.AcceptedAt, job.DispatchedAt,
+        totalSeconds = Age(end, job.AcceptedAt), queueWaitSeconds = Age(job.DispatchedAt ?? end, job.AcceptedAt),
+        executionSeconds = job.Result?.ExecutionSeconds ?? Age(end, job.DispatchedAt),
+        job.Demand.InputBytes, estimatedInputTokens = job.Demand.EstimatedPromptTokens,
+        requestedOutputLimit = job.Demand.RequestedCompletionTokens, job.FirstTokenSeconds,
+        generatedTokens = job.Result?.OutputTokens, outputTokensPerSecond = job.Result?.DecodeTokensPerSecond
+    };
 
     private async Task<TokueueDbContext> DatabaseAsync(CancellationToken token)
     {

@@ -28,3 +28,21 @@ test('trend draws gaps for missing samples and includes a measured zero', () => 
   assert.deepEqual(plot.segments.map(item => item.index), [1, 4])
   assert.deepEqual(trendPlot([], 'decode', 'medianTokensPerSecond', 390).points, [])
 })
+
+test('abandoned volume scales independently and respects the selected source', () => {
+  const sources = ['a', 'b'].map((source, i) => ({ source, outcomes: { volume: 8, abandoned: i + 1 } }))
+  const buckets = [{ totals: { volume: 16, abandoned: 3 }, sources }]
+  assert.equal(historyPlot(buckets, '', 400, 'abandoned').peak, 3)
+  const plot = historyPlot(buckets, 'b', 400, 'abandoned')
+  assert.equal(plot.peak, 2)
+  assert.equal(plot.bars[0].segments[0].height, 126)
+})
+
+test('drop tooltip data follows the selected source and leaves missing buckets blank', () => {
+  const sources = [{ source: 'app', outcomes: { volume: 2, drops: { totalSeconds: 4 } } }]
+  const buckets = [{ totals: { volume: 3, drops: { totalSeconds: 7 } }, sources }, bucket([], 'missing')]
+  assert.equal(historyPlot(buckets, '', 400).bars[0].drops.totalSeconds, 7)
+  const plot = historyPlot(buckets, 'app', 400)
+  assert.equal(plot.bars[0].drops.totalSeconds, 4)
+  assert.equal(plot.bars[1].drops, undefined)
+})
